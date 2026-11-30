@@ -40,6 +40,9 @@ local Games = {
     [72920620366355] = { Name = 'Operation One', Script = 'Games/OperationOne.lua' },
     -- Unstable SMP FFA (game 10772281976), from its dump's own place id.
     [76870565041704] = { Name = 'Unstable SMP FFA', Script = 'Games/UnstableSMP.lua' },
+    -- Walls (game 10771328092): only its world place. The entry place (124550432477389)
+    -- is just the intro that sends you there, so it's left out.
+    [124605577845364] = { Name = 'Walls', Script = 'Games/Walls.lua' },
     -- Broken Bones IV (game 911750776), from its dump's own place id.
     [2551991523] = { Name = 'Broken Bones IV', Script = 'Games/BrokenBones.lua' },
     -- Fight in a Streamer University (game 7761516673): the fight servers from
