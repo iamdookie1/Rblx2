@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.6.5"
+local SCRIPT_VERSION = "rewrite-0.6.6"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -268,6 +268,7 @@ do
         per_frame = false, per_frame_count = 1, timing = "Per second", interval_ms = 2,
         hs_fix = false, hs_speed = 400, hs_per_tick = 2,
         smart = true, range_bonus = 0, hold = 0.15, sensitivity = 1.3, predictive = true,
+        adapt = "Off",
     }
     local Det = { infinity = false, deathslash = false, timehole = false, slashes = false, phantom_until = 0,
         inf = setmetatable({}, { __mode = "k" }), death = setmetatable({}, { __mode = "k" }),
@@ -650,11 +651,17 @@ do
     local flight = logp
     local FIRE_FN
     local JOB_ID = game.JobId
+    -- read once a frame: spam calls this for every packet
+    local bacC = { fid = -1 }
     function Core.bac()
+        local fid = Core.fid
+        if fid and bacC.fid == fid then return bacC.real, bacC.f1, bacC.f2 end
         local ok, g = pcall(function() return getrenv and getrenv()._G end)
         if not ok or type(g) ~= "table" then return nil end
         local real, f1, f2 = rawget(g, "BAC_HASH"), rawget(g, "BAC_FAKE_1"), rawget(g, "BAC_FAKE_2")
-        return type(real) == "string" and #real == 36 and real or nil, f1, f2
+        real = type(real) == "string" and #real == 36 and real or nil
+        bacC.fid, bacC.real, bacC.f1, bacC.f2 = fid or -1, real, f1, f2
+        return real, f1, f2
     end
     Core.known_real = "5455ef47-de02-4074-808c-8d82c2cd12ec"
     Core.known_fakes = { ["90fa5062-066f-4376-b9e9-8adc47fbd983"] = true, ["2983784e-7f10-4278-a8d1-259db4906a2b"] = true }
@@ -1930,8 +1937,63 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         if not st or st.target == me then return true end
         local speed = math.max(ballVel(b).Magnitude, 1)
         local ret = ((their.Position - Core.ball_now(b)).Magnitude + (their.Position - root.Position).Magnitude) / (speed * 1.1)
-        return ret <= reachT() + math.min(parryWin() or 0.5, 0.6) * 0.8
+        return ret <= reachT() + math.min(parryWin() or 0.5, 0.6) + 0.05
     end
+    -- Outspam / Match: how fast the other player turns the ball around (the time from it turning to them to it
+    -- turning back) against how fast you do, over the last 10s of the clash. Both cover the same flight, so the
+    -- ratio is how much quicker their side is. Their button presses can't be seen from here; this is what the
+    -- presses buy them.
+    local Opp = { name = nil, their = {}, ours = {}, mult = 1, seen = -1, at = -1, best = {}, info = nil }
+    function Opp.reset(name)
+        if Opp.name == name then return end
+        Opp.name, Opp.their, Opp.ours, Opp.seen, Opp.at = name, {}, {}, -1, -1
+        Opp.mult = (SP.adapt == "Outspam" and name and Opp.best[name]) or 1
+        Opp.info = nil
+    end
+    local function medianOf(L)
+        local o = {}
+        for i, e in ipairs(L) do o[i] = e.v end
+        table.sort(o)
+        return o[math.ceil(#o * 0.5)]
+    end
+    function Opp.update(ball, now)
+        local P = AutoSpam.partner
+        if SP.adapt == "Off" or not P then return end
+        Opp.reset(P)
+        local st, root, their = tracked[ball], getRoot(), charRoot(P)
+        if not (st and root and their) then return end
+        local sw, newest = st.swaps, Opp.seen
+        for i = 2, #sw do
+            local a, b = sw[i - 1], sw[i]
+            if b.t > Opp.seen and a.to == b.from then
+                local turn = b.t - a.t
+                if turn > 0 and turn < 1.5 then
+                    local e = { t = b.t, v = math.max(turn, 0.005) }
+                    if a.to == P and b.to == me then Opp.their[#Opp.their + 1] = e
+                    elseif a.to == me and b.to == P then Opp.ours[#Opp.ours + 1] = e end
+                end
+                newest = math.max(newest, b.t)
+            end
+        end
+        Opp.seen = newest
+        for _, L in ipairs({ Opp.their, Opp.ours }) do
+            while L[1] and now - L[1].t > 10 do table.remove(L, 1) end
+        end
+        if now - Opp.at < 0.5 or #Opp.their < 3 or #Opp.ours < 3 then return end
+        Opp.at = now
+        local t, o = medianOf(Opp.their), medianOf(Opp.ours)
+        local ratio = o / math.max(t, 0.002)
+        if SP.adapt == "Outspam" then
+            -- only up: step toward a rate that returns it faster than they do, at most x1.5 per half second
+            local want = math.clamp(ratio * 1.15, 1, 6)
+            Opp.mult = math.max(Opp.mult, math.min(want, Opp.mult * 1.5))
+            Opp.best[P] = Opp.mult
+        else
+            Opp.mult = math.clamp(ratio, 0.25, 6)
+        end
+        Opp.info = ("%s turns it around in %dms, you in %dms -> your rate x%.2f"):format(P, math.floor(t * 1000), math.floor(o * 1000), Opp.mult)
+    end
+    Parry.Opp = Opp
     local Pump = { credit = 0, last = clock_(), on = false, frame = 0, frame_fires = 0, fired_frame = -1, waiting = false }
     local SpamMeter = { count = 0, since = clock_(), rate = 0 }
     local function curSource(now)
@@ -1978,9 +2040,14 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         Pump.remote_sent = Pump.remote_sent or remote
         return ok
     end
-    function SP.rate_now(now)
+    function SP.base_rate()
         if SP.timing == "Every X ms" then return 1000 / math.max(tonumber(SP.interval_ms) or 2, 0.5) end
         return tonumber(tostring(SP.speed_mode):match("%d+")) or 700
+    end
+    function SP.rate_now(now)
+        local r = SP.base_rate()
+        if SP.adapt ~= "Off" and AutoSpam.partner and Opp.name == AutoSpam.partner then r = r * Opp.mult end
+        return r
     end
     function SP.ball_speed()
         local b = AutoSpam.ball
@@ -1995,6 +2062,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
     function SP.per_frame_on() return (SP.per_frame or SP.method == "Per frame") and not SP.high_speed() end
     function SP.frame_burst()
         local n = math.clamp(math.floor(tonumber(SP.per_frame_count) or 1), 1, 20)
+        if SP.adapt ~= "Off" and AutoSpam.partner and Opp.name == AutoSpam.partner then n = math.clamp(math.ceil(n * Opp.mult), 1, 60) end
         if SP.mode == "Keypress" then n = 1 end
         local sent = false
         while Pump.frame_fires < n do
@@ -2030,7 +2098,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         if span >= 1 then SpamMeter.rate, SpamMeter.count, SpamMeter.since = SpamMeter.count / span, 0, now end
         local source = curSource(now)
         if not source or not LocalPlayer.Character then Pump.on, Pump.waiting = false, false; return end
-        if source == "auto" and SP.auto_rate ~= "Spam speed" then
+        if source == "auto" and SP.auto_rate ~= "Spam speed" and SP.adapt == "Off" then
             Pump.on, Pump.waiting = true, false
             if not Util.spamUseful() then Pump.remote_sent = false; return end
             if fireOne() and Pump.remote_sent then Anim.spamBlock() end
@@ -2050,7 +2118,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
             end
             return
         end
-        local rate = SP.method_rate(math.clamp(SP.rate_now(now), 1, 2000))
+        local rate = SP.method_rate(math.clamp(SP.rate_now(now), 1, 4000))
         if SP.mode == "Keypress" then rate = math.min(rate, 1 / frameDt) end
         rate = math.max(rate, 1)
         if not Pump.on or not Pump.sent then Pump.on, Pump.rate, Pump.t0, Pump.sent = true, rate, now, 0
@@ -2067,7 +2135,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
     local function spamInstant()
         local source = curSource(clock_())
         if not source or not LocalPlayer.Character then return end
-        if source == "auto" and SP.auto_rate ~= "Spam speed" then
+        if source == "auto" and SP.auto_rate ~= "Spam speed" and SP.adapt == "Off" then
             if fireOne() and Pump.remote_sent then Anim.spamBlock() end
             Pump.remote_sent = false
             return
@@ -2082,7 +2150,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         end
         if SP.method == "On ball" and not SP.on_ball_now() then return end
         local now = clock_()
-        local rate = math.max(SP.method_rate(math.clamp(SP.rate_now(now), 1, 2000)), 1)
+        local rate = math.max(SP.method_rate(math.clamp(SP.rate_now(now), 1, 4000)), 1)
         if not Pump.on or not Pump.sent then Pump.on, Pump.rate, Pump.t0, Pump.sent = true, rate, now, 0
         elseif Pump.rate ~= rate then Pump.rate, Pump.t0 = rate, now - Pump.sent / rate end
         if Pump.sent > math.floor((now - Pump.t0) * rate) + 1 then return end
@@ -2240,7 +2308,11 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
     function AP.predict(ball, st, now, hz)
         local v = ballVel(ball)
         local c = st.pc
-        if c and c.fid == Core.fid and c.pass == st.pass_n and c.ver == (st.trk and st.trk.ver) and c.v == v and c.hz >= hz then
+        -- the same answer holds until the server sends something new (velocity, curve fit): reuse it inside one
+        -- server tick instead of re-simulating every frame, but only while the ball is further off than your
+        -- reach + a parry window (hz): anything near a decision is always worked out fresh
+        local fresh = c and (c.fid == Core.fid or (now - c.now < 1 / 60 and c.E.lo - (now - c.now) > hz - 0.25))
+        if c and fresh and c.pass == st.pass_n and c.ver == (st.trk and st.trk.ver) and c.v == v and c.hz >= hz then
             local dt = now - c.now
             if dt == 0 then return c.E end
             local E = table.clone(c.E)
@@ -2942,6 +3014,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
             end
             if not Core.cap then primeCap(now) end
             spamEval(now)
+            if AutoSpam.ball then Opp.update(AutoSpam.ball, now) end
             local act = now < AutoSpam.active_until
             if act and not AutoSpam.was_active and not SP.manual then spamInstant() end
             AutoSpam.was_active = act
@@ -3267,6 +3340,9 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         if not SP.auto then clash = "off"
         elseif clock_() < AutoSpam.active_until then clash = "SPAMMING " .. tostring(AutoSpam.reason)
         else clash = "watching for clashes" end
+        if SP.auto and SP.adapt ~= "Off" then
+            clash = clash .. "\n" .. SP.adapt .. ": " .. (Opp.info or "measuring (needs 3 returns each way)")
+        end
         local manual = not SP.manual and "off" or (Pump.waiting and "waiting for a threat" or "spamming")
         return {
             armed = Core.cap and ("YES%s -- %d parries taken%s"):format(Core.cap.verified and " (real hash confirmed)" or "",
@@ -4064,6 +4140,11 @@ Gui.AS:AddDropdown("AutoSpamRate", {
     Values = { "Smart", "Spam speed" }, Default = "Smart", Text = "Rate",
     Tooltip = "Smart: one parry on every ball update and every frame step (about 4 a frame) plus one the instant the ball is hit either way, and only while a parry sent now could still be up when the ball returns. Spam speed: the manual spam Speed.",
     Callback = function(v) SP.auto_rate = v end,
+})
+Gui.AS:AddDropdown("SpamAdapt", {
+    Values = { "Off", "Outspam", "Match" }, Default = "Off", Text = "Speed vs them",
+    Tooltip = "Starts at your Spam speed (Manual Spam tab) and watches the clash: how fast they send the ball back once it reaches them against how fast you do, over the last 10s. Outspam: raises your rate until you return it faster than they do, never lowers it (kept for that player). Match: follows their speed, up or down. Both use your Spam speed as the starting rate instead of Smart.",
+    Callback = function(v) SP.adapt = v; Parry.Opp.reset(nil) end,
 })
 Gui.AS:AddToggle("PredictiveClash", {
     Text = "Predictive start", Default = true,
