@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.6.8"
+local SCRIPT_VERSION = "rewrite-0.6.9"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1234,7 +1234,19 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         if not ok or not size then return 3 end
         return math.max(size.X, size.Y, size.Z) * 0.5 + 1.5
     end
-    function Core.ap_gap(ball) return contactGap(ball) + 1.5 end
+    -- How far from you the ball is when it counts as reaching you. Recordings show slow balls killing at 8-9
+    -- studs (and parries landing when pressed 9-17 studs out), well outside the ball's own size + 1.5: for slow
+    -- balls it's at least 8 studs, raised by deaths to slow balls (AP.noteDeath).
+    Core.gap_floor = 8
+    function Core.ap_gap(ball, speed)
+        local base = contactGap(ball) + 1.5
+        local slow = math.max(base, Core.gap_floor)
+        speed = speed or (ball and ballVel(ball).Magnitude) or 0
+        -- the measured hit distance matters for slow balls (4 studs is 0.13s at 30 speed); at 300+ a few studs are
+        -- a few ms and the timing correction covers them, so it fades back to the ball's own size by then
+        local k = math.clamp((speed - 100) / 200, 0, 1)
+        return slow + (base - slow) * k
+    end
     local Pred, AP = { prior = {}, buf = 0.08, buf_n = 0, hist = setmetatable({}, { __mode = 'k' }) }, {}
     local Rec = { on = false }
     function Pred.priorK(speed)
@@ -1782,12 +1794,14 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         end
         return ball.Position, 0
     end
-    -- how far apart two players can be and still be in a clash. Past 50 studs it grows with the ball: as long as
-    -- a flight between you is shorter than you can react to (reach, half the render delay, sensitivity), it's a
-    -- clash, however far apart (a 1000-speed ball crosses 90 studs in 0.09s)
+    -- how far apart two players can be and still be in a clash. For a fast ball (300+) it grows with the speed:
+    -- while a flight between you is shorter than your reach (+60ms), it's a clash however far apart (a 1000-speed
+    -- ball crosses 90 studs in 0.09s). Slow balls keep the old 18-50 range: spamming a slow ball from far away
+    -- spends the parry before it gets there.
     function Util.clashRange(speed)
-        local react = (reachT() + math.clamp(Pred.buf or 0.08, 0, 0.3) * 0.5) * math.clamp(SP.sensitivity or 1.3, 0.6, 2.5) + 0.06
-        return math.max(math.clamp(18 + speed * 0.08, 18, 50), math.min(speed * react * 1.5, 400)) + (SP.range_bonus or 0)
+        local base = math.clamp(18 + speed * 0.08, 18, 50)
+        if speed >= 300 then base = math.max(base, math.min(speed * (reachT() + 0.06) * 1.5, 400)) end
+        return base + (SP.range_bonus or 0)
     end
     function Util.ballOwners(st)
         local owners = {}
@@ -1951,8 +1965,13 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         local b, root, their = AutoSpam.ball, getRoot(), charRoot(AutoSpam.partner)
         if not (b and b.Parent and root and their) then return true end
         local st = tracked[b]
-        if not st or st.target == me then return true end
+        if not st then return true end
         local speed = math.max(ballVel(b).Magnitude, 1)
+        if st.target == me then
+            -- not before a parry sent now would still be up when it gets here (a slow ball from far away)
+            local eta = math.max((root.Position - Core.ball_now(b)).Magnitude - Core.ap_gap(b), 0) / speed
+            return eta <= reachT() + math.min(parryWin() or 0.5, 0.6) * 0.8
+        end
         local ret = ((their.Position - Core.ball_now(b)).Magnitude + (their.Position - root.Position).Magnitude) / (speed * 1.1)
         return ret <= reachT() + math.min(parryWin() or 0.5, 0.6) + 0.05
     end
@@ -2652,10 +2671,17 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         local C = AP.cal
         C.res[#C.res + 1] = math.clamp(r, -0.3, 0.3)
         if #C.res > 9 then table.remove(C.res, 1) end
+        C.n = C.n + 1
         local o = table.clone(C.res)
         table.sort(o)
         C.bias = math.clamp(o[math.ceil(#o * 0.5)] * (#o >= 3 and 0.8 or 0.4), -0.25, 0.08)
-        C.n = C.n + 1
+    end
+    -- killed by a slow ball that was still this far away: the hit distance is at least that
+    function AP.noteDeath(dist, speed)
+        if type(dist) ~= "number" or speed > 250 or dist > 14 then return end
+        local was = Core.gap_floor
+        Core.gap_floor = math.clamp(math.max(Core.gap_floor, dist * 0.95), 4, 10)
+        if Core.gap_floor ~= was then logp(("hit distance raised to %.1f studs (killed by a %.0f-speed ball %.1f studs away)"):format(Core.gap_floor, speed, dist)) end
     end
     -- How often a normal (reacting) parry lands this session: what waiting instead of pre-parrying is worth.
     AP.REACT = 0.9
@@ -2841,7 +2867,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         Rec.line(("N|%d|%.0f|%.0f|%.0f|%.0f|%.0f|%.0f|%.0f|%s|%.2f|%.2f|%s"):format(Rec.ms(), (N.med or 0) * 1000, r_lo * 1000, r_mid * 1000,
             r_hi * 1000, Pred.buf * 1000, AP.cal.bias * 1000, 1 / math.max(frameDt, 1e-3),
             g and ("%d/%.4f/%.4f/%.1f/%.2f"):format(g.m, g.a, g.b or 0, g.al or 0, g.u or 0) or "-", AP.REACT or 0, AP.GROWTH or 0,
-            (Parry.Opp and Parry.Opp.info) and Parry.Opp.info:gsub("|", "/") or "-"))
+            (Parry.Opp and Parry.Opp.info) and Parry.Opp.info:gsub("|", "/") or "-") .. ("|hit %.1f"):format(Core.gap_floor))
     end
     function Rec.flush()
         local c = Rec.cur
@@ -3115,6 +3141,20 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
             Core.fid = (Core.fid or 0) + 1
             AP.netTick(now)
             if Rec.on then Rec.tick(now) end
+            do
+                local char = LocalPlayer.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local alive = hum ~= nil and hum.Health > 0
+                if Core.was_alive and not alive then
+                    local root = getRoot()
+                    for _, ball in ipairs(liveBalls()) do
+                        if root and ball:GetAttribute('target') == me then
+                            AP.noteDeath((Core.ball_now(ball) - root.Position).Magnitude, ballVel(ball).Magnitude)
+                        end
+                    end
+                end
+                Core.was_alive = alive
+            end
             Pump.frame = Pump.frame + 1
             local ctx = Util.inLobbyTrain() and "training" or "match"
             if ctx ~= Core.ctx then

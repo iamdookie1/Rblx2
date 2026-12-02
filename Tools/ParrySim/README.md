@@ -47,6 +47,8 @@ Environment switches
   `SIM_ONLY=n` run only trial n, `SIM_LOG=1` the script's flight log, `SIM_DBG=1` debug events and
   holds, `SIM_EVAL=1` every auto parry evaluation, `SIM_WLOG=1` server events.
 - `SIM_S=key=value,...` override settings (`hp_preparry=false`, `dot_protect=false`, `preparry=true`, ...).
+- `SIM_KILL=8` the distance at which the ball kills (default 3.5). Real recordings show slow balls killing at
+  about 8-9 studs.
 - `SIM_PINGBIAS=0.5` Data Ping reports half the real round trip; `SIM_BUF=0.22` a long render
   smoothing delay; `SIM_NOCAL=1` turns off the residual timing correction.
 

@@ -137,7 +137,7 @@ local function base_world(i, seed, o)
     local p = rnd_params(probe, i)
     if o and o.no_move then p.move = nil end
     local cfg = { seed = seed + 17, rtt = p.rtt, jitter = p.jitter, fps = p.fps, buffer = p.buffer, homing = p.homing,
-        W = 0.5, cooldown = 1.3, kill_dist = 3.5, deflect_extra = p.dx, deflect_speed = p.ds, move = p.move, spikes = p.spikes,
+        W = 0.5, cooldown = 1.3, kill_dist = tonumber(os.getenv("SIM_KILL") or "3.5"), deflect_extra = p.dx, deflect_speed = p.ds, move = p.move, spikes = p.spikes,
         ping_bias = p.ping_bias, frame_jitter = 0.1, attr_first = probe.rng() < 0.5, log = os.getenv("SIM_LOG") ~= nil, deferred = p.deferred, wlog = os.getenv("SIM_WLOG") ~= nil, perfect_bots = true }
     if os.getenv("SIM_DEFERRED") then cfg.deferred = os.getenv("SIM_DEFERRED") == "1" end
     if os.getenv("SIM_PINGBIAS") then cfg.ping_bias = tonumber(os.getenv("SIM_PINGBIAS")) end
