@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.6.7"
+local SCRIPT_VERSION = "rewrite-0.6.8"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1782,7 +1782,13 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         end
         return ball.Position, 0
     end
-    function Util.clashRange(speed) return math.clamp(18 + speed * 0.08, 18, 50) + (SP.range_bonus or 0) end
+    -- how far apart two players can be and still be in a clash. Past 50 studs it grows with the ball: as long as
+    -- a flight between you is shorter than you can react to (reach, half the render delay, sensitivity), it's a
+    -- clash, however far apart (a 1000-speed ball crosses 90 studs in 0.09s)
+    function Util.clashRange(speed)
+        local react = (reachT() + math.clamp(Pred.buf or 0.08, 0, 0.3) * 0.5) * math.clamp(SP.sensitivity or 1.3, 0.6, 2.5) + 0.06
+        return math.max(math.clamp(18 + speed * 0.08, 18, 50), math.min(speed * react * 1.5, 400)) + (SP.range_bonus or 0)
+    end
     function Util.ballOwners(st)
         local owners = {}
         for i = #st.swaps, 1, -1 do
@@ -1868,7 +1874,13 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         if math.min((bpos - root.Position).Magnitude, (bpos - their.Position).Magnitude) > range * 1.5 + 10 then
             return "ball left the exchange"
         end
-        if speed < 60 and speed < AutoSpam.peak * 0.35 then return "ball slowed down" end
+        if speed < 60 and speed < AutoSpam.peak * 0.35 then
+            -- a dip right after a hit isn't the end: it has to stay slow for a moment
+            AutoSpam.slow_since = AutoSpam.slow_since or now
+            if now - AutoSpam.slow_since > 0.2 then return "ball slowed down" end
+        else
+            AutoSpam.slow_since = nil
+        end
         local st = tracked[ball]
         if st then
             local o = Util.ballOwners(st)[1]
@@ -1894,6 +1906,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         AutoSpam.reason = ("vs %s (%s)"):format(partner, why)
     end
     function Util.endClash(why, cool)
+        AutoSpam.slow_since = nil
         if AutoSpam.ball then
             logp("auto spam OFF: " .. tostring(why))
             if Rec.on then Rec.line(("C|%d|off|%s|%s"):format(Rec.ms(), Rec.code(AutoSpam.partner), tostring(why):gsub("|", "/"))) end
