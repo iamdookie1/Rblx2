@@ -51,6 +51,14 @@ if os.getenv("SIM_TRUELAW") then
         end
     end
 end
+if os.getenv("SIM_REC") then
+    -- the script's ball recorder: start it at load; run_match writes what it recorded to SIM_REC_OUT
+    local prev = opts.after_load
+    opts.after_load = function(sim, w)
+        if prev then prev(sim, w) end
+        if sim.Parry.Rec then sim.Parry.Rec.start(tonumber(os.getenv("SIM_REC")) or 2) end
+    end
+end
 if os.getenv("SIM_NOCAL") then
     local prev = opts.after_load
     opts.after_load = function(sim, w)
@@ -427,6 +435,10 @@ local function run_match(i, seed)
     end
     w:load_script(chunk, opts)
     w:run(tonumber(os.getenv("SIM_MATCH_SECS") or "90"))
+    if os.getenv("SIM_REC_OUT") and w.sim and w.sim.Parry.Rec then
+        local f = io.open(os.getenv("SIM_REC_OUT"), "a")
+        if f then f:write(w.sim.Parry.Rec.text()); f:close() end
+    end
     if os.getenv("SIM_LOG") and w.log then for _, l in ipairs(w.log) do io.write(l) end end
     if os.getenv("SIM_DBG") and w.sim then for _, e in ipairs(w.sim.Parry.DBG.list) do io.write(("dbg %.3f %s\n"):format(e.t, e.text)) end end
     if os.getenv("SIM_GFIT") and w.sim and w.sim.Parry.__Pred then

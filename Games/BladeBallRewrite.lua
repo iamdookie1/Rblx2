@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.6.6"
+local SCRIPT_VERSION = "rewrite-0.6.7"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1236,6 +1236,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
     end
     function Core.ap_gap(ball) return contactGap(ball) + 1.5 end
     local Pred, AP = { prior = {}, buf = 0.08, buf_n = 0, hist = setmetatable({}, { __mode = 'k' }) }, {}
+    local Rec = { on = false }
     function Pred.priorK(speed)
         local p = Pred.prior
         if #p < 4 then return 6, 2.5, math.max(16, speed * 0.05) end
@@ -1366,6 +1367,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         end
         s[#s + 1] = { t = now, d = d, th = th, sp = sp }
         if #s > 16 then table.remove(s, 1) end
+        if Rec.on then Rec.sample(ball, st, now, sp, th, dist) end
         T.fit, T.ver = nil, (T.ver or 0) + 1
         local g = Pred.seg(s[#s - 1], s[#s], T.t0)
         if g and not st.hold then Pred.addSeg(g) end
@@ -1884,6 +1886,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
     function Util.markClash(ball, now, partner, why)
         if AutoSpam.ball ~= ball or AutoSpam.partner ~= partner then
             logp(("auto spam ON vs %s (%s)"):format(tostring(partner), why))
+            if Rec.on then Rec.line(("C|%d|on|%s|%s|%.0f"):format(Rec.ms(), Rec.code(partner), why:gsub("|", "/"), ballVel(ball).Magnitude)) end
             AutoSpam.peak = 0
         end
         AutoSpam.ball, AutoSpam.partner = ball, partner
@@ -1893,6 +1896,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
     function Util.endClash(why, cool)
         if AutoSpam.ball then
             logp("auto spam OFF: " .. tostring(why))
+            if Rec.on then Rec.line(("C|%d|off|%s|%s"):format(Rec.ms(), Rec.code(AutoSpam.partner), tostring(why):gsub("|", "/"))) end
             if cool then AutoSpam.cool_ball, AutoSpam.cool_until = AutoSpam.ball, clock_() + 0.25 end
         end
         AutoSpam.active_until, AutoSpam.reason, AutoSpam.ball, AutoSpam.partner = 0, nil, nil, nil
@@ -2095,7 +2099,12 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         local elapsed = math.min(now - Pump.last, 0.25)
         Pump.last = now
         local span = now - SpamMeter.since
-        if span >= 1 then SpamMeter.rate, SpamMeter.count, SpamMeter.since = SpamMeter.count / span, 0, now end
+        if span >= 1 then
+            SpamMeter.rate, SpamMeter.count, SpamMeter.since = SpamMeter.count / span, 0, now
+            if Rec.on and SpamMeter.rate > 0 then
+                Rec.line(("R|%d|%.0f|%.0f|%s"):format(Rec.ms(), SpamMeter.rate, SP.rate_now(now), AutoSpam.partner and Rec.code(AutoSpam.partner) or "-"))
+            end
+        end
         local source = curSource(now)
         if not source or not LocalPlayer.Character then Pump.on, Pump.waiting = false, false; return end
         if source == "auto" and SP.auto_rate ~= "Spam speed" and SP.adapt == "Off" then
@@ -2200,6 +2209,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
             Anim.block()
         end
         Core.last_parry = { t = now, via = via, info = info }
+        if Rec.on then Rec.fire(ball, via, how, info) end
         Core.diag.fired = Core.diag.fired + 1
         if DBG.on then
             DBG.ev(info and ("FIRE %s [%s] d %.0f spd %.0f lands %.2f-%.2fs after it's up"):format(via, how, info.dist or 0,
@@ -2429,6 +2439,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         AP.noteAim(A.from, math.acos(math.clamp(d:Dot(to.Unit), -1, 1)), A.to == me)
     end
     function AP.noteAim(X, th, atMe)
+        if Rec.on then Rec.line(("A|%d|%s|%.0f|%d"):format(Rec.ms(), Rec.code(X), math.deg(th), atMe and 1 or 0)) end
         local L = AP.ret[X] or {}
         AP.ret[X] = L
         L[#L + 1] = th
@@ -2765,7 +2776,140 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
     end
 
 
+    -- Ball recorder: a compact log of every pass, the ball's speed and curve, your parries and how they ended,
+    -- clashes and spam, deaths and your latency, for tuning auto parry and spam from real games. Text, one
+    -- event per line, under 2MB (thins its samples as it fills up).
+    Rec.CAP = 1950000
+    Rec.ids, Rec.nid, Rec.codes, Rec.ncode = setmetatable({}, { __mode = 'k' }), 0, {}, 0
+    function Rec.ms() return math.floor((clock_() - Rec.t0) * 1000) end
+    function Rec.code(name)
+        if name == nil or name == "" then return "-" end
+        if name == me then return "me" end
+        local c = Rec.codes[name]
+        if not c then Rec.ncode = Rec.ncode + 1; c = "p" .. Rec.ncode; Rec.codes[name] = c end
+        return c
+    end
+    function Rec.id(ball)
+        local i = Rec.ids[ball]
+        if not i then Rec.nid = Rec.nid + 1; i = Rec.nid; Rec.ids[ball] = i end
+        return i
+    end
+    function Rec.line(text)
+        if not Rec.on then return end
+        local c = Rec.cur
+        c[#c + 1] = text
+        Rec.size = Rec.size + #text + 1
+    end
+    function Rec.sample(ball, st, now, sp, th, dist)
+        local mine = st.target == me
+        Rec.scount = Rec.scount + 1
+        local every = (mine and 1 or 3) * Rec.thin
+        if Rec.scount % every ~= 0 then return end
+        Rec.line(("S|%d|%d|%d|%.0f|%.1f|%.1f"):format(Rec.ms(), Rec.id(ball), mine and 1 or 0, sp, math.deg(th), dist))
+    end
+    function Rec.fire(ball, via, how, info)
+        local v = tostring(via):gsub("auto parry ", ""):gsub("[%s|]", "")
+        local i = info or {}
+        local f = function(x) return type(x) == "number" and x < 1e6 and ("%.3f"):format(x) or "-" end
+        Rec.line(("F|%d|%s|%s|%s|%s|%s|%s|%s|%.1f|%.0f|%s"):format(Rec.ms(), ball and Rec.id(ball) or "-", v:sub(1, 40), tostring(how),
+            f(i.A_lo), f(i.A_mid), f(i.A_hi), f(i.lead), i.dist or 0, i.speed or 0, f(i.reach)))
+    end
+    function Rec.pass(ball, st, new, now)
+        local sw = st.swaps[#st.swaps]
+        local from = sw and sw.from
+        local a, b = charRoot(from), charRoot(new)
+        local gap = (a and b) and (a.Position - b.Position).Magnitude or -1
+        Rec.line(("P|%d|%d|%s|%s|%.0f|%.1f"):format(Rec.ms(), Rec.id(ball), Rec.code(from), Rec.code(new), ballVel(ball).Magnitude, gap))
+    end
+    function Rec.net(now)
+        local r_lo, r_mid, r_hi = AP.reach(AP.kind())
+        local g = Pred.globalFit(now)
+        local N = AP.net
+        Rec.line(("N|%d|%.0f|%.0f|%.0f|%.0f|%.0f|%.0f|%.0f|%s|%.2f|%.2f|%s"):format(Rec.ms(), (N.med or 0) * 1000, r_lo * 1000, r_mid * 1000,
+            r_hi * 1000, Pred.buf * 1000, AP.cal.bias * 1000, 1 / math.max(frameDt, 1e-3),
+            g and ("%d/%.4f/%.4f/%.1f/%.2f"):format(g.m, g.a, g.b or 0, g.al or 0, g.u or 0) or "-", AP.REACT or 0, AP.GROWTH or 0,
+            (Parry.Opp and Parry.Opp.info) and Parry.Opp.info:gsub("|", "/") or "-"))
+    end
+    function Rec.flush()
+        local c = Rec.cur
+        if #c == 0 then return end
+        Rec.cur = {}
+        local text = table.concat(c, "\n") .. "\n"
+        Rec.chunks[#Rec.chunks + 1] = text
+        if appendfile then pcall(appendfile, Rec.path, text) end
+    end
+    function Rec.start(minutes)
+        if Rec.on then Rec.stop("restarted") end
+        Rec.on, Rec.t0, Rec.size, Rec.cur, Rec.chunks, Rec.scount, Rec.thin = true, clock_(), 0, {}, {}, 0, 1
+        Rec.until_t, Rec.flush_at, Rec.net_at, Rec.alive, Rec.size_at = clock_() + minutes * 60, clock_() + 2, 0, true, nil
+        Rec.codes, Rec.ncode, Rec.nid, Rec.ids = {}, 0, 0, setmetatable({}, { __mode = 'k' })
+        Rec.path = ("BladeBall/rec_%s.txt"):format(os.date("%Y%m%d_%H%M%S"))
+        pcall(function()
+            if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
+            if writefile then writefile(Rec.path, "") end
+        end)
+        local n6, n2 = parryWin()
+        Rec.line(("H|%s|%s|place %s|%d min|window %.2f lockout %.2f|parry %s %s|ap %s tb %s pre %s hp %s dot %s|acc %s smart %s|spam auto %s rate %s adapt %s speed %s pf %s"):format(
+            SCRIPT_VERSION, os.date("%Y-%m-%d %H:%M"), tostring(game.PlaceId), minutes, n6 or 0, n2 or 0, tostring(S.parry_mode),
+            Core.cap and "armed" or "unarmed", tostring(S.autoparry), tostring(S.triggerbot), tostring(S.preparry), tostring(S.hp_preparry),
+            tostring(S.dot_protect), tostring(S.accuracy), tostring(S.smart_timing), tostring(SP.auto), tostring(SP.auto_rate),
+            tostring(SP.adapt), tostring(SP.speed_mode), tostring(SP.per_frame)))
+        Rec.line("# H header | N t|ping|reach lo|mid|hi|smoothing|correction(ms)|fps|curve law m/a/b/pow/err|react|growth|outspam")
+        Rec.line("# P t|ball|from|to|speed|gap  S t|ball|on me|speed|angle to target|dist  A t|player|launch angle|at me")
+        Rec.line("# F t|ball|rule|how|lands lo|mid|hi after up|lead|dist|speed|reach  L t landed  M t|late+/early-(ms)|closest|how")
+        Rec.line("# C t|on/off|partner|why|speed  R t|spam sent/s|target/s|partner  D t|ball speed|dist|on me  E t|end reason")
+        logp(("ball recorder ON for %d min -> %s"):format(minutes, Rec.path))
+    end
+    function Rec.stop(why)
+        if not Rec.on then return end
+        Rec.line(("E|%d|%s"):format(Rec.ms(), tostring(why)))
+        Rec.flush()
+        Rec.on = false
+        if not appendfile and writefile then pcall(writefile, Rec.path, table.concat(Rec.chunks)) end
+        logp(("ball recorder OFF (%s): %d KB -> %s"):format(tostring(why), math.floor(Rec.size / 1024), tostring(Rec.path)))
+        if Parry.onRecEnd then pcall(Parry.onRecEnd, why) end
+    end
+    function Rec.tick(now)
+        if not Rec.on then return end
+        if now >= Rec.until_t then Rec.stop("time up"); return end
+        if Rec.size >= Rec.CAP then Rec.stop("2MB limit"); return end
+        if now >= Rec.net_at then
+            -- keep the whole recording under 2MB: every 5s, thin the ball samples so the growth rate fits what's left
+            local grew = (Rec.size - (Rec.size_at or 0)) / 5
+            local allowed = (Rec.CAP * 0.97 - Rec.size) / math.max(Rec.until_t - now, 1)
+            if Rec.size_at and grew > 0 then
+                Rec.thin = math.clamp(math.ceil(Rec.thin * grew / math.max(allowed, 1)), 1, 12)
+            end
+            Rec.size_at = Rec.size
+            Rec.net_at = now + 5
+            pcall(Rec.net, now)
+        end
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local alive = hum ~= nil and hum.Health > 0
+        if Rec.alive and not alive then
+            local root, best, bd, on = getRoot(), nil, math.huge, 0
+            for _, ball in ipairs(liveBalls()) do
+                local d = root and (ball.Position - root.Position).Magnitude or 0
+                if d < bd then best, bd, on = ball, d, ball:GetAttribute('target') == me and 1 or 0 end
+            end
+            Rec.line(("D|%d|%.0f|%.1f|%d"):format(Rec.ms(), best and ballVel(best).Magnitude or 0, best and bd or -1, on))
+        end
+        Rec.alive = alive
+        if now >= Rec.flush_at then Rec.flush_at = now + 2; Rec.flush() end
+    end
+    function Rec.status()
+        if not Rec.on then
+            return Rec.path and ("Last recording: %s (%d KB)"):format(Rec.path, math.floor((Rec.size or 0) / 1024)) or "Not recording"
+        end
+        local left = math.max(Rec.until_t - clock_(), 0)
+        return ("Recording: %d:%02d left, %d KB of 1950 KB\n%s"):format(math.floor(left / 60), math.floor(left % 60),
+            math.floor(Rec.size / 1024), Rec.path)
+    end
+    function Rec.text() return Rec.chunks and table.concat(Rec.chunks) or "" end
+    Parry.Rec = Rec
     onRetarget = function(ball, st, new, now)
+        if Rec.on then Rec.pass(ball, st, new, now) end
         if new == me then
             if SP.auto then clashCheck(ball, now) end
             if Util.hasClash(ball, now) then spamInstant() end
@@ -2957,6 +3101,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
             if dt then frameDt = math.clamp(dt, 1 / 240, 0.1) end
             Core.fid = (Core.fid or 0) + 1
             AP.netTick(now)
+            if Rec.on then Rec.tick(now) end
             Pump.frame = Pump.frame + 1
             local ctx = Util.inLobbyTrain() and "training" or "match"
             if ctx ~= Core.ctx then
@@ -2994,6 +3139,11 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
                 Core.pending, Core.misses = nil, Core.misses + (echoed and 0 or 1)
                 Core.verdict = nil
                 logp(Util.missVerdict(Core.watch))
+                if Rec.on then
+                    local w = Core.watch
+                    Rec.line(("M|%d|%s|%s|%s"):format(Rec.ms(), Core.verdict and ("%.0f"):format(Core.verdict * 1000) or "-",
+                        w and ("%.1f"):format(w.min_d) or "-", w and tostring(w.how) or "-"))
+                end
                 do
                     local D = Core.diag
                     if Core.verdict then
@@ -3054,7 +3204,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
                     end
                 end
             end
-        elseif SP.auto or SP.manual then
+        elseif SP.auto or SP.manual or Rec.on then
             for _, ball in ipairs(liveBalls()) do ballState(ball) end
         end
         spamTick(now, point)
@@ -3195,6 +3345,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
     end
     function Parry.onParrySuccess()
         DBG.ev("our parry LANDED")
+        if Rec.on then Rec.line(("L|%d"):format(Rec.ms())) end
         Anim.onSuccess()
         local char = LocalPlayer.Character
         if not (char and char:IsDescendantOf(Workspace)) then return end
@@ -6077,6 +6228,43 @@ function Mods.DebugUI.stop() Parry.DBG.on = false end
 Gui.DBGTM = Gui.Tabs.Debug:AddRightGroupbox("Timing", "timer")
 Gui.TimingLabel = Gui.DBGTM:AddLabel("Timing: turn on auto parry and play a few parries.", true)
 Gui.DBGTM:AddLabel("'into the parry' = how long after your parry was up the ball landed (half the window = perfectly centred). Correction - = firing earlier than planned because balls landed sooner. Not taken = the server ignored a remote parry (bad capture).", true)
+Gui.REC = Gui.Tabs.Debug:AddRightGroupbox("Ball recorder", "disc")
+Mods.RecMinutes = 10
+Gui.REC:AddToggle("RecordBalls", {
+    Text = "Record ball behaviour", Default = false,
+    Tooltip = "Records every ball (speed, curve, who sent it where), your parries and how each ended (landed / early / late by how much), clashes and spam rates, deaths and your ping, for the minutes below. Saved as text under 2MB in your executor's workspace folder: BladeBall/rec_<date>.txt. Send that file to tune auto parry and spam. Turn auto parry / spam on as you normally play.",
+    Callback = function(v)
+        if v then
+            if not (writefile or appendfile) then Notify("Recorder", "This executor can't write files: use Copy recording when it's done.", 5) end
+            Parry.Rec.start(Mods.RecMinutes)
+            Engine.want("recorder", true)
+        else
+            Parry.Rec.stop("turned off")
+            Engine.want("recorder", false)
+        end
+    end,
+})
+Gui.REC:AddSlider("RecordMinutes", {
+    Text = "Minutes", Default = 10, Min = 1, Max = 30, Rounding = 0, Suffix = " min",
+    Callback = function(v) Mods.RecMinutes = v end,
+})
+Gui.RecLabel = Gui.REC:AddLabel("Not recording", true)
+Gui.REC:AddButton({ Text = "Copy recording", Func = function()
+    local text = Parry.Rec.text()
+    if text == "" then Notify("Recorder", "Nothing recorded yet.", 3); return end
+    if setclipboard then setclipboard(text); Notify("Recorder", ("Copied %d KB."):format(math.floor(#text / 1024)), 3)
+    else Notify("Recorder", "This executor can't copy to the clipboard.", 4) end
+end })
+Parry.onRecEnd = function(why)
+    pcall(function() Toggles.RecordBalls:SetValue(false) end)
+    Notify("Recorder", ("Done (%s): %s"):format(tostring(why), tostring(Parry.Rec.path)), 6)
+end
+task.spawn(function()
+    while isLive() do
+        pcall(function() Gui.RecLabel:SetText(Parry.Rec.status()) end)
+        task.wait(1)
+    end
+end)
 Gui.DBGB = Gui.Tabs.Debug:AddLeftGroupbox("Debug overlay", "bug")
 Gui.DBGB:AddToggle("DebugUI", {
     Text = "Debug overlay", Default = false,
