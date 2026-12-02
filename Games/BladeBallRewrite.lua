@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.6.9"
+local SCRIPT_VERSION = "rewrite-0.7.0"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -258,6 +258,7 @@ do
     local S = {
         autoparry = false, triggerbot = false, parry_mode = "Remote",
         one_parry_capture = true, rescue_press = true, preparry = false, preparry_range = 30, hp_preparry = true, dot_protect = true,
+        fast_follow = false,
         accuracy = 50, accuracy_base = 50, smart_timing = false,
         random_accuracy = false, random_accuracy_amount = 10,
         target_mode = 1, target_method = "Angle", curve_mode = 1, random_curve = false,
@@ -2647,6 +2648,42 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
             if AP.shot then AP.shot.pre = true end
         end
     end
+    -- Close & fast follow-up (its own toggle, off by default). Your parry just landed, and the player you sent it
+    -- to is so close at this speed that their return will land before your ping lets you even see it: press
+    -- once more right away so a parry is up for it. One press per hit, not spam; skipped when auto spam already
+    -- has the clash, during ability holds and detections, and in a crowd unless you're their likely target.
+    function AP.followUp(ball)
+        local st = tracked[ball]
+        local root = apRoot()
+        if not (st and root and ball.Parent) or st.hold or blocked(ball) then return end
+        local now = clock_()
+        if Util.hasClash(ball, now) then return end
+        local X
+        for i = #st.swaps, 1, -1 do
+            local sw = st.swaps[i]
+            if sw.to == me and type(sw.from) == 'string' and sw.from ~= '' and sw.from ~= me then X = sw.from; break end
+        end
+        local their = X and charRoot(X)
+        if not their then return end
+        if AP.alive() ~= 2 and not AP.likelyNext(X, st, root, their) then return end
+        local r_lo, r_mid, r_hi = AP.reach(AP.kind())
+        local speed = ballVel(ball).Magnitude * AP.GROWTH
+        local gap = (their.Position - root.Position).Magnitude
+        local flight = math.max(gap - Core.ap_gap(ball, speed), 0) / math.max(speed, 1)
+        if speed < 250 or flight > r_hi + 0.06 then return end
+        task.defer(function()
+            if not active or not isLive() or not ball.Parent then return end
+            local t = clock_()
+            local W = parryWin() or 0.5
+            local info = { speed = speed, dist = gap, eta = flight, lead = 0, A_lo = flight - r_hi, A_mid = flight - r_mid,
+                A_hi = flight - r_lo, reach = r_mid, spread = 0 }
+            if fire(st, t, ("follow-up (%s returns it in %.0fms)"):format(X, flight * 1000), info, ball) then
+                st.preparried, st.preparry_until = true, t + r_hi + W + 0.15
+                Core.pending, Core.watch = nil, nil
+                if AP.shot then AP.shot.pre = true end
+            end
+        end)
+    end
     function AP.recordShot(info, how, now, ball)
         AP.shot = { t = now, how = how, key = how ~= "remote", sends = Core.sends, ball = ball,
             raw = info and info.A_mid and (info.A_mid - AP.cal.bias), spread = info and info.spread }
@@ -3431,6 +3468,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
             for _, st in pairs(tracked) do if st.target == me and st.pass_open and st.parried then st.landed = true end end
         end
         spamInstant()
+        if S.fast_follow and S.autoparry and not S.triggerbot and firedBall then AP.followUp(firedBall) end
         if S.autoparry and not S.triggerbot then
             local root = apRoot()
             if root then
@@ -4126,6 +4164,11 @@ Gui.PP:AddToggle("DotProtect", {
     Text = "Dot protection", Default = true,
     Tooltip = "Pre-parry for anyone within 20 studs, on by default: a point-blank dot lands before your ping lets you react. Same rules as pre-parry: only when parrying ahead catches more of that player's returns (their real dots and curves) than reacting would.",
     Callback = function(v) S.dot_protect = v end,
+})
+Gui.PP:AddToggle("FastFollowUp", {
+    Text = "Close & fast follow-up", Default = false,
+    Tooltip = "Off by default. When your parry lands and the player you sent it to is so close at this speed that their return would reach you before your ping lets you see it, presses once more right away (one press per hit, not spam). Only with Auto parry on; skipped when auto spam has the clash, during ability holds, and in a crowd unless you're their likely target. Can waste a parry if they hold it or send it wide.",
+    Callback = function(v) S.fast_follow = v end,
 })
 Gui.PP:AddToggle("HighPingPreParry", {
     Text = "Auto pre-parry in 1v1", Default = true,
