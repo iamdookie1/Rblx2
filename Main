@@ -173,6 +173,9 @@ local GameIds = {
     [10769835283] = { Name = 'Depth Incremental', Script = 'Games/DepthIncremental.lua' },
     [8307114974] = { Name = 'Operation One', Script = 'Games/OperationOne.lua' },
     [10772281976] = { Name = 'Unstable SMP FFA', Script = 'Games/UnstableSMP.lua' },
+    -- Sidestrike Soccer (game 10772569320): by game id so it loads in the lobby (72198716631731)
+    -- and in the match place (88690722238020) alike.
+    [10772569320] = { Name = 'Sidestrike Soccer', Script = 'Games/SidestrikeSoccer.lua' },
     [911750776] = { Name = 'Broken Bones IV', Script = 'Games/BrokenBones.lua' },
     [7872343282] = { Name = 'OVERKILL', Script = 'Games/Overkill.lua', AutoLoad = true },
     [9845585365] = { Name = 'Dodge or Die', Script = 'Games/DodgeOrDie.lua', AutoLoad = true },
