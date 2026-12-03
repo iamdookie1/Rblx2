@@ -75,9 +75,8 @@ local Settings = {
     TrainerCarX = -20, TrainerCarY = 1.6, TrainerBoost = 100, TrainerInfinite = true, TrainerFacing = "Right",
     SlowMo = 1,
     -- input assists
-    AssistAnywhere = false, AssistAim = false, AssistAimBlend = 1, AssistBoost = false, AssistFlip = false,
-    AssistRecover = false, AssistKickoff = false, Bot = false, BotShoot = true, AssistMinAngle = 25,
-    AssistFlipRange = 14, KickoffFlipDist = 26,
+    AssistAnywhere = true, AssistAim = false, AssistBoost = false, AssistFlip = false, AssistRecover = false,
+    AssistKickoff = false, AssistStrike = false, Bot = false,
     -- visuals
     FovOffset = 0, LowEffects = false, CalmCamera = false,
     -- misc
@@ -522,9 +521,9 @@ do
         return last.x, last.y
     end
     function Pred.step(snap)
-        if not Settings.Predict or not snap then
+        if not (Settings.Predict or Pred.needed) or not snap then
             Pred.job = nil
-            Pred.status = Settings.Predict and "No match to read" or "Off"
+            Pred.status = (Settings.Predict or Pred.needed) and "No match to read" or "Off"
             return
         end
         local now = os.clock()
@@ -551,28 +550,391 @@ do
     end
 end
 
+--// The brain \\--
+-- Everything the bot and the assists decide, written for a car that attacks +x with its goal at -x (the
+-- view mirrors team 2). It was built and tuned against the game's own physics modules: ground strikes,
+-- aerial intercepts, kickoffs and defence were run thousands of ticks at a time in the real SS2D world.
+-- The time tables below are measured from that physics: seconds for a car to cover D studs along +x
+-- from speed V0, plain and boosting.
+local Brain = {}
+Brain.__index = Brain
+
+-- Measured on the game's own physics: seconds to cover D studs along +x starting at speed V0, plain / boosting.
+local DS = { 0, 5, 10, 15, 20, 30, 40, 60, 80, 100 }
+local V0S = { -46, -20, 0, 20, 46, 70 }
+local T_PLAIN = {
+    { 0, 1.28, 1.45, 1.58, 1.70, 1.93, 2.15, 2.60, 3.03, 3.47 },
+    { 0, 0.58, 0.77, 0.90, 1.03, 1.27, 1.48, 1.92, 2.37, 2.80 },
+    { 0, 0.37, 0.53, 0.67, 0.78, 1.02, 1.23, 1.68, 2.12, 2.55 },
+    { 0, 0.20, 0.35, 0.48, 0.60, 0.83, 1.07, 1.50, 1.93, 2.37 },
+    { 0, 0.12, 0.25, 0.37, 0.47, 0.70, 0.92, 1.35, 1.78, 2.22 },
+    { 0, 0.12, 0.25, 0.37, 0.47, 0.70, 0.92, 1.35, 1.78, 2.22 },
+}
+local T_BOOST = {
+    { 0, 0.62, 0.77, 0.88, 0.98, 1.17, 1.32, 1.62, 1.90, 2.18 },
+    { 0, 0.42, 0.57, 0.67, 0.77, 0.95, 1.10, 1.40, 1.68, 1.97 },
+    { 0, 0.27, 0.40, 0.50, 0.58, 0.77, 0.92, 1.20, 1.48, 1.78 },
+    { 0, 0.18, 0.30, 0.40, 0.48, 0.65, 0.82, 1.10, 1.38, 1.67 },
+    { 0, 0.12, 0.22, 0.30, 0.38, 0.55, 0.70, 0.98, 1.27, 1.55 },
+    { 0, 0.07, 0.14, 0.21, 0.29, 0.43, 0.57, 0.86, 1.14, 1.43 },
+}
+local function interp(tbl, v0, d)
+    -- bilinear over (v0, d)
+    local i = 1
+    while i < #V0S - 1 and v0 > V0S[i + 1] do i += 1 end
+    local f = (v0 - V0S[i]) / (V0S[i + 1] - V0S[i])
+    f = f < 0 and 0 or (f > 1 and 1 or f)
+    local j = 1
+    while j < #DS - 1 and d > DS[j + 1] do j += 1 end
+    local g
+    if d > DS[#DS] then
+        g = 1
+        j = #DS - 1
+        local t = tbl[i][#DS] * (1 - f) + tbl[i + 1][#DS] * f
+        return t + (d - DS[#DS]) / 70
+    end
+    g = (d - DS[j]) / (DS[j + 1] - DS[j])
+    local a = tbl[i][j] * (1 - g) + tbl[i][j + 1] * g
+    local b = tbl[i + 1][j] * (1 - g) + tbl[i + 1][j + 1] * g
+    return a * (1 - f) + b * f
+end
+-- Seconds for a car at x moving with vx to get to tx (any direction).
+function Brain.eta(x, vx, boost, tx)
+    local d = tx - x
+    local dir = d >= 0 and 1 or -1
+    local v0 = vx * dir
+    d = math.abs(d)
+    if d < 0.01 then return 0 end
+    return interp(boost > 6 and T_BOOST or T_PLAIN, v0, d)
+end
+
+-- Car height (centre) after holding jump for t seconds, measured, to estimate how long a jump takes to reach a height.
+local JY = { { 0, 1.6 }, { 0.1, 3.06 }, { 0.2, 4.99 }, { 0.3, 7.23 }, { 0.4, 9.21 }, { 0.5, 10.88 }, { 0.6, 12.24 }, { 0.7, 13.29 }, { 0.8, 14.02 }, { 0.9, 14.45 }, { 1.0, 14.57 } }
+function Brain.riseTime(y)
+    if y <= JY[1][2] then
+        return 0
+    end
+    for i = 2, #JY do
+        if y <= JY[i][2] then
+            local a, b = JY[i - 1], JY[i]
+            return a[1] + (b[1] - a[1]) * (y - a[2]) / (b[2] - a[2])
+        end
+    end
+    return 1.0
+end
+
+Brain.P = {
+    kickoffFlipDist = 22,   -- start the kickoff jump this far from the ball (centre to centre)
+    kickoffDodge = 0.05,    -- seconds between the kickoff jump and its dodge
+    contactOff = 6.3,       -- car centre sits this far behind the ball centre at the touch
+    flipLead = 0.16,        -- start the jump this long before the predicted touch
+    dodgeDelay = 0.09,      -- jump to dodge
+    hopExtra = 9,           -- hop over the ball this much farther than the bare minimum
+    gCar = 31, aBoost = 62, -- measured: car gravity and boost acceleration in the air (studs/s^2)
+    airSlack = 0.8,         -- plan aerials with this fraction of the boost acceleration
+    dodgeRange = 6.5,       -- dodge into the ball from this close in the air
+    airMinT = 0.35,         -- shortest aerial plan
+    airLoose = 1.7,         -- the assists also aim at a plan this much harder than the boost allows (best effort)
+    wrongSidePenalty = 1.2, -- seconds added to a teammate's arrival when the ball is already behind it
+    supportOff = 24,        -- a supporting car waits this far goal-side of the ball
+}
+
+function Brain.new(p)
+    local self = setmetatable({}, Brain)
+    self.p = {}
+    for k, v in pairs(Brain.P) do self.p[k] = v end
+    for k, v in pairs(p or {}) do self.p[k] = v end
+    self.st = { mode = "none", t0 = 0, n = 0 }
+    return self
+end
+
+local function sign(x) return x < 0 and -1 or 1 end
+local function clamp(x, a, b) return x < a and a or (x > b and b or x) end
+
+-- ball at path sample k (1 = now); falls back to a straight line when there is no forecast
+local function ballPos(v, k)
+    local pth = v.path
+    if pth then return pth.x[k], pth.y[k], pth.vx[k], pth.vy[k] end
+    local t = (k - 1) * 0.05
+    return v.ball.x + v.ball.vx * t, math.max(v.ball.y + v.ball.vy * t, 4.75), v.ball.vx, v.ball.vy
+end
+local function pathInfo(v)
+    local pth = v.path
+    if pth then return pth.n, pth.dt end
+    return 40, 0.05
+end
+
+-- Where the ball's path can be met in the air from the car's state (vy0 overrides the car's vertical speed,
+-- for a plan that starts with a jump). Returns k, tc, ax, ay, |a|, tx, ty, infeasible.
+local function airPlan(self, v, vy0)
+    local p, me = self.p, v.me
+    local K, dtp = pathInfo(v)
+    local best, bestMag
+    for k = 2, K do
+        local tc = (k - 1) * dtp
+        if tc >= p.airMinT then
+            local bx, by = ballPos(v, k)
+            if by < v.cfg.H - 6 then
+                local tx, ty = bx - 1.5, by - 1.0 -- aim for the nose-side of the ball
+                local ax = 2 * (tx - me.x - me.vx * tc) / (tc * tc)
+                local ay = 2 * (ty - me.y - (vy0 or me.vy) * tc) / (tc * tc) + p.gCar
+                local m = math.sqrt(ax * ax + ay * ay)
+                if m <= p.aBoost * p.airSlack then
+                    return k, tc, ax, ay, m, tx, ty
+                end
+                if not bestMag or m < bestMag then
+                    bestMag = m
+                    best = { k, tc, ax, ay, m, tx, ty }
+                end
+            end
+        end
+    end
+    if best then return best[1], best[2], best[3], best[4], best[5], best[6], best[7], true end
+    return nil
+end
+Brain.airPlan = airPlan
+
+-- Earliest time (s) a car could be left of the ball at contact distance, using the ETA tables. Cars on the wrong side pay a detour.
+local function arriveTime(self, v, c)
+    local p = self.p
+    local K, dtp = pathInfo(v)
+    for k = 2, K do
+        local t = (k - 1) * dtp
+        local bx = ballPos(v, k)
+        local e = Brain.eta(c.x, c.vx, c.boost, bx - p.contactOff)
+        if c.x > bx + 1 then e = e + p.wrongSidePenalty end
+        if e <= t then return t end
+    end
+    return 99
+end
+
+-- Am I the one who should go for the ball? Everyone else holds a goal-side spot.
+function Brain:isFirst(v)
+    local me = v.me
+    local mine = arriveTime(self, v, me)
+    local best, bestSlot = mine, me.slot or 0
+    local mates = 0
+    for _, c in ipairs(v.cars) do
+        if not c.mine and c.team == 1 then
+            mates += 1
+            local t = arriveTime(self, v, c)
+            if t < best - 0.05 or (math.abs(t - best) <= 0.05 and (c.slot or 0) < bestSlot) then
+                best, bestSlot = t, c.slot or 0
+            end
+        end
+    end
+    return bestSlot == (me.slot or 0), mates
+end
+
+local function startAir(st, now, hold, dodge, delay, boost, dur, dx, dy, ddx, ddy)
+    st.mode, st.t0, st.hold, st.dodge, st.delay, st.boost, st.dur = "air", now, hold, dodge, delay, boost, dur
+    st.dodged = false
+    st.dx, st.dy, st.ddx, st.ddy = dx, dy, ddx or dx, ddy or dy
+end
+
+-- A jump (and maybe a dodge) already under way. Returns sx, sy, jp, jh, b, or nil when nothing is scripted.
+function Brain:continue(v)
+    local st, me = self.st, v.me
+    if st.mode ~= "air" then return nil end
+    local dt = v.now - st.t0
+    if dt < 0 then
+        st.mode = "none"
+        return nil
+    end
+    local sx, sy, jp, jh, b = st.dx, st.dy, false, dt < st.hold, false
+    if st.dodge and not st.dodged and dt >= st.delay then
+        jp = true
+        st.dodged = true
+        sx, sy = st.ddx, st.ddy
+    end
+    b = st.boost and me.boost > 2 and (not st.dodged or dt < st.delay + 0.35)
+    if me.grounded and dt > 0.25 or dt > (st.dur or 2.2) then
+        st.mode = "none"
+        return nil
+    end
+    if st.dodged and dt > st.delay + 0.45 then
+        sx, sy = me.nx, 0
+        b = false
+    end
+    return sx, sy, jp, jh, b
+end
+
+-- The opening hit: straight at the ball with boost, jump and flip into it.
+function Brain:kickoff(v)
+    local p, st, me, ball = self.p, self.st, v.me, v.ball
+    local dx = ball.x - me.x
+    local isKick = math.abs(ball.x) < 1.5 and ball.y < v.cfg.BR + 2 and math.abs(ball.vx) + math.abs(ball.vy) < 3 and (v.sinceKick or 0) < 6
+    if not (isKick and me.grounded and dx > 0) then return nil end
+    if dx <= p.kickoffFlipDist then
+        startAir(st, v.now, 0.1, true, p.kickoffDodge, true, nil, 1, 0)
+        return 1, 0, true, true, true
+    end
+    return 1, 0, false, false, me.boost > 1
+end
+
+-- In the air: fly at the ball, dodge into it, or level out for the landing. `loose` (the assists) also follows
+-- a plan that is a bit too hard to make, as the best effort.
+function Brain:air(v, loose)
+    local p, me, ball = self.p, v.me, v.ball
+    local dx = ball.x - me.x
+    local k, tc, ax, ay, m, tx, ty, infeasible = airPlan(self, v, nil)
+    local info = k and string.format("air k=%d tc=%.2f a=%.0f%s", k, tc, m, infeasible and "!" or "") or "air none"
+    if k and (not infeasible or (loose and m <= p.aBoost * p.airLoose)) and dx > -3 and me.y > 2.5 then
+        local ux, uy = ax / m, ay / m
+        if m < 3 then ux, uy = me.nx, me.ny end
+        local sx, sy, jp = ux, uy, false
+        local b = me.boost > 2 and (me.nx * ux + me.ny * uy) > 0.9 and m > 6
+        local dist = math.sqrt((ball.x - me.x) ^ 2 + (ball.y - me.y) ^ 2)
+        if me.flip and dist <= p.dodgeRange and ball.vx - me.vx < 25 then
+            jp = true
+            local ex, ey = ball.x - me.x, ball.y - me.y
+            local em = math.sqrt(ex * ex + ey * ey)
+            sx, sy = ex / em, ey / em
+        end
+        return sx, sy, jp, false, b, info, true
+    end
+    return (me.vx >= 0 and 1 or -1), 0, false, false, false, info, false
+end
+
+-- When my car, carried on at its speed, reaches the ball (seconds, and where), or nil.
+function Brain:contact(v)
+    local p, me = self.p, v.me
+    local K, dtp = pathInfo(v)
+    local carV = math.max(me.vx, 0)
+    for k = 1, K do
+        local t = (k - 1) * dtp
+        local bx, by = ballPos(v, k)
+        if bx - (me.x + carV * t) <= p.contactOff + 1 and bx > me.x + carV * t - 3 then
+            return t, bx, by
+        end
+    end
+    return nil
+end
+
+-- Time to jump and flip into a ball on the ground ahead of me: starts the maneuver and returns the first inputs.
+function Brain:strike(v)
+    local p, me = self.p, v.me
+    if not me.grounded or v.ball.x - me.x <= 0 then return nil end
+    local tHit, _, hitY = self:contact(v)
+    if tHit and hitY < 9.5 and tHit <= p.flipLead then
+        startAir(self.st, v.now, 0.1, true, p.dodgeDelay, true, nil, 1, 0)
+        return 1, 0, true, true, true
+    end
+    return nil
+end
+
+-- On the ground: strike, jump for a high ball, hop over a ball behind me, or get back.
+function Brain:ground(v)
+    local p, st, me, ball = self.p, self.st, v.me, v.ball
+    local dx = ball.x - me.x
+    local tHit = self:contact(v)
+    local info = string.format("dx=%.1f tHit=%s", dx, tHit and string.format("%.2f", tHit) or "-")
+    if dx > 0 then
+        local sx, b = 1, me.boost > 3 and dx > 10 and me.vx < 68
+        local ssx, ssy, sjp, sjh, sb = self:strike(v)
+        if ssx then
+            return ssx, ssy, sjp, sjh, sb, info .. " strike"
+        end
+        -- a ball I can only meet in the air: jump and fly at it once that works out
+        local k, tc, ax, ay, m, _, _, infeasible = airPlan(self, v, 17)
+        if k and not infeasible and tc >= 0.45 and tc < 1.6 and dx < 60 then
+            local _, by = ballPos(v, k)
+            if by > 9 then
+                local ux, uy = ax / m, ay / m
+                startAir(st, v.now, 0.2, false, 0, false, 0.22, ux, uy)
+                return ux, uy, true, true, false, info .. string.format(" jump k=%d", k)
+            end
+        end
+        return sx, 0, false, false, b, info
+    end
+    -- the ball is behind me: hop over it when I am gaining on it, otherwise fall back to my goal
+    local closing = -me.vx + ball.vx
+    if ball.y < 9.5 and -dx < 60 and me.vx < -15 and closing > 8 then
+        local lead = closing * 0.47 + 7.4 + p.hopExtra
+        if -dx <= lead then
+            startAir(st, v.now, 0.6, false, 0, false, nil, -1, 0)
+            return -1, 0, true, true, false, info .. " hop"
+        end
+    end
+    return -1, 0, false, false, me.boost > 3 and -dx > 14, info .. " back"
+end
+
+-- A supporting car holds a spot goal-side of the ball.
+function Brain:support(v)
+    local p, me, ball = self.p, v.me, v.ball
+    local rank = 0
+    for _, c in ipairs(v.cars) do
+        if not c.mine and c.team == 1 and (c.x < me.x or (c.x == me.x and (c.slot or 0) < (me.slot or 0))) then rank += 1 end
+    end
+    local spot = clamp(ball.x - p.supportOff - rank * 10, -v.cfg.W + 10, v.cfg.W - 40)
+    local gap = spot - me.x
+    local sx = clamp(gap * 0.12 - me.vx * 0.02, -1, 1)
+    local b = me.boost > 40 and gap > 25 and me.vx < 60
+    if not me.grounded then return me.nx, 0, false, false, false end
+    return sx, 0, false, false, b
+end
+
+-- One tick of full autoplay: returns sx, sy, jp, jh, b (+ a short status string).
+function Brain:step(v)
+    local st, me = self.st, v.me
+    st.n += 1
+    local sx, sy, jp, jh, b = self:continue(v)
+    if sx then return sx, sy, jp, jh, b, "maneuver" end
+    local first, mates = self:isFirst(v)
+    st.first = first
+    local info
+    if first then
+        sx, sy, jp, jh, b = self:kickoff(v)
+        if sx then return sx, sy, jp, jh, b, "kickoff" end
+    end
+    if mates > 0 and not first then
+        sx, sy, jp, jh, b = self:support(v)
+        return sx, sy, jp, jh, b, "support"
+    end
+    if not me.grounded then
+        local aiming
+        sx, sy, jp, jh, b, info, aiming = self:air(v)
+        st.still = 0
+        return sx, sy, jp, jh, b, info
+    end
+    sx, sy, jp, jh, b, info = self:ground(v)
+    -- Wedged against something (a goal lip, a wall corner): trying to drive, grounded, not moving, ball far away.
+    -- A jump with a dodge toward the ball gets out of nearly anything.
+    local dt = clamp(v.now - (st.lastNow or v.now), 0, 0.1)
+    st.lastNow = v.now
+    local ball = v.ball
+    local far = (ball.x - me.x) ^ 2 + (ball.y - me.y) ^ 2 > 64
+    if far and (sx ~= 0 or b) and me.vx * me.vx + me.vy * me.vy < 9 then
+        st.still = (st.still or 0) + dt
+    else
+        st.still = math.min(st.still or 0, 0)
+        if st.still < 0 then st.still += dt end
+    end
+    if st.still > 0.8 then
+        st.still = -1.5
+        st.unsticks = (st.unsticks or 0) + 1
+        local dir = sign(ball.x - me.x)
+        startAir(st, v.now, 0.35, true, 0.4, true, 1.3, dir, 0)
+        return dir, 0, true, true, true, "unstick"
+    end
+    return sx, sy, jp, jh, b, info
+end
+
 --// Reaching the ball \\--
 -- A straight-line drive and boost estimate (it ignores jumping): how long a car needs to get to a point,
 -- and the first point on the ball's predicted path it could be at in time.
 local Intercept = {}
 do
+    -- Seconds for a car to get to a point: the measured ground tables for the sideways part, plus the rise
+    -- for height (a jump reaches about 14 studs; beyond that it takes boost).
     function Intercept.eta(c, x, y)
-        local P = Game.cfg().P or {}
-        local boosting = c.boost > 4
-        local cap = boosting and (P.boostSpeed or 82) or (P.maxSpeed or 52)
-        local acc = boosting and (P.boostAccel or 115) or (P.accel or 150)
-        local dx, dy = x - c.x, y - c.y
-        local d = hyp(dx, dy)
-        if d < 0.01 then
-            return 0
+        local t = Brain.eta(c.x, c.vx, c.boost, x)
+        local up = y - 8
+        if up > 0 then
+            local rise = up <= 6 and Brain.riseTime(up + 8) or (0.95 + (up - 6) / 24)
+            t = math.max(t, rise)
         end
-        local v0 = math.clamp((c.vx * dx + c.vy * dy) / d, 0, cap)
-        local tAcc = (cap - v0) / acc
-        local dAcc = (v0 + cap) / 2 * tAcc
-        if d <= dAcc then
-            return (-v0 + math.sqrt(v0 * v0 + 2 * acc * d)) / acc
-        end
-        return tAcc + (d - dAcc) / cap
+        return t
     end
     -- Time until the car could be on the ball, and where, from the current prediction.
     function Intercept.first(c, snap)
@@ -957,222 +1319,182 @@ do
     Overlay.text = text
 end
 
---// Input: assists, the chase bot and the ghost recorder \\--
+--// Input: autoplay, assists and the ghost recorder \\--
 -- Controls.sample() is what both the online prediction and freeplay read for the car's inputs every tick,
 -- and the server simulates those same inputs. This wraps it: the game's own result goes in, and (only
--- when an assist is on and allowed) an adjusted result comes out. Anything that goes wrong falls back to
--- the game's own inputs untouched.
-local Input = { hooked = false }
+-- when autoplay or an assist is on and allowed) an adjusted result comes out. Anything that goes wrong
+-- falls back to the game's own inputs untouched.
+local Input = { hooked = false, tick = 0, ticks = 0 }
 local Ghost = { recording = false, playing = false, frames = {}, i = 0, shot = nil, status = "Idle" }
-local Assist = { holdUntil = 0, lastFlip = -10, combo = nil, kick = nil, status = "Off" }
-local Bot = {}
+local Assist = { status = "Off" }
+local Bot = { brain = Brain.new(), status = "Off", cache = { path = nil, shift = nil, side = nil, data = nil } }
 do
-    local function noseDot(me, ux, uy)
-        return math.cos(me.a) * me.fs * ux + math.sin(me.a) * me.fs * uy
-    end
-    -- The first point on the ball's path this car could be at in time, or the ball itself.
-    local function target(me, snap)
-        local left, tx, ty = Intercept.first(me, snap)
-        return tx, ty, left
-    end
-    -- Point the stick (a world direction: the nose target in the air) at (tx, ty). Returns the unit
-    -- direction and the distance, or nil when already on top of it.
-    local function aim(out, me, tx, ty, blend)
-        local dx, dy = tx - me.x, ty - me.y
-        local d = hyp(dx, dy)
-        if d < 0.5 then
+    --// the brain's view of the match: mirrored so my team attacks +x, with the ball's forecast \\--
+    -- The forecast was made a moment ago; its first samples are already in the past.
+    function Bot.path(side)
+        local path = Pred.path
+        if not path then
             return nil
         end
-        local ux, uy = dx / d, dy / d
-        local mag = hyp(out.sx, out.sy)
-        local ox, oy = ux, uy
-        if mag > 0.05 and blend < 1 then
-            ox, oy = out.sx / mag * (1 - blend) + ux * blend, out.sy / mag * (1 - blend) + uy * blend
-            local m = hyp(ox, oy)
-            if m > 1e-6 then
-                ox, oy = ox / m, oy / m
+        local pts = path.points
+        local shift = math.floor((os.clock() - Pred.clock) / 0.05 + 0.5)
+        local c = Bot.cache
+        if c.path == path and c.shift == shift and c.side == side then
+            return c.data
+        end
+        local n = #pts - shift
+        local data = nil
+        if n >= 2 then
+            data = { n = n, dt = 0.05, x = {}, y = {}, vx = {}, vy = {} }
+            for i = 1, n do
+                local pt = pts[i + shift]
+                data.x[i], data.y[i], data.vx[i], data.vy[i] = pt.x * side, pt.y, pt.vx * side, pt.vy
             end
         end
-        out.sx, out.sy = ox, oy
-        return ux, uy, d
+        c.path, c.shift, c.side, c.data = path, shift, side, data
+        return data
     end
-    local function boostIfAligned(out, me, ux, uy)
-        if me.boost > 2 and noseDot(me, ux, uy) >= math.cos(math.rad(Settings.AssistMinAngle)) then
-            out.b = true
+    function Bot.view(snap, now)
+        local me = snap and snap.mine
+        if not me then
+            return nil
         end
-    end
-    local function jump(out, now)
-        out.jp, out.jh = true, true
-        Assist.holdUntil = now + 0.2
-    end
-    -- A jump, then 0.1 s later a dodge toward (ux, uy). `start` begins one; returns true while one runs.
-    function Assist.runCombo(out, now, ux, uy, start)
-        local c = Assist.combo
-        if not c then
-            if not start then
-                return false
+        local cfg = Game.cfg()
+        local side = me.team == 1 and 1 or -1
+        local cars, mine = {}, nil
+        for _, c in snap.cars do
+            local car = {
+                slot = c.slot, team = c.team == me.team and 1 or 2, x = c.x * side, y = c.y, vx = c.vx * side, vy = c.vy,
+                nx = math.cos(c.a) * c.fs * side, ny = math.sin(c.a) * c.fs, boost = c.boost, grounded = c.grounded,
+                flip = c.flip, mine = c.mine,
+            }
+            cars[#cars + 1] = car
+            if c.mine then
+                mine = car
             end
-            Assist.combo = { at = now }
-            jump(out, now)
-            return true
         end
-        if now - c.at >= 0.1 then
-            out.jp = true
-            out.sx, out.sy = ux, uy
-            Assist.combo = nil
-            Assist.lastFlip = now
+        if not mine then
+            return nil
         end
-        return true
+        local b = snap.ball
+        return {
+            now = now, me = mine, ball = { x = b.x * side, y = b.y, vx = b.vx * side, vy = b.vy }, cars = cars, side = side,
+            cfg = { W = cfg.W, H = cfg.H, GT = cfg.GT, BR = cfg.BR }, path = Bot.path(side),
+        }
     end
-
-    -- The kickoff run: straight at the ball with boost, then a jump and a flip into it.
-    function Assist.kickoff(out, me, snap, now)
-        local b, cfg = snap.ball, Game.cfg()
-        local atCenter = math.abs(b.x) < 2 and b.y < cfg.BR + 4 and hyp(b.vx, b.vy) < 2
-        local k = Assist.kick
-        if not k then
-            if not (atCenter and me.grounded and math.abs(me.x) > 12) then
-                return false
-            end
-            k = { stage = "drive" }
-            Assist.kick = k
-        end
-        if k.stage == "done" then
-            if not atCenter then
-                Assist.kick = nil
-            end
+    -- Only the classic soccer rules are understood (the goal is the whole end wall below the crossbar).
+    function Bot.supported()
+        local cs = Game.mod("ClientState")
+        local mode = cs and cs.mode
+        return mode == nil or mode == "soccar"
+    end
+    -- Autoplay: one tick of the whole brain, written into `out` (the game's own input table).
+    function Bot.step(out, snap, now)
+        local v = Bot.view(snap, now)
+        if not v then
             return false
         end
-        local dirx = sign(b.x - me.x)
-        if dirx == 0 then
-            dirx = me.team == 1 and 1 or -1
-        end
-        out.sx, out.sy = dirx, 0
-        if me.boost > 0 then
-            out.b = true
-        end
-        if k.stage == "drive" then
-            if math.abs(b.x - me.x) <= Settings.KickoffFlipDist then
-                Assist.runCombo(out, now, dirx, 0, true)
-                k.stage = "flipping"
-            end
-        elseif k.stage == "flipping" then
-            if not Assist.runCombo(out, now, dirx, 0, false) then
-                k.stage = "done"
-            end
-        end
+        local sx, sy, jp, jh, b, info = Bot.brain:step(v)
+        out.sx, out.sy, out.jp, out.jh, out.b = sx * v.side, sy, jp, jh, b
+        out.r, out.rr, out.sf = false, false, false
+        Bot.status = (Bot.brain.st.first == false and "support" or "playing") .. " · " .. tostring(info)
         return true
     end
 
-    -- A simple chase: get behind the ball (from the goal we attack), drive at it, jump for high balls,
-    -- flip into it when close, and in the air point at where it will be.
-    function Bot.step(out, me, snap, now)
-        if Assist.kickoff(out, me, snap, now) then
-            return
-        end
-        local tx, ty = target(me, snap)
-        local attack = me.team == 1 and 1 or -1
-        if me.grounded then
-            local wrongSide = (me.x - tx) * attack > -2
-            local dirx = wrongSide and -attack or sign(tx - me.x)
-            if dirx == 0 then
-                dirx = attack
-            end
-            local gap = math.abs(tx - me.x)
-            out.sx, out.sy = dirx, 0
-            out.b = me.boost > 5 and (gap > 28 or (wrongSide and gap > 15)) and (me.fs == dirx or math.abs(me.vx) < 6) or false
-            if Assist.combo then
-                -- a flip is already under way: keep driving, then dodge toward the ball
-                local ux, uy = aim({ sx = 0, sy = 0 }, me, tx, ty, 1)
-                Assist.runCombo(out, now, ux or attack, uy or 0, false)
-                return
-            end
-            if not wrongSide then
-                if ty > 14 and gap < 20 then
-                    jump(out, now)
-                elseif Settings.BotShoot and ty < 12 and gap < Settings.AssistFlipRange and now - Assist.lastFlip > 1 then
-                    local ux, uy = aim({ sx = 0, sy = 0 }, me, tx, ty, 1)
-                    Assist.runCombo(out, now, ux or attack, uy or 0, true)
-                end
-            end
-        else
-            local ux, uy, d = aim(out, me, tx, ty, 1)
-            if ux then
-                boostIfAligned(out, me, ux, uy)
-                if me.flip and d <= Settings.AssistFlipRange and now - Assist.lastFlip > 0.5 then
-                    out.jp = true
-                    out.sx, out.sy = ux, uy
-                    Assist.lastFlip = now
-                end
-            end
-        end
-    end
-
+    --// assists: the human drives, the brain times the hard parts \\--
     function Assist.allowed()
         local cs = Game.mod("ClientState")
         return Settings.AssistAnywhere or (cs ~= nil and cs.localSim == true)
     end
     function Assist.wanted()
         return Settings.AssistAim or Settings.AssistBoost or Settings.AssistFlip or Settings.AssistRecover
-            or Settings.AssistKickoff or Settings.Bot
+            or Settings.AssistKickoff or Settings.AssistStrike or Settings.Bot
     end
     -- Adjusts one tick of input. Returns the adjusted table, or nil to leave the game's input alone.
-    function Assist.apply(out)
+    function Assist.apply(out, now)
         local ctl = Game.mod("Controls")
         local snap = Sim.snap
         local me = snap and snap.mine
         if not (ctl and type(ctl.isActive) == "function" and ctl.isActive() and me) then
             Assist.status = "Waiting for a match"
+            Bot.brain.st.mode = "none"
             return nil
         end
         if Sim.phase() ~= "Play" then
             Assist.status = "Waiting for play"
+            Bot.brain.st.mode = "none"
             return nil
         end
-        local now = os.clock()
-        if now < Assist.holdUntil then
-            out.jh = true
+        if not Bot.supported() then
+            Assist.status = "Autoplay and assists understand the Soccar rules only"
+            return nil
         end
         if Settings.Bot then
-            Bot.step(out, me, snap, now)
-            Assist.status = "Bot is playing"
+            if Bot.step(out, snap, now) then
+                Assist.status = "Autoplay: " .. Bot.status
+                return out
+            end
+            return nil
+        end
+        local v = Bot.view(snap, now)
+        if not v then
+            return nil
+        end
+        local brain, side = Bot.brain, v.side
+        local did = {}
+        -- a kickoff run or a flip already under way keeps going (they are the only maneuvers the assists start)
+        local st = brain.st
+        if st.mode == "air" and st.dodged and v.now - st.t0 > st.delay + 0.45 then
+            st.mode = "none" -- the flip is done: the car is yours again
+        end
+        local msx, msy, mjp, mjh, mb = brain:continue(v)
+        if msx then
+            out.sx, out.sy, out.jp, out.jh, out.b = msx * side, msy, mjp, mjh, mb
+            Assist.status = "Assisting: flip"
             return out
         end
-        local did = {}
-        if Settings.AssistKickoff and Assist.kickoff(out, me, snap, now) then
-            did[#did + 1] = "kickoff"
+        if Settings.AssistKickoff then
+            local ksx, ksy, kjp, kjh, kb = brain:kickoff(v)
+            if ksx then
+                out.sx, out.sy, out.jp, out.jh, out.b = ksx * side, ksy, kjp, kjh, kb
+                Assist.status = "Assisting: kickoff"
+                return out
+            end
         end
-        if Assist.combo then
-            Assist.runCombo(out, now, out.sx, out.sy, false)
-        end
-        if not me.grounded then
-            local tx, ty = target(me, snap)
-            local ux, uy, d
-            if Settings.AssistAim then
-                ux, uy, d = aim(out, me, tx, ty, Settings.AssistAimBlend)
-                if ux then
+        if v.me.grounded then
+            if Settings.AssistStrike and out.sx * side > -0.3 then
+                local ssx, ssy, sjp, sjh, sb = brain:strike(v)
+                if ssx then
+                    out.sx, out.sy, out.jp, out.jh, out.b = ssx * side, ssy, sjp, sjh, sb
+                    did[#did + 1] = "flip hit"
+                end
+            end
+        else
+            local asx, asy, ajp, _, ab, _, aiming = brain:air(v, true)
+            local wx, wy = asx * side, asy -- the plan's direction, in the world
+            local hx, hy = out.sx, out.sy
+            local hm = math.sqrt(hx * hx + hy * hy)
+            -- steering hard somewhere else is always the player's call
+            local opposed = hm > 0.5 and (hx * wx + hy * wy) / hm < 0.5
+            local steered = false
+            if aiming and not opposed then
+                if Settings.AssistAim then
+                    out.sx, out.sy, steered = wx, wy, true
                     did[#did + 1] = "aim"
                 end
-            else
-                local dx, dy = tx - me.x, ty - me.y
-                d = hyp(dx, dy)
-                if d > 0.5 then
-                    ux, uy = dx / d, dy / d
+                if Settings.AssistBoost and ab then
+                    out.b = true
+                    did[#did + 1] = "boost"
+                end
+                if Settings.AssistFlip and ajp and v.me.flip then
+                    out.jp, out.sx, out.sy, steered = true, wx, wy, true
+                    did[#did + 1] = "flip"
                 end
             end
-            if ux and Settings.AssistBoost then
-                boostIfAligned(out, me, ux, uy)
-                did[#did + 1] = "boost"
-            end
-            if ux and Settings.AssistFlip and me.flip and d <= Settings.AssistFlipRange and now - Assist.lastFlip > 0.5 and me.y > 2.5 then
-                out.jp = true
-                out.sx, out.sy = ux, uy
-                Assist.lastFlip = now
-                did[#did + 1] = "flip"
-            end
-            if Settings.AssistRecover and not (Settings.AssistAim and ux and d < 80) then
-                out.sx, out.sy = me.fs, 0
-                did[#did + 1] = "recover"
+            if not steered and Settings.AssistRecover and hm < 0.35 then
+                -- flat, the way the car faces
+                out.sx, out.sy = snap.mine.fs, 0
+                did[#did + 1] = "level out"
             end
         end
         Assist.status = #did > 0 and ("Assisting: " .. table.concat(did, ", ")) or "On, nothing to do right now"
@@ -1193,14 +1515,18 @@ do
         end
         local out = { sx = sx, sy = sy, jp = jp, jh = jh, b = b, r = r, rr = rr, sf = sf }
         if Assist.wanted() and Assist.allowed() then
-            local adjusted = Assist.apply(out)
+            -- the world has moved on since the frame's snapshot: read it again for this very tick
+            Sim.read()
+            local adjusted = Assist.apply(out, Input.tick / 60)
             if adjusted then
                 out = adjusted
             end
         elseif not Assist.wanted() then
             Assist.status = "Off"
+            Bot.brain.st.mode = "none"
         else
-            Assist.status = "Waiting for freeplay (or allow online)"
+            Assist.status = "Waiting for freeplay (or allow real matches)"
+            Bot.brain.st.mode = "none"
         end
         if Ghost.recording and active then
             table.insert(Ghost.frames, { out.sx, out.sy, out.jp, out.jh, out.b, out.r, out.rr, out.sf })
@@ -1217,6 +1543,10 @@ do
         end
         local orig = ctl.sample
         ctl.sample = function(...)
+            -- the game passes the tick it is about to simulate: timing runs on ticks, not on frames
+            local t = ...
+            Input.ticks += 1
+            Input.tick = type(t) == "number" and t or Input.ticks
             local sx, sy, jp, jh, b, r, rr, sf = orig(...)
             if not alive() then
                 return sx, sy, jp, jh, b, r, rr, sf
@@ -1238,8 +1568,9 @@ do
         end
         Input.hooked = false
     end
-    -- Hooks only once something needs it.
+    -- Hooks only once something needs it; the predictor runs for the brain even with its overlay off.
     function Input.ensure()
+        Pred.needed = Assist.wanted() and Assist.allowed()
         if not Input.hooked and (Assist.wanted() or Ghost.recording or Ghost.playing) then
             Input.hook()
         end
@@ -1927,25 +2258,21 @@ do
 end
 
 do
-    local Tab = Window:AddTab("Assist", "wand", "Input assists and a chase bot")
-    local W = Tab:AddLeftGroupbox("Where", "shield")
-    toggle(W, "AssistAnywhere", "Allow in real matches", "Off keeps every assist to freeplay. On works online too, because the server simulates the inputs you send: that is competitive play against other people, so it is your call")
-    status(W, function()
+    local Tab = Window:AddTab("Assist", "wand", "Autoplay and input assists")
+    local B = Tab:AddLeftGroupbox("Autoplay", "bot")
+    toggle(B, "Bot", "Autoplay", "Plays the car for you with a brain tuned on the game's own physics: kickoff, driving to where the ball will be, flip hits, aerials, shots at goal, defending, and passing the first touch to a teammate who is closer. Soccar only")
+    status(B, function()
         return Assist.status
     end)
-    local A = Tab:AddLeftGroupbox("Assists", "crosshair")
+    local W = Tab:AddLeftGroupbox("Where", "shield")
+    toggle(W, "AssistAnywhere", "Allow in real matches", "Off keeps autoplay and assists to freeplay. On works online too, because the server simulates the inputs you send: that is competitive play against other people, so it is your call")
+    local A = Tab:AddRightGroupbox("Assists (you drive)", "crosshair")
+    toggle(A, "AssistKickoff", "Kickoff", "Takes the kickoff for you: boost at the ball, jump, flip into it, then hands the car back")
+    toggle(A, "AssistStrike", "Auto flip hit", "On the ground, when the ball is about to reach you and a flip would hit it hard, jumps and flips toward it at the right moment")
     toggle(A, "AssistAim", "Aerial aim", "In the air, points your nose at where the ball will be (the stick is the nose direction)")
-    slider(A, "AssistAimBlend", "Aim strength", 0.1, 1, 2, "", "Below 1 mixes with your own stick")
     toggle(A, "AssistBoost", "Boost when lined up")
-    slider(A, "AssistMinAngle", "Lined up within", 5, 60, 0, " deg")
-    toggle(A, "AssistFlip", "Flip into the ball", "Dodges toward the ball when it is close and you still have a flip")
-    slider(A, "AssistFlipRange", "Flip range", 6, 30, 0, " studs")
+    toggle(A, "AssistFlip", "Flip into the ball", "Dodges toward the ball when it is within reach and you still have a flip")
     toggle(A, "AssistRecover", "Level out", "Turns your wheels down when you are in the air and not going for the ball")
-    toggle(A, "AssistKickoff", "Kickoff run", "Boost straight at the ball, then jump and flip into it")
-    slider(A, "KickoffFlipDist", "Kickoff flip distance", 10, 50, 0, " studs")
-    local B = Tab:AddRightGroupbox("Bot", "bot")
-    toggle(B, "Bot", "Chase bot", "Plays the car for you: gets behind the ball, drives and boosts at it, jumps for high balls, flips into it. Untuned: try it in freeplay first")
-    toggle(B, "BotShoot", "Bot flips into the ball")
 end
 
 do
@@ -2016,4 +2343,4 @@ Genv.__SidestrikeUnload = function()
     pcall(Library.Unload, Library)
 end
 
-notify("Loaded. Ball shows the prediction; Practice and Assist work in freeplay", 5)
+notify("Loaded. Ball shows the prediction; Autoplay and assists are on the Assist tab, Practice is freeplay only", 5)
