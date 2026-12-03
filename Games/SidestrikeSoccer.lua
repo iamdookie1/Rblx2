@@ -16,6 +16,14 @@
 --              the throttle direction on the ground), jump pressed, jump held, boost, air roll, reverse
 --              roll and side flip. Both the online prediction and freeplay read it every tick, and the
 --              server simulates the same inputs.
+--   Awareness  Everyone's position, speed and boost are in the world the client runs, so the script shows a radar of
+--              the whole pitch, arrows to cars off screen, who is first to the ball on each team, open net, and
+--              whether you, a teammate or nobody can make a save (Aware).
+--   Plays      Because the physics is deterministic, a spare copy of the match given the same inputs plays out
+--              exactly like the live one. Four plays (keep doing this, the autoplay line, drive and boost, jump and
+--              fly) are run on it and ranked by whether and when they touch the ball and where the ball goes after.
+--              Other cars are left out of those runs. Smart play lets the brain fly the best one when you are idle
+--              or a save is yours; aerial takeoff and the boost saver use the same forecast.
 --   Server     Position claims are only accepted within 2.5 studs / 12 speed / 20 degrees (ActionSync),
 --              so nothing here moves your car or the ball. Drill, course and map scores, the game's
 --              activity ping, shop, trade and club calls are never touched; this script only repeats
@@ -74,9 +82,14 @@ local Settings = {
     TrainerPreset = "Roll to goal", TrainerBallX = 20, TrainerBallY = 14, TrainerBallVX = 0, TrainerBallVY = 0,
     TrainerCarX = -20, TrainerCarY = 1.6, TrainerBoost = 100, TrainerInfinite = true, TrainerFacing = "Right",
     SlowMo = 1,
+    -- awareness: radar, arrows to off-screen cars, who is first, open net
+    Radar = true, RadarSize = 220, RadarPos = "Bottom left", Offscreen = true, RoleTags = true, OpenNet = true,
+    -- play simulator: what each action would do, on the game's own physics
+    Plays = true, PlaysHorizon = 2.0, PlaysBudget = 3, PlaysRefresh = 0.5, PlaysTrace = true, PlaysPanel = true,
     -- input assists
     AssistAnywhere = true, AssistAim = false, AssistBoost = false, AssistFlip = false, AssistRecover = false,
     AssistKickoff = false, AssistStrike = false, Bot = false,
+    AssistPlay = false, PlayMode = "Idle and saves", AssistTakeoff = false, AssistBoostSave = false,
     -- visuals
     FovOffset = 0, LowEffects = false, CalmCamera = false,
     -- misc
@@ -503,9 +516,8 @@ do
             publish(job)
         end
     end
-    -- Where the last prediction says the ball is `elapsed` seconds after it was made.
-    function Pred.expected(elapsed)
-        local path = Pred.path
+    -- Where a prediction says the ball is `elapsed` seconds after it was made.
+    function Pred.at(path, elapsed)
         if not path then
             return nil
         end
@@ -519,6 +531,9 @@ do
         end
         local last = pts[#pts]
         return last.x, last.y
+    end
+    function Pred.expected(elapsed)
+        return Pred.at(Pred.path, elapsed)
     end
     function Pred.step(snap)
         if not (Settings.Predict or Pred.needed) or not snap then
@@ -920,6 +935,37 @@ function Brain:step(v)
     return sx, sy, jp, jh, b, info
 end
 
+-- One tick of a named play, used by the play simulator and by the smart-play assist.
+--   auto    everything the autoplay would do (kickoff, drive, flip hit, aerial)
+--   drive   a plain run at the ball, no jumps
+--   aerial  jump now and fly at the ball
+function Brain:play(v, kind)
+    if kind == "auto" then
+        return self:step(v)
+    end
+    local st, me, ball = self.st, v.me, v.ball
+    st.n += 1
+    local sx, sy, jp, jh, b = self:continue(v)
+    if sx then return sx, sy, jp, jh, b, "maneuver" end
+    if not me.grounded then
+        local ax, ay, ajp, _, ab, info = self:air(v, true)
+        return ax, ay, ajp, false, ab, info
+    end
+    if kind == "aerial" then
+        local k, _, ax, ay, m = airPlan(self, v, 17)
+        if k and m > 0 then
+            local ux, uy = ax / m, ay / m
+            startAir(st, v.now, 0.2, false, 0, false, 0.22, ux, uy)
+            return ux, uy, true, true, false, "takeoff"
+        end
+    end
+    local dx = ball.x - me.x
+    if dx > 0 then
+        return 1, 0, false, false, me.boost > 3 and dx > 10 and me.vx < 68, "drive"
+    end
+    return -1, 0, false, false, me.boost > 3 and -dx > 14, "drive back"
+end
+
 --// Reaching the ball \\--
 -- A straight-line drive and boost estimate (it ignores jumping): how long a car needs to get to a point,
 -- and the first point on the ball's predicted path it could be at in time.
@@ -968,6 +1014,449 @@ do
             end
         end
         return mates > 0
+    end
+end
+
+--// Awareness: where everyone is, who gets to the ball, what is at risk \\--
+-- Computed every frame from the live cars and the ball's forecast. Nothing here moves anything.
+local Aware = { list = {}, mine = nil, foe = nil, pressure = nil, defenders = 0, openNet = false, danger = nil }
+do
+    function Aware.step(snap)
+        local list, bySlot = {}, {}
+        Aware.list, Aware.bySlot, Aware.mine, Aware.foe, Aware.pressure, Aware.danger = list, bySlot, nil, nil, nil, nil
+        Aware.defenders, Aware.openNet = 0, false
+        local me = snap and snap.mine
+        if not me then
+            return
+        end
+        local W = Game.cfg().W
+        local side = me.team == 1 and 1 or -1
+        local mates, foes = {}, {}
+        for _, c in snap.cars do
+            local left, hx, hy, rough = Intercept.first(c, snap)
+            local e = { car = c, eta = left, hx = hx, hy = hy, rough = rough and true or false, role = 0, last = false }
+            list[#list + 1] = e
+            bySlot[c.slot] = e
+            if c.mine then
+                Aware.mine = e
+            end
+            table.insert(c.team == me.team and mates or foes, e)
+        end
+        for _, group in { mates, foes } do
+            table.sort(group, function(a, b)
+                if a.eta ~= b.eta then
+                    return a.eta < b.eta
+                end
+                return a.car.slot < b.car.slot
+            end)
+            for i, e in group do
+                e.role = i
+            end
+            -- the car nearest its own goal is the last man
+            local own = group == mates and -side * W or side * W
+            local back
+            for _, e in group do
+                if not back or math.abs(e.car.x - own) < math.abs(back.car.x - own) then
+                    back = e
+                end
+            end
+            if back and #group > 1 then
+                back.last = true
+            end
+        end
+        Aware.foe = foes[1]
+        if Aware.foe and Aware.mine then
+            Aware.pressure = Aware.foe.eta - Aware.mine.eta
+        end
+        -- opponents between the ball and their goal
+        for _, e in foes do
+            if (e.car.x - snap.ball.x) * side > 0 then
+                Aware.defenders += 1
+            end
+        end
+        Aware.openNet = #foes > 0 and Aware.defenders == 0
+        local g = Pred.goal
+        if g and g.team ~= me.team then
+            local left = math.max(0, g.t - (os.clock() - Pred.clock))
+            local who
+            for _, e in mates do
+                if not e.rough and e.eta < left and (not who or e.eta < who.eta) then
+                    who = e
+                end
+            end
+            Aware.danger = { t = left, saver = who, mine = who ~= nil and who.car.mine == true }
+        end
+    end
+    -- "1st", "2nd", "3rd" and LAST, for a car's label.
+    function Aware.tag(e)
+        local names = { "1st", "2nd", "3rd" }
+        local t = names[e.role] or tostring(e.role)
+        if e.last then
+            t ..= " LAST"
+        end
+        return t
+    end
+end
+
+--// Plays: what each action would do, on the game's own physics \\--
+-- Every candidate action is played out on a spare copy of the live match with only my car in it (the other cars
+-- are taken out of the way, as the ball predictor does). The world is the game's own deterministic one, so "does
+-- this touch the ball, when, and where does the ball go" is its answer, not an estimate: a spare world given the
+-- same inputs reproduces the live one to the last digit. After the touch the car is removed and the ball flies on
+-- to see whether it scores. Candidates: keep doing what you are doing, the autoplay's line, a plain drive and
+-- boost, and a jump-and-fly for a high ball. The live world is only ever read.
+local Plays = { result = nil, job = nil, scratch = nil, status = "Off", lastStart = -10, human = nil, needed = false }
+do
+    local DT = 1 / 120
+    local TICKS_AFTER = 4 -- ticks the car keeps going after a touch so the hit resolves
+    local OUT_HORIZON = 2.0 -- seconds of ball-only flight after the touch, to see whether it scores
+    Plays.LABELS = { hold = "Keep doing this", auto = "Best line", drive = "Drive and boost", aerial = "Jump and fly" }
+
+    local function scratchFor(src)
+        local World = Game.mod("World")
+        local s = Plays.scratch
+        if s and s.owner == src.owner and s.mutators == src.mutators and s.mode == src.mode then
+            return s
+        end
+        local ok, w = pcall(World.new, src.mutators)
+        if not ok or not w then
+            return nil
+        end
+        for slot, preset in src.presets or {} do
+            pcall(World.setCarPreset, w, slot, preset)
+        end
+        s = { world = w, owner = src.owner, mutators = src.mutators, mode = src.mode }
+        Plays.scratch = s
+        return s
+    end
+
+    function Plays.begin(snap)
+        local World = Game.mod("World")
+        local me = snap.mine
+        local path = Pred.path
+        if not (me and path and World) then
+            Plays.status = "Waiting for the ball forecast"
+            return false
+        end
+        local s = scratchFor(snap.src)
+        if not s then
+            Plays.status = "Could not build a spare world"
+            return false
+        end
+        local okS, state = pcall(World.serialize, snap.src.world)
+        if not okS then
+            Plays.status = "Could not read the world"
+            return false
+        end
+        local cfg = Game.cfg()
+        local side = me.team == 1 and 1 or -1
+        local cands = { { kind = "hold" }, { kind = "auto" } }
+        if me.grounded and (snap.ball.x - me.x) * side > 0 then
+            cands[#cands + 1] = { kind = "drive" }
+        end
+        if me.grounded then
+            for _, p in path.points do
+                if p.t < 2 and p.y > 8 then
+                    cands[#cands + 1] = { kind = "aerial" }
+                    break
+                end
+            end
+        end
+        local h = Plays.human or {}
+        Plays.job = {
+            state = state, scratch = s, cands = cands, ci = 0, slot = me.slot, side = side, team = me.team,
+            cfg = { W = cfg.W, H = cfg.H, GT = cfg.GT, BR = cfg.BR }, base = os.clock() - Pred.clock, pathRef = path,
+            human = { sx = (h.sx or 0) * side, sy = h.sy or 0, jp = h.jp == true, jh = h.jh == true, b = h.b == true },
+            results = {}, clock = Pred.clock, startedAt = os.clock(),
+        }
+        Plays.lastStart = os.clock()
+        return true
+    end
+
+    -- The ball's forecast as the brain wants it (mirrored so I attack +x), k 60 Hz ticks after the job started.
+    local function pathAt(job, k)
+        local shift = math.floor((job.base + k / 60) / 0.05 + 0.5)
+        local c = job.cache
+        if c and c.shift == shift then
+            return c.data
+        end
+        local pts = job.pathRef.points
+        local n = #pts - shift
+        local data = nil
+        if n >= 2 then
+            local side = job.side
+            data = { n = n, dt = 0.05, x = {}, y = {}, vx = {}, vy = {} }
+            for i = 1, n do
+                local pt = pts[i + shift]
+                data.x[i], data.y[i], data.vx[i], data.vy[i] = pt.x * side, pt.y, pt.vx * side, pt.vy
+            end
+        end
+        job.cache = { shift = shift, data = data }
+        return data
+    end
+
+    local function startRun(job)
+        job.ci += 1
+        local cand = job.cands[job.ci]
+        if not cand then
+            return nil
+        end
+        local World = Game.mod("World")
+        local w = job.scratch.world
+        if not pcall(World.deserialize, w, job.state) then
+            return nil
+        end
+        for i = 1, #w.cars do
+            if i ~= job.slot then
+                pcall(World.setCarActive, w, i, false)
+            end
+        end
+        local brain = Brain.new()
+        local h = job.human
+        local ctl
+        if cand.kind == "hold" then
+            ctl = function(_, k)
+                return h.sx, h.sy, k == 0 and h.jp, h.jh, h.b
+            end
+        else
+            ctl = function(v)
+                return brain:play(v, cand.kind)
+            end
+        end
+        local act = table.create(6, false)
+        act[job.slot] = true
+        return {
+            cand = cand, world = w, ctl = ctl, k = 0, phase = "car", act = act, idle = table.create(6, false),
+            trace = {}, closest = 1e9, touch = nil, after = 0, ballSteps = 0,
+        }
+    end
+
+    -- Did my car touch the ball in the two substeps just run? The game's own touch events say so; with no event
+    -- list to read, a sudden change of the ball's velocity while it is close counts.
+    local function touched(run, job, pvx, pvy, cx, cy)
+        local World = Game.mod("World")
+        local events = run.world.events
+        if events then
+            local hit = false
+            for i = 1, #events do
+                local e = events[i]
+                if (e[1] == "balltouch" or e[1] == "actionshot") and e[2] == job.slot then
+                    hit = true
+                end
+            end
+            table.clear(events)
+            return hit
+        end
+        local ok, bx, by, bvx, bvy = pcall(World.ballState, run.world)
+        return ok and hyp(bvx - pvx, bvy - pvy) > 4 and hyp(bx - cx, by - cy) < 14
+    end
+
+    -- How good a play is: a touch beats a miss, sooner is better, a ball sent toward their goal is better, a goal for
+    -- me is much better and an own goal is worse than a miss. A miss is ranked by how close the car got.
+    function Plays.scoreOf(touch, vxc, goal, goalT, closest)
+        if not touch then
+            return -50 - closest
+        end
+        local s = 100 - touch * 12 + vxc * 0.4
+        if goal == "me" then
+            s += 150 - (goalT or 0) * 8
+        elseif goal == "foe" then
+            s -= 250
+        end
+        return s
+    end
+
+    local function finish(job, run)
+        local c = run.cand
+        local r = {
+            kind = c.kind, label = Plays.LABELS[c.kind] or c.kind, touch = run.touch, closest = run.closest, trace = run.trace,
+            goal = run.goal, goalT = run.goalT, out = run.out,
+        }
+        r.score = Plays.scoreOf(r.touch, r.out and r.out.vxc or 0, r.goal, r.goalT, run.closest)
+        job.results[#job.results + 1] = r
+        job.run = nil
+    end
+
+    local function publish(job)
+        local list = job.results
+        table.sort(list, function(a, b)
+            return a.score > b.score
+        end)
+        local hold
+        for _, r in list do
+            if r.kind == "hold" then
+                hold = r
+            end
+        end
+        Plays.result = {
+            at = os.clock(), list = list, best = list[1], hold = hold, slot = job.slot, side = job.side, team = job.team,
+            pathRef = job.pathRef, clock = job.clock,
+        }
+        Plays.job = nil
+        Plays.status = ("%d plays tried in %.2fs"):format(#list, os.clock() - job.startedAt)
+    end
+
+    -- One unit of work: a 60 Hz tick of the car, or a short slice of the ball flying on.
+    local function work(job, run)
+        local World = Game.mod("World")
+        local w, slot, side = run.world, job.slot, job.side
+        if run.phase == "ball" then
+            for _ = 1, 6 do
+                pcall(World.substep, w, DT, run.idle)
+            end
+            run.ballSteps += 6
+            local ok, x, y = pcall(World.ballState, w)
+            if not ok then
+                return finish(job, run)
+            end
+            local team = Pred.scoredTeam(w, x, y)
+            if team then
+                run.goal, run.goalT = team == job.team and "me" or "foe", run.ballSteps * DT
+                return finish(job, run)
+            end
+            if run.ballSteps * DT >= OUT_HORIZON then
+                return finish(job, run)
+            end
+            return
+        end
+        local ok, x, y, vx, vy, a, _, car = pcall(World.carState, w, slot)
+        local okB, bx, by, bvx, bvy = pcall(World.ballState, w)
+        if not (ok and okB and car) then
+            return finish(job, run)
+        end
+        local d = hyp(x - bx, y - by)
+        if d < run.closest then
+            run.closest, run.closestAt = d, run.k / 60
+        end
+        if run.phase == "car" and run.k >= 30 and not run.touch then
+            -- nothing more can happen: the car and the ball are both still, or the car is past the ball and drawing away
+            if (hyp(vx, vy) < 1.5 and hyp(bvx, bvy) < 3) or (run.k / 60 - (run.closestAt or 0) > 0.35 and d > run.closest + 6) then
+                return finish(job, run)
+            end
+        end
+        local sx, sy, jp, jh, b = 0, 0, false, false, false
+        if run.phase == "car" then
+            local fs = car.fs or 1
+            local grounded = (car.grounded or car.partial) and true or false
+            local me = {
+                slot = slot, team = 1, x = x * side, y = y, vx = vx * side, vy = vy, nx = math.cos(a) * fs * side, ny = math.sin(a) * fs,
+                boost = car.boost or 0, grounded = grounded, mine = true,
+                flip = (not grounded) and (car.dodges or 0) > 0 and (car.combined or 0) > 0,
+            }
+            local v = {
+                now = run.k / 60, me = me, ball = { x = bx * side, y = by, vx = bvx * side, vy = bvy }, cars = { me }, side = side,
+                cfg = job.cfg, path = pathAt(job, run.k),
+            }
+            sx, sy, jp, jh, b = run.ctl(v, run.k)
+        end
+        pcall(World.setInput, w, slot, (sx or 0) * side, sy or 0, jp == true, jh == true, b == true, false, false, false)
+        pcall(World.substep, w, DT, run.act)
+        pcall(World.substep, w, DT, run.act)
+        run.k += 1
+        if run.k % 3 == 0 then
+            run.trace[#run.trace + 1] = { x, y }
+        end
+        if run.phase == "car" then
+            if touched(run, job, bvx, bvy, x, y) then
+                run.touch = run.k / 60
+                run.phase = "after"
+            elseif run.k >= Settings.PlaysHorizon * 60 then
+                return finish(job, run)
+            end
+        else
+            touched(run, job, bvx, bvy, x, y)
+            run.after += 1
+            if run.after >= TICKS_AFTER then
+                local okO, ox, oy, ovx, ovy = pcall(World.ballState, w)
+                if okO then
+                    run.out = { vx = ovx, vy = ovy, vxc = ovx * side, speed = hyp(ovx, ovy), x = ox, y = oy }
+                end
+                pcall(World.setCarActive, w, slot, false)
+                run.phase = "ball"
+            end
+        end
+    end
+
+    function Plays.advance(budget)
+        local job = Plays.job
+        if not job then
+            return
+        end
+        local deadline = os.clock() + budget
+        local ok, err = pcall(function()
+            repeat
+                local run = job.run
+                if not run then
+                    run = startRun(job)
+                    if not run then
+                        if job.ci > #job.cands and #job.results > 0 then
+                            publish(job)
+                        else
+                            Plays.job = nil
+                            Plays.status = "A spare world could not be loaded"
+                        end
+                        return
+                    end
+                    job.run = run
+                end
+                work(job, run)
+            until os.clock() >= deadline
+        end)
+        if not ok then
+            Plays.job = nil
+            Plays.status = "Failed: " .. tostring(err)
+            if not Plays.reported then
+                Plays.reported = true
+                warn("[Sidestrike] plays: " .. tostring(err))
+            end
+        end
+    end
+
+    -- The latest result, if it is recent enough to act on.
+    function Plays.fresh(maxAge)
+        local r = Plays.result
+        if r and os.clock() - r.at <= (maxAge or 0.9) then
+            return r
+        end
+        return nil
+    end
+
+    function Plays.step(snap)
+        local cs = Game.mod("ClientState")
+        local mode = cs and cs.mode
+        if not (Settings.Plays or Plays.needed) then
+            Plays.job, Plays.status = nil, "Off"
+            return
+        end
+        if not (snap and snap.mine) or Sim.phase() ~= "Play" or not (mode == nil or mode == "soccar") then
+            Plays.job, Plays.result = nil, nil
+            Plays.status = "Waiting for a Soccar match in play"
+            return
+        end
+        -- the ball is not where the forecast the plays were made from put it: someone touched it, so the plan
+        -- no longer applies
+        local ref = Plays.job or Plays.result
+        if ref then
+            local ex, ey = Pred.at(ref.pathRef, os.clock() - ref.clock)
+            if ex and hyp(snap.ball.x - ex, snap.ball.y - ey) > 3 then
+                Plays.job, Plays.result = nil, nil
+                Plays.lastStart = os.clock() - Settings.PlaysRefresh + 0.1
+            end
+        end
+        if not Plays.job then
+            if os.clock() - Plays.lastStart >= Settings.PlaysRefresh and Pred.path then
+                Plays.begin(snap)
+            elseif not Pred.path then
+                Plays.status = "Waiting for the ball forecast"
+            end
+        end
+        Plays.advance(Settings.PlaysBudget / 1000)
+    end
+    function Plays.reset()
+        Plays.job, Plays.result = nil, nil
+    end
+    Cleanups[#Cleanups + 1] = function()
+        Plays.scratch = nil
     end
 end
 
@@ -1122,7 +1611,15 @@ do
     local lines = pool("Line", { Thickness = 2, Visible = false })
     local texts = pool("Text", { Size = 13, Center = true, Outline = true, Visible = false })
     local circles = pool("Circle", { Thickness = 1, NumSides = 32, Filled = false, Visible = false })
-    local li, ti, ci = 0, 0, 0
+    local squares = pool("Square", { Thickness = 1, Filled = true, Visible = false })
+    local li, ti, ci, qi = 0, 0, 0, 0
+    local function rect(pos, size, color, alpha)
+        qi += 1
+        local q = squares.get(qi)
+        if q then
+            q.Position, q.Size, q.Color, q.Transparency, q.Visible = pos, size, color, alpha or 1, true
+        end
+    end
     local function line(a, b, color, thick, alpha)
         li += 1
         local l = lines.get(li)
@@ -1202,6 +1699,10 @@ do
         if Settings.CarEta and etaLeft then
             bits[#bits + 1] = ("ball %.1fs"):format(etaLeft)
         end
+        local aw = Aware.bySlot and Aware.bySlot[c.slot]
+        if Settings.RoleTags and aw then
+            bits[#bits + 1] = Aware.tag(aw)
+        end
         text(table.concat(bits, "  "), s, color, 12)
         if Settings.CarBoost then
             local w = 44
@@ -1227,8 +1728,164 @@ do
         end
     end
 
+    -- A mini pitch: everyone, the ball and its forecast, and where each car would meet the ball. Always drawn
+    -- with my team attacking to the right, like the game's own camera.
+    local function radar(snap, vp)
+        local cfg = Game.cfg()
+        local w = math.clamp(Settings.RadarSize, 120, 420)
+        local h = math.floor(w * cfg.H / (2 * cfg.W) + 0.5)
+        local pos = Settings.RadarPos
+        local mgn = 10
+        local x0 = (pos == "Top right" or pos == "Bottom right") and (vp.X - w - mgn) or mgn
+        local y0 = (pos == "Top left" or pos == "Top right") and 44 or (vp.Y - h - mgn - (IsTouch and 80 or 10))
+        local me = snap.mine
+        local side = me and (me.team == 1 and 1 or -1) or 1
+        local function map(x, y)
+            return Vector2.new(x0 + (x * side + cfg.W) / (2 * cfg.W) * w, y0 + h - math.clamp(y / cfg.H, 0, 1) * h)
+        end
+        rect(Vector2.new(x0, y0), Vector2.new(w, h), Color3.new(0, 0, 0), 0.4)
+        local tl, tr, bl, br = Vector2.new(x0, y0), Vector2.new(x0 + w, y0), Vector2.new(x0, y0 + h), Vector2.new(x0 + w, y0 + h)
+        for _, e in { { tl, tr }, { tr, br }, { br, bl }, { bl, tl } } do
+            line(e[1], e[2], WHITE, 1, 0.6)
+        end
+        local gh = math.clamp(cfg.GT / cfg.H, 0, 1) * h
+        rect(Vector2.new(x0, y0 + h - gh), Vector2.new(4, gh), GREEN, 0.55)
+        rect(Vector2.new(x0 + w - 4, y0 + h - gh), Vector2.new(4, gh), RED, 0.55)
+        local path = Pred.path
+        if path then
+            local elapsed = os.clock() - Pred.clock
+            local prev = map(snap.ball.x, snap.ball.y)
+            local n = 0
+            for _, p in path.points do
+                if p.t >= elapsed and n < 60 then
+                    n += 1
+                    local nxt = map(p.x, p.y)
+                    line(prev, nxt, Settings.PredictColor, 1, 0.85)
+                    prev = nxt
+                end
+            end
+        end
+        for _, e in Aware.list do
+            local c = e.car
+            local color = Sim.teamColor(c.team)
+            local at = map(c.x, c.y)
+            if not e.rough and e.eta < 3 then
+                local hp = map(e.hx, e.hy)
+                line(hp + Vector2.new(-3, -3), hp + Vector2.new(3, 3), color, 1, 0.9)
+                line(hp + Vector2.new(-3, 3), hp + Vector2.new(3, -3), color, 1, 0.9)
+            end
+            local fx, fy = math.cos(c.a) * c.fs * side, math.sin(c.a) * c.fs
+            line(at, at + Vector2.new(fx * 8, -fy * 8), color, 2, 1)
+            rect(at - Vector2.new(3, 3), Vector2.new(6, 6), color, 1)
+            if c.mine then
+                ci += 1
+                local ring = circles.get(ci)
+                if ring then
+                    ring.Position, ring.Radius, ring.Color, ring.Visible = at, 7, WHITE, true
+                end
+            elseif Settings.RoleTags then
+                text(tostring(e.role), at + Vector2.new(0, -14), color, 10)
+            end
+        end
+        local b = map(snap.ball.x, snap.ball.y)
+        ci += 1
+        local ball = circles.get(ci)
+        if ball then
+            ball.Position, ball.Radius, ball.Color, ball.Visible = b, 4, WHITE, true
+        end
+    end
+
+    -- Arrows at the edge of the screen toward cars (and the ball) that are out of view.
+    local function offscreen(cam, snap, vp)
+        local function mark(x, y, label, color)
+            local sp, on = cam:WorldToViewportPoint(Vector3.new(x * View.flip, y, 0))
+            if on and sp.Z > 0 then
+                return
+            end
+            local cx, cy = vp.X / 2, vp.Y / 2
+            local dx, dy = sp.X - cx, sp.Y - cy
+            if sp.Z < 0 then
+                dx, dy = -dx, -dy
+            end
+            if dx == 0 and dy == 0 then
+                dx = 1
+            end
+            local k = math.min((cx - 34) / math.max(math.abs(dx), 1e-3), (cy - 34) / math.max(math.abs(dy), 1e-3))
+            local at = Vector2.new(cx + dx * k, cy + dy * k)
+            local m = math.sqrt(dx * dx + dy * dy)
+            local tail = at - Vector2.new(dx / m * 16, dy / m * 16)
+            line(tail, at, color, 3, 0.9)
+            rect(at - Vector2.new(4, 4), Vector2.new(8, 8), color, 1)
+            text(label, at - Vector2.new(dx / m * 26, dy / m * 26), color, 12)
+        end
+        for _, e in Aware.list do
+            local c = e.car
+            if not c.mine and (Settings.CarTeammates or c.team ~= snap.team) then
+                mark(c.x, c.y, ("%s %s"):format(c.name, Aware.tag(e)), Sim.teamColor(c.team))
+            end
+        end
+        mark(snap.ball.x, snap.ball.y, "BALL", Settings.PredictColor)
+    end
+
+    -- The simulator's answer: my car's path for the best play and for what I am doing now, and a short panel.
+    local function playsDraw(cam, snap, vp, y)
+        local r = Plays.fresh(2)
+        if not r then
+            return y
+        end
+        local function trace(entry, color, alpha)
+            if not (entry and entry.trace) then
+                return
+            end
+            local prev, prevOn = toScreen(cam, snap.mine.x, snap.mine.y)
+            for _, pt in entry.trace do
+                local sp, on = toScreen(cam, pt[1], pt[2])
+                if on and prevOn then
+                    line(prev, sp, color, 2, alpha)
+                end
+                prev, prevOn = sp, on
+            end
+            local last = entry.trace[#entry.trace]
+            if entry.touch and last then
+                local sp, on = toScreen(cam, last[1], last[2])
+                if on then
+                    text(("hit %.1fs"):format(entry.touch), sp + Vector2.new(0, -14), color, 12)
+                end
+            end
+        end
+        if Settings.PlaysTrace and snap.mine then
+            if r.hold and r.hold ~= r.best then
+                trace(r.hold, WHITE, 0.45)
+            end
+            trace(r.best, r.best.touch and GREEN or RED, 0.9)
+        end
+        if Settings.PlaysPanel then
+            local function describe(e)
+                if not e.touch then
+                    return ("%s: misses (%.1f studs)"):format(e.label, math.max(0, e.closest - 4))
+                end
+                local bits = { ("%s: hit in %.2fs"):format(e.label, e.touch) }
+                if e.out then
+                    bits[#bits + 1] = ("ball %d km/h"):format(math.floor(e.out.speed * KMH + 0.5))
+                end
+                if e.goal == "me" then
+                    bits[#bits + 1] = "GOAL"
+                elseif e.goal == "foe" then
+                    bits[#bits + 1] = "OWN GOAL"
+                end
+                return table.concat(bits, ", ")
+            end
+            for i, e in r.list do
+                local color = e.touch and (i == 1 and GREEN or WHITE) or Color3.fromRGB(190, 120, 120)
+                text((i == 1 and "> " or "  ") .. describe(e), Vector2.new(vp.X / 2, y), color, i == 1 and 14 or 12)
+                y += i == 1 and 17 or 14
+            end
+        end
+        return y
+    end
+
     function Overlay.step(cam, snap)
-        li, ti, ci = 0, 0, 0
+        li, ti, ci, qi = 0, 0, 0, 0
         local vp = cam.ViewportSize
         if snap then
             local cfg = Game.cfg()
@@ -1236,7 +1893,8 @@ do
             -- who gets to the ball, from the prediction
             local bestOpp, bestMine
             for _, c in snap.cars do
-                local left = Intercept.first(c, snap)
+                local aw = Aware.bySlot and Aware.bySlot[c.slot]
+                local left = aw and aw.eta or Intercept.first(c, snap)
                 if c.mine then
                     bestMine = left
                 elseif c.team ~= snap.team and (not bestOpp or left < bestOpp) then
@@ -1288,6 +1946,26 @@ do
                 end
                 text(msg, Vector2.new(vp.X / 2, 122), bannerColor, 14)
             end
+            local ay = 148
+            if Settings.OpenNet and Aware.openNet then
+                text("OPEN NET", Vector2.new(vp.X / 2, ay), GREEN, 16)
+                ay += 18
+            end
+            local dg = Aware.danger
+            if Settings.GoalAlert and dg then
+                local who = dg.mine and "you can get there" or (dg.saver and ("%s can get there"):format(dg.saver.car.name) or "nobody can get there")
+                text(who, Vector2.new(vp.X / 2, ay), dg.saver and YELLOW or RED, 13)
+                ay += 16
+            end
+            if Settings.Plays and snap.mine then
+                playsDraw(cam, snap, vp, ay)
+            end
+            if Settings.Radar and snap.mine then
+                radar(snap, vp)
+            end
+            if Settings.Offscreen then
+                offscreen(cam, snap, vp)
+            end
             if Settings.Speedo and snap.mine then
                 text(("%d km/h"):format(math.floor(snap.mine.speed * KMH + 0.5)), Vector2.new(vp.X / 2, vp.Y - 70), WHITE, 18)
                 text(("ball %d km/h"):format(math.floor(hyp(snap.ball.vx, snap.ball.vy) * KMH + 0.5)), Vector2.new(vp.X / 2, vp.Y - 50), YELLOW, 12)
@@ -1315,6 +1993,7 @@ do
         lines.hideFrom(li + 1)
         texts.hideFrom(ti + 1)
         circles.hideFrom(ci + 1)
+        squares.hideFrom(qi + 1)
     end
     Overlay.text = text
 end
@@ -1409,7 +2088,94 @@ do
     function Assist.wanted()
         return Settings.AssistAim or Settings.AssistBoost or Settings.AssistFlip or Settings.AssistRecover
             or Settings.AssistKickoff or Settings.AssistStrike or Settings.Bot
+            or Settings.AssistPlay or Settings.AssistTakeoff or Settings.AssistBoostSave
     end
+    -- Smart play: the simulator found a play that touches the ball and beats what the player is doing now, so the
+    -- brain flies that play (closed loop, the same controller the simulation ran) until the ball is touched. It
+    -- only steps in for the car that is first to the ball, only when the player is not steering (or when a goal
+    -- is coming and the save is mine), and never against a hard steer the other way.
+    function Assist.smartPlay(out, v, brain)
+        local res = Plays.fresh(1.2)
+        local best = res and res.best
+        if not (best and best.touch and best.kind ~= "hold" and res.slot == v.me.slot) then
+            return nil
+        end
+        local hold = res.hold
+        if hold and hold.touch and hold.score >= best.score - 8 then
+            return nil -- what you are doing already gets there as well
+        end
+        local mode = Settings.PlayMode
+        local idle = math.abs(out.sx) < 0.2 and math.abs(out.sy) < 0.2 and not out.jp and not out.b
+        local save = Aware.danger ~= nil and Aware.danger.mine
+        if not ((mode == "Always") or (mode == "Idle only" and idle) or (mode == "Saves only" and save) or (mode == "Idle and saves" and (idle or save))) then
+            return nil
+        end
+        if not (brain:isFirst(v)) then
+            return nil
+        end
+        local sx, sy, jp, jh, b = brain:play(v, best.kind)
+        local side = v.side
+        local wx = sx * side
+        if v.me.grounded then
+            if math.abs(out.sx) > 0.5 and out.sx * wx < 0 then
+                return nil
+            end
+        else
+            local hm = math.sqrt(out.sx * out.sx + out.sy * out.sy)
+            if hm > 0.5 and (out.sx * wx + out.sy * sy) / hm < 0.5 then
+                return nil
+            end
+        end
+        out.sx, out.sy, out.jp, out.jh, out.b = wx, sy, jp, jh, b
+        return best.label
+    end
+    -- Aerial takeoff: you tapped jump and a ball above a jump's reach can be met in the air, so the jump is held
+    -- for the right time and aimed at where the ball will be.
+    function Assist.takeoff(out, v, brain)
+        if not (out.jp and v.me.grounded and v.ball.x - v.me.x > 0) then
+            return false
+        end
+        local k, tc, ax, ay, m, _, _, infeasible = Brain.airPlan(brain, v, 17)
+        if not k or infeasible or m < 1 or tc < 0.35 or tc > 2.0 then
+            return false
+        end
+        local _, by = ballPos(v, k)
+        if by < 9 then
+            return false
+        end
+        local ux, uy = ax / m, ay / m
+        startAir(brain.st, v.now, 0.2, false, 0, false, 0.22, ux, uy)
+        out.sx, out.sy, out.jp, out.jh, out.b = ux * v.side, uy, true, true, false
+        return true
+    end
+    -- Boost saver: while you drive at the ball with boost held, boost is cut when it barely gets you there any
+    -- sooner than plain driving would (the earliest touch with boost against without). Cutting it at top speed
+    -- would only slow the car (this physics drops about 20 km/h a second without it), so that is left alone.
+    function Assist.boostSaver(out, v)
+        local me, path = v.me, v.path
+        if not (out.b and me.grounded) then
+            return false
+        end
+        if not path or v.ball.x - me.x <= 0 or out.sx * v.side < 0.3 then
+            return false
+        end
+        local function earliest(boost)
+            for k = 2, path.n do
+                local t = (k - 1) * path.dt
+                if Brain.eta(me.x, me.vx, boost, path.x[k] - Brain.P.contactOff) <= t then
+                    return t
+                end
+            end
+            return nil
+        end
+        local withBoost = earliest(100)
+        if not withBoost then
+            return false
+        end
+        local plain = earliest(0)
+        return plain ~= nil and plain - withBoost < 0.12
+    end
+
     -- Adjusts one tick of input. Returns the adjusted table, or nil to leave the game's input alone.
     function Assist.apply(out, now)
         local ctl = Game.mod("Controls")
@@ -1461,8 +2227,17 @@ do
                 return out
             end
         end
+        if Settings.AssistPlay then
+            local label = Assist.smartPlay(out, v, brain)
+            if label then
+                Assist.status = "Assisting: smart play (" .. label .. ")"
+                return out
+            end
+        end
         if v.me.grounded then
-            if Settings.AssistStrike and out.sx * side > -0.3 then
+            if Settings.AssistTakeoff and Assist.takeoff(out, v, brain) then
+                did[#did + 1] = "takeoff"
+            elseif Settings.AssistStrike and out.sx * side > -0.3 then
                 local ssx, ssy, sjp, sjh, sb = brain:strike(v)
                 if ssx then
                     out.sx, out.sy, out.jp, out.jh, out.b = ssx * side, ssy, sjp, sjh, sb
@@ -1497,6 +2272,10 @@ do
                 did[#did + 1] = "level out"
             end
         end
+        if Settings.AssistBoostSave and Assist.boostSaver(out, v) then
+            out.b = false
+            did[#did + 1] = "saved boost"
+        end
         Assist.status = #did > 0 and ("Assisting: " .. table.concat(did, ", ")) or "On, nothing to do right now"
         return out
     end
@@ -1513,6 +2292,13 @@ do
             end
             Ghost.playing, Ghost.status = false, "Finished"
         end
+        -- what the player is doing, before any assist: the simulator's "keep doing this" play holds it
+        local hum = Plays.human
+        if not hum then
+            hum = {}
+            Plays.human = hum
+        end
+        hum.sx, hum.sy, hum.jp, hum.jh, hum.b = sx, sy, jp, jh, b
         local out = { sx = sx, sy = sy, jp = jp, jh = jh, b = b, r = r, rr = rr, sf = sf }
         if Assist.wanted() and Assist.allowed() then
             -- the world has moved on since the frame's snapshot: read it again for this very tick
@@ -1570,8 +2356,9 @@ do
     end
     -- Hooks only once something needs it; the predictor runs for the brain even with its overlay off.
     function Input.ensure()
-        Pred.needed = Assist.wanted() and Assist.allowed()
-        if not Input.hooked and (Assist.wanted() or Ghost.recording or Ghost.playing) then
+        Pred.needed = (Assist.wanted() and Assist.allowed()) or Settings.Plays or Settings.Radar
+        Plays.needed = (Settings.AssistPlay and Assist.allowed()) or false
+        if not Input.hooked and (Assist.wanted() or Settings.Plays or Ghost.recording or Ghost.playing) then
             Input.hook()
         end
     end
@@ -2051,8 +2838,11 @@ bind(RunService.RenderStepped, function(dt)
     snap = ok and snap or nil
     if not snap then
         Pred.reset()
+        Plays.reset()
     end
     guard("predictor", Pred.step, snap)
+    guard("aware", Aware.step, snap)
+    guard("plays", Plays.step, snap)
     if snap then
         guard("replay", Replay.record, snap, os.clock())
     end
@@ -2175,7 +2965,7 @@ do
         return Pred.status
     end)
     local A = Tab:AddRightGroupbox("Alerts and timing", "siren")
-    toggle(A, "GoalAlert", "Goal and save alerts", "GOAL IN or SAVE! with the time left, from the prediction")
+    toggle(A, "GoalAlert", "Goal and save alerts", "GOAL IN or SAVE! with the time left, from the prediction, and whether you, a teammate or nobody can get to the ball in time")
     toggle(A, "CarEta", "Who gets to the ball", "A straight drive-and-boost estimate for every car, shown on them and as a banner")
     toggle(A, "LastMan", "Last man warning")
     toggle(A, "Speedo", "Speedometer (km/h)")
@@ -2202,6 +2992,32 @@ do
         local name, why = Replay.save()
         notify(name and ("Saved to " .. name) or ("Not saved: " .. tostring(why)), 4)
     end, "Ball and car positions each 0.05 s as JSON")
+end
+
+do
+    local Tab = Window:AddTab("Aware", "radar", "Where everyone is")
+    local R = Tab:AddLeftGroupbox("Radar", "map")
+    toggle(R, "Radar", "Mini pitch", "A small side view of the whole pitch: every car, the ball and its forecast, and where each car would meet the ball. Always drawn with your team attacking to the right")
+    slider(R, "RadarSize", "Size", 120, 420, 0, " px")
+    dropdown(R, "RadarPos", "Where", { "Top right", "Top left", "Bottom right", "Bottom left" }, "On a phone the bottom corners are under your thumbs")
+    toggle(R, "Offscreen", "Arrows to off-screen cars", "An arrow at the edge of the screen toward every car (and the ball) you cannot see")
+    local T = Tab:AddRightGroupbox("Reading the play", "eye")
+    toggle(T, "RoleTags", "1st, 2nd, 3rd and LAST", "Who gets to the ball first on each team, from the forecast, and the car nearest its own goal")
+    toggle(T, "OpenNet", "Open net", "Shows OPEN NET when nobody is between the ball and their goal")
+end
+
+do
+    local Tab = Window:AddTab("Plays", "route", "What each action would do")
+    local P = Tab:AddLeftGroupbox("Play simulator", "flask-conical")
+    toggle(P, "Plays", "Show what gets the ball", "Plays four actions out on a spare copy of the match with the game's own physics (keep doing what you are doing, the autoplay's line, drive and boost, jump and fly) and shows which touch the ball, when, and where the ball goes. Other cars are left out, so a challenge is not simulated. It never touches the real match")
+    toggle(P, "PlaysTrace", "Draw the path of my car", "Green is the best play, white is what you are doing now, red means it misses")
+    toggle(P, "PlaysPanel", "List the plays")
+    slider(P, "PlaysHorizon", "Look ahead", 0.8, 3, 1, " s")
+    slider(P, "PlaysBudget", "Time per frame", 1, 8, 0, " ms", "Lower is lighter on a phone; the answer just takes more frames to arrive")
+    slider(P, "PlaysRefresh", "Recalculate every", 0.2, 1.5, 2, " s", "It also starts over the moment the ball is touched")
+    status(P, function()
+        return Plays.status
+    end)
 end
 
 do
@@ -2273,6 +3089,11 @@ do
     toggle(A, "AssistBoost", "Boost when lined up")
     toggle(A, "AssistFlip", "Flip into the ball", "Dodges toward the ball when it is within reach and you still have a flip")
     toggle(A, "AssistRecover", "Level out", "Turns your wheels down when you are in the air and not going for the ball")
+    toggle(A, "AssistTakeoff", "Aerial takeoff", "Tap jump and, when a ball above a jump's reach can be met in the air, the jump is held for the right time and aimed at where the ball will be")
+    toggle(A, "AssistBoostSave", "Boost saver", "While you boost at the ball, cuts the boost when it would get you there less than a tenth of a second sooner than plain driving")
+    local S = Tab:AddLeftGroupbox("Smart play", "brain")
+    toggle(S, "AssistPlay", "Smart play", "Uses the play simulator: when it finds a play that touches the ball and beats what you are doing, the brain flies that play until the ball is touched. Only for the car that is first to the ball, and never against a hard steer the other way")
+    dropdown(S, "PlayMode", "When", { "Idle and saves", "Idle only", "Saves only", "Always" }, "Idle: you are not steering or boosting. Saves: a goal is coming and the save is yours")
 end
 
 do
@@ -2343,4 +3164,4 @@ Genv.__SidestrikeUnload = function()
     pcall(Library.Unload, Library)
 end
 
-notify("Loaded. Ball shows the prediction; Autoplay and assists are on the Assist tab, Practice is freeplay only", 5)
+notify("Loaded. Aware has the radar, Plays shows what gets the ball, assists are on the Assist tab, Practice is freeplay only", 5)
