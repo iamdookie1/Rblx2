@@ -2354,11 +2354,6 @@ do
         if f and f.Parent then
             return f
         end
-        local now = os.clock()
-        if now - Render.at < 1 then
-            return nil
-        end
-        Render.at = now
         Render.folder = Workspace:FindFirstChild("LocalWorld")
         return Render.folder
     end
