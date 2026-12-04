@@ -2029,14 +2029,15 @@ do
         Tricks.say(label)
         return "Assist: " .. label
     end
-    -- Assist never moves the car on its own. Every move starts from something you press, and steering against a
-    -- move it started hands the car straight back to you.
-    --   jump on the ground, ball ahead and coming:  power shot (the jump is held back until the game rates the
-    --                                               touch a power shot, at most a fraction of a second)
-    --   jump on the ground, ball high and ahead:    aerial takeoff, then 2 s of air aim unless you steer away
-    --   jump on the ground, ball behind your tail:  dodge shot
-    --   boost held at the ball on a kickoff:        speed flip
-    --   in the air:                                 wheels reset / pop / slam on your own touches (see liveTricks)
+    -- Assist does the moves for you when what you are doing already leads there, and never fights you: it does not
+    -- take the stick while you steer elsewhere, never turns your boost off, and steering against a move it started
+    -- hands the car straight back.
+    --   driving (or boosting) at the ball:            power shot at the moment the game rates it one
+    --   driving at a high ball it can meet in the air: aerial takeoff, then air aim (also on a jump press)
+    --   ball rolling into your tail:                  dodge shot that sends it toward their goal
+    --   driving or boosting at the ball on a kickoff: speed flip
+    --   jump pressed a little early:                  held back to the power-shot / dodge-shot moment
+    --   in the air:                                   wheels reset / pop / slam on your touches (see liveTricks)
     Control.armed = nil
     local function moveDir(st)
         if st.dodge and not st.dodged then
@@ -2090,8 +2091,9 @@ do
         end
         Control.move = nil
         st.aerial = nil
-        -- kickoff: you hold boost and do not steer away from the ball
-        if Settings.TrickKickoff and out.b and hx > -0.3 then
+        -- kickoff: you drive or boost at the ball
+        local toward = hx > 0.3 or (out.b and hm <= 0.3)
+        if Settings.TrickKickoff and toward then
             local s1, s2, s3, s4, s5 = brain:kickoff(v)
             if s1 then
                 Control.move = "kickoff"
@@ -2145,6 +2147,38 @@ do
                     return "Assist: power shot ready"
                 end
             end
+            local ahead = v.ball.x - me.x > 0
+            -- power shot: you are driving at a ball you are about to reach
+            if Settings.TrickPower and toward and ahead then
+                local s1, s2, s3, s4, s5 = brain:strike(v)
+                if s1 then
+                    Control.move = "power shot"
+                    out.sx, out.sy, out.jp, out.jh = s1 * side, s2, s3, s4
+                    out.b = out.b or (s5 and me.boost > Settings.AirReserve) or false
+                    return said("power shot")
+                end
+            end
+            -- dodge shot: the ball is rolling into your tail and the shot clearly goes their way
+            if Settings.TrickDodgeShot and not out.jp and brain:dodgeShot(v, 25) then
+                local rvx, rvy = v.ball.vx - me.vx, v.ball.vy - me.vy
+                if (v.ball.x - me.x) * rvx + (v.ball.y - me.y) * rvy < 0 then
+                    local s1, s2, s3, s4 = brain:startDodgeShot(v, 0.12, hm > 0.3 and hx / hm or nil, hm > 0.3 and hy / hm or nil)
+                    Control.move = "dodge shot"
+                    out.sx, out.sy, out.jp, out.jh = s1 * side, s2, s3, s4
+                    return said("dodge shot")
+                end
+            end
+            -- aerial: you drive at a high ball that the car can meet in the air with the boost it has
+            if Settings.TrickAerial and ahead and (hx > 0.3 or out.b) and not out.jp then
+                local k, tc, ax, ay, m, _, _, infeasible = Brain.airPlan(brain, v, 17)
+                if k and not infeasible and m >= 1 and tc >= 0.5 and tc <= 1.8 and (v.path and v.path.y[k] or 0) >= 14 then
+                    local ux, uy = ax / m, ay / m
+                    brain:startAerial(v, ux, uy)
+                    Control.move = "aerial"
+                    out.sx, out.sy, out.jp, out.jh = ux * side, uy, true, true
+                    return said("aerial takeoff")
+                end
+            end
             if out.jp then
                 -- dodge shot: the ball is behind your tail and the shot goes their way
                 if Settings.TrickDodgeShot and brain:dodgeShot(v) then
@@ -2159,7 +2193,6 @@ do
                     out.jp, out.jh = false, false
                     return "Assist: dodge shot ready"
                 end
-                local ahead = v.ball.x - me.x > 0
                 -- aerial takeoff: a ball above a jump's reach that can be met in the air
                 if Settings.TrickAerial and ahead then
                     local k, tc, ax, ay, m, _, _, infeasible = Brain.airPlan(brain, v, 17)
@@ -3402,7 +3435,7 @@ end
 do
     local Tab = Window:AddTab("Play", "gamepad-2", "Assist or autoplay")
     local M = Tab:AddLeftGroupbox("Mode", "wand")
-    dropdown(M, "Mode", "Mode", { "Off", "Assist", "Autoplay" }, "Assist: it never moves the car by itself. A trick only starts from a button you press (jump near the ball), and steering against it hands the car straight back. Autoplay: it plays the car for you. Soccar only")
+    dropdown(M, "Mode", "Mode", { "Off", "Assist", "Autoplay" }, "Assist: you drive, it does the moves when what you are doing leads there (power shots, aerials, dodge shots, kickoff flips, resets). It never takes the stick while you steer elsewhere or turns your boost off, and steering against a move cancels it. Autoplay: it plays the car for you. Soccar only")
     toggle(M, "Online", "Real matches too", "Off keeps it to freeplay")
     status(M, function()
         return Control.status
@@ -3412,12 +3445,12 @@ do
         return Frame.status
     end)
     local G = Tab:AddRightGroupbox("Ground tricks", "car")
-    toggle(G, "TrickKickoff", "Speed-flip kickoff", "Hold boost on a kickoff: it drives at the ball, then does an early diagonal flip that gets there first")
-    toggle(G, "TrickPower", "Power shot", "Tap jump while driving at the ball (up to half a second early): the jump waits for the exact moment and flips into it as a power shot, boosting through the flip while you have more than Keep air boost")
-    toggle(G, "TrickDodgeShot", "Dodge shot", "Tap jump with the ball rolling at your tail: it waits until the ball is in reach, then dodges so the tail fires it toward their goal")
+    toggle(G, "TrickKickoff", "Speed-flip kickoff", "Drive or boost at the ball on a kickoff: boost, then an early diagonal flip that gets there first")
+    toggle(G, "TrickPower", "Power shot", "Driving at the ball: flips into it at the moment the game rates it a power shot, boosting through the flip above Keep air boost. A jump pressed up to half a second early is held for that moment")
+    toggle(G, "TrickDodgeShot", "Dodge shot", "Ball rolling into your tail: a dodge fires it toward their goal (only when the shot clearly goes their way). A jump pressed a little early waits for it")
     toggle(G, "TrickSave", "Auto save", "A goal against is coming and you are the one who can stop it: it plays the save the simulator found")
     local A = Tab:AddRightGroupbox("Air tricks", "plane")
-    toggle(A, "TrickAerial", "Aerial", "Tap jump under a high ball: it takes off, aims, pulses boost and flips into the ball (2 s at most, never below Keep air boost). Steer away to cancel")
+    toggle(A, "TrickAerial", "Aerial", "Driving at a high ball the car can reach (or tap jump under it): it takes off, aims, boosts and flips into the ball (2 s at most, never below Keep air boost). Holding boost in the air also aims. Steer away to cancel")
     toggle(A, "TrickWheels", "Wheels reset", "Your roof is about to hit the ball and a reset would give you something (a flip or boost): a free side flip turns the wheels to it")
     toggle(A, "TrickWheelsTurn", "Turn for the reset", "Also turns the car side-on in the last moment so more touches become resets, only while your stick is let go or already turning that way")
     toggle(A, "TrickPop", "Wheels pop", "Wheels on the ball: a jump fires it off them about 2.4x harder than a touch")
