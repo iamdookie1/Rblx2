@@ -21,7 +21,8 @@
 --             the ball 0.07 s sooner than boosting. Air boost never refills (ground boost refills faster than it
 --             burns). Landing: the game already turns the wheels to a surface it sees coming ("smart rotation").
 --   Server    Position claims are checked (2.5 studs / 12 speed / 20 degrees), so nothing here moves your car or
---             the ball: everything is inputs, the same ones a player could press.
+--             the ball: everything is inputs, the same ones a player could press. The one exception is Nudge: the
+--             state sent with a jump or side flip may be off by up to those limits, inside a per-second budget.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -69,6 +70,12 @@ local Settings = {
     TrickKickoff = true, TrickPower = true, TrickDodgeShot = true, TrickAerial = true, TrickWheels = true,
     TrickWheelsTurn = true, TrickPop = true, TrickSlam = true, TrickSave = false,
     AirReserve = 20,
+    -- nudge: the state the game sends with a jump or side flip may be off by a little (server limits: 2.5 studs,
+    -- 12 studs/s, 20 degrees each, and 5 studs / 15 studs/s per second in all)
+    NudgeReach = false, NudgeReachAmt = 1.5,
+    NudgeBoost = false, NudgeBoostAmt = 6, NudgeBoostTo = "Ball",
+    NudgeAim = false, NudgeAimDeg = 12, NudgeAimMode = "Auto",
+    NudgeRange = 12,
     -- see
     ShowPath = true, ShowHitboxes = false, ShowWheels = true, ShowLabels = true, ShowTeammates = true,
     ShowBanner = true, ShowRadar = true, ShowArrows = true, ShowPlays = false, ShowSpeed = true, ShowNet = true,
@@ -162,6 +169,7 @@ do
         NetBridge = { "PS", "NetBridge" },
         Vfx = { "PS", "Vfx" },
         World = { "RS", "SS2D", "World" },
+        Client = { "RS", "CarNet", "Client" },
         Modes = { "RS", "Modes" },
     }
     local SIGNATURES = {
@@ -169,6 +177,7 @@ do
         Controls = { "sample", "stick", "jump", "sideFlip", "isActive" },
         NetBridge = { "client", "localPlay", "frame", "live" },
         World = { "serialize", "deserialize", "substep", "ballState", "carState", "setInput" },
+        Client = { "new", "addView", "onState", "_ownInput", "_applySync" },
         Vfx = { "setLow", "init" },
         Modes = { "scored", "kickoff", "matchRules" },
     }
@@ -2376,6 +2385,147 @@ do
     Cleanups[#Cleanups + 1] = Control.unhook
 end
 
+--// Nudge \\--
+-- Every jump or side flip online carries a copy of your car's state (CarNet.Client._ownInput, field "sync"). The
+-- server adopts it when it is within ActionSync's limits, so it can be a little off in your favour:
+--   Reach   the car is placed up to 2.5 studs closer to the ball at the tick you jump or side flip
+--   Boost   up to 12 studs/s extra speed toward the ball or their goal on that tick (the moment of an aerial)
+--   Aim     the car is turned up to 20 degrees so its wheels (or nose) point at the ball
+-- The server also counts what was used: 5 studs and 15 studs/s per 60 ticks. That is tracked here and nothing over
+-- it (or over 90% of a per-tick limit) is sent: too much is refused by the server and desyncs you.
+local Nudge = { hooked = false, spent = {}, done = setmetatable({}, { __mode = "k" }), status = "Off", count = 0 }
+do
+    local LIM = { pos = 2.5, vel = 12, ang = 20, budPos = 5, budVel = 15, window = 60 }
+    local SAFE = 0.9
+    local function wrap(a)
+        return (a + math.pi) % (2 * math.pi) - math.pi
+    end
+    function Nudge.on()
+        return Settings.Online and (Settings.NudgeReach or Settings.NudgeBoost or Settings.NudgeAim)
+    end
+    local function budget(tick)
+        local pos, vel, keep = 0, 0, {}
+        for _, e in Nudge.spent do
+            if tick - e.tick < LIM.window and e.tick <= tick then
+                pos, vel = pos + e.pos, vel + e.vel
+                keep[#keep + 1] = e
+            end
+        end
+        Nudge.spent = keep
+        return LIM.budPos * SAFE - pos, LIM.budVel * SAFE - vel
+    end
+    function Nudge.apply(client, tick, input)
+        local sync = input and input.sync
+        if not sync or Nudge.done[input] then
+            return
+        end
+        Nudge.done[input] = true
+        local World, snap = Game.mod("World"), Live.snap
+        if not (World and snap and snap.mine and client.world and client.slot) then
+            return
+        end
+        if Live.phase() ~= "Play" or not Game.soccar() then
+            return
+        end
+        local _, _, _, _, _, _, car = World.carState(client.world, client.slot)
+        local bx, by = World.ballState(client.world)
+        if type(car) ~= "table" or type(bx) ~= "number" then
+            return
+        end
+        local dx, dy = bx - sync.x, by - sync.y
+        local d = hyp(dx, dy)
+        if d < 1e-3 or d > Settings.NudgeRange then
+            return
+        end
+        local ux, uy = dx / d, dy / d
+        local freePos, freeVel = budget(tick)
+        local usedPos, usedVel, parts = 0, 0, {}
+        if Settings.NudgeReach and freePos > 0.05 then
+            local m = math.min(Settings.NudgeReachAmt, LIM.pos * SAFE, freePos, d)
+            sync.x, sync.y = sync.x + ux * m, sync.y + uy * m
+            usedPos = m
+            parts[#parts + 1] = ("reach %.1f"):format(m)
+        end
+        local airborne = not snap.mine.grounded
+        if Settings.NudgeBoost and freeVel > 0.2 and (airborne or by - sync.y > 8) and d < 60 then
+            local tx, ty = ux, uy
+            if Settings.NudgeBoostTo == "Goal" then
+                local cfg = Game.cfg()
+                local side = snap.mine.team == 1 and 1 or -1
+                local gx, gy = side * cfg.W - sync.x, 8 - sync.y
+                local gd = hyp(gx, gy)
+                if gd > 1e-3 then
+                    tx, ty = gx / gd, gy / gd
+                end
+            end
+            local m = math.min(Settings.NudgeBoostAmt, LIM.vel * SAFE, freeVel)
+            sync.vx, sync.vy = sync.vx + tx * m, sync.vy + ty * m
+            usedVel = m
+            parts[#parts + 1] = ("speed %.1f"):format(m)
+        end
+        if Settings.NudgeAim then
+            local mode = Settings.NudgeAimMode
+            if mode == "Auto" then
+                mode = airborne and "Wheels" or "Nose"
+            end
+            local target
+            if mode == "Wheels" then
+                target = math.atan2(ux * car.us, -uy * car.us)
+            else
+                target = math.atan2(uy * car.fs, ux * car.fs)
+            end
+            local delta = wrap(target - sync.a)
+            local cap = math.rad(math.min(Settings.NudgeAimDeg, LIM.ang * SAFE))
+            delta = delta < -cap and -cap or (delta > cap and cap or delta)
+            if math.abs(delta) > 1e-3 then
+                sync.a = wrap(sync.a + delta)
+                parts[#parts + 1] = ("%s %.0f deg"):format(mode:lower(), math.deg(delta))
+            end
+        end
+        if #parts > 0 then
+            Nudge.spent[#Nudge.spent + 1] = { tick = tick, pos = usedPos, vel = usedVel }
+            Nudge.count += 1
+            Nudge.status = ("%d sent. Last: %s"):format(Nudge.count, table.concat(parts, ", "))
+        end
+    end
+    function Nudge.hook()
+        if Nudge.hooked then
+            return true
+        end
+        local Client = Game.mod("Client")
+        if not (Client and type(Client._ownInput) == "function") then
+            return false
+        end
+        local orig = Client._ownInput
+        Client._ownInput = function(self, tick, ...)
+            local input = orig(self, tick, ...)
+            if alive() and Nudge.on() then
+                pcall(Nudge.apply, self, tick, input)
+            end
+            return input
+        end
+        Nudge.Client, Nudge.orig, Nudge.hooked = Client, orig, true
+        return true
+    end
+    function Nudge.unhook()
+        if Nudge.hooked and Nudge.Client then
+            pcall(function()
+                Nudge.Client._ownInput = Nudge.orig
+            end)
+        end
+        Nudge.hooked = false
+    end
+    function Nudge.ensure()
+        if Nudge.on() and not Nudge.hooked then
+            Nudge.hook()
+        end
+        if not Nudge.on() then
+            Nudge.status = "Off"
+        end
+    end
+    Cleanups[#Cleanups + 1] = Nudge.unhook
+end
+
 --// Where the game draws things \\--
 -- The models the game renders lag the physics (your car and the ball are drawn between the last two ticks, other
 -- players online 0.055 s behind) and team 2 sees the pitch mirrored. Everything here is pinned to those models, so
@@ -3324,6 +3474,7 @@ local function frame(dt)
         Plays.reset()
     end
     guard("control", Control.ensure)
+    guard("nudge", Nudge.ensure)
     guard("forecast", Forecast.step, snap)
     guard("aware", Aware.step, snap)
     guard("plays", Plays.step, snap)
@@ -3456,6 +3607,19 @@ do
     toggle(A, "TrickPop", "Wheels pop", "Wheels on the ball: a jump fires it off them about 2.4x harder than a touch")
     toggle(A, "TrickSlam", "Slam", "On top of the ball, press jump: the stick is let go for that tick so it slams the ball down")
     slider(A, "AirReserve", "Keep air boost", 0, 60, 0, "", "The aerial never spends air boost below this. Your own boost button is never limited")
+    local N = Tab:AddLeftGroupbox("Nudge", "move")
+    toggle(N, "NudgeReach", "Reach", "On a jump or side flip the car is placed closer to the ball, which turns a near miss into a touch or a reset. Online only")
+    slider(N, "NudgeReachAmt", "Reach", 0.5, 2.5, 1, " studs", "How far toward the ball. The server allows 2.5 and 5 per second in all; the script keeps 10% under")
+    toggle(N, "NudgeBoost", "Speed", "On a jump or side flip in the air (or under a high ball) the car gets extra speed, instead of burning boost")
+    slider(N, "NudgeBoostAmt", "Speed", 1, 12, 1, " st/s", "Extra speed per jump or flip. The server allows 12 and 15 per second in all")
+    dropdown(N, "NudgeBoostTo", "Speed toward", { "Ball", "Goal" })
+    toggle(N, "NudgeAim", "Aim", "Turns the car a little at the jump or flip so its wheels (reset) or nose (shot) point at the ball")
+    slider(N, "NudgeAimDeg", "Aim", 1, 20, 0, " deg", "The server allows 20 degrees each time")
+    dropdown(N, "NudgeAimMode", "Aim at the ball with", { "Auto", "Wheels", "Nose" }, "Auto: wheels in the air, nose on the ground")
+    slider(N, "NudgeRange", "Only near the ball", 4, 30, 0, " studs", "Nothing is nudged when the ball is farther than this")
+    status(N, function()
+        return Nudge.status
+    end)
 end
 
 do
