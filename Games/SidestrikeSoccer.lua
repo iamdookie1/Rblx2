@@ -98,7 +98,7 @@ local Settings = {
     PlaysDepth = "Normal", PlaysAfter = 2.0, PlaysCars = "Left out", SimPreset = "Custom",
     -- input assists
     AssistAnywhere = true, AssistAim = false, AssistBoost = false, AssistFlip = false, AssistRecover = false,
-    AssistKickoff = false, AssistStrike = false, Bot = false, BotDodgeShot = true, AssistDodgeShot = false,
+    AssistKickoff = false, AssistStrike = false, Bot = false, BotDodgeShot = true, AssistDodgeShot = false, AssistWheels = false,
     AssistPlay = false, PlayMode = "Saves only", AssistTakeoff = false, AssistBoostSave = false,
     -- visuals
     FovOffset = 0, LowEffects = false, CalmCamera = false,
@@ -368,7 +368,7 @@ do
             if okC and car and car.body and car.body.active then
                 local grounded = (car.grounded or car.partial) and true or false
                 local c = {
-                    slot = i, x = x, y = y, vx = vx, vy = vy, a = a, fs = car.fs or 1, boost = car.boost or 0,
+                    slot = i, x = x, y = y, vx = vx, vy = vy, a = a, fs = car.fs or 1, us = car.us or 1, boost = car.boost or 0,
                     speed = hyp(vx, vy), grounded = grounded, boosting = car.boosting and true or false,
                     flip = (not grounded) and (car.dodges or 0) > 0 and (car.combined or 0) > 0,
                     team = teamOf(cs, i), name = nameOf(cs, i), mine = i == src.slot,
@@ -2319,6 +2319,7 @@ do
         return Settings.AssistAim or Settings.AssistBoost or Settings.AssistFlip or Settings.AssistRecover
             or Settings.AssistKickoff or Settings.AssistStrike or Settings.Bot
             or Settings.AssistPlay or Settings.AssistTakeoff or Settings.AssistBoostSave or Settings.AssistDodgeShot
+            or Settings.AssistWheels
     end
     -- Smart play: the simulator found a play that touches the ball and beats what the player is doing now, so the
     -- brain flies that play (closed loop, the same controller the simulation ran) until the ball is touched. It
@@ -2405,6 +2406,30 @@ do
         out.sx, out.sy, out.jp, out.jh, out.b = sx * v.side, sy, jp, jh, b
         return true
     end
+    -- Auto wheels: in the air, when the roof is about to meet the ball, a side flip (free: no jump, dodge or
+    -- boost) turns the wheels to it. A wheels touch is a ball reset (jumps, dodges and boost back) and a soft
+    -- touch that keeps the ball close; a roof touch is neither. Ball and car fall alike, so their gap moves in a
+    -- straight line over the next instant and the closest approach says where the touch lands on the car.
+    function Assist.wheels(snap, v)
+        local me, b = snap.mine, snap.ball
+        if not (me and b) or me.grounded then
+            return false
+        end
+        local dx, dy = b.x - me.x, b.y - me.y
+        local rvx, rvy = b.vx - me.vx, b.vy - me.vy
+        local rv2 = rvx * rvx + rvy * rvy
+        local t = rv2 > 1e-6 and -(dx * rvx + dy * rvy) / rv2 or 0
+        t = math.clamp(t, 0, Assist.WHEELS_LEAD)
+        local px, py = dx + rvx * t, dy + rvy * t
+        local d = math.sqrt(px * px + py * py)
+        if d < 1e-3 or d > (v.cfg.BR or 4.75) + Assist.WHEELS_REACH then
+            return false
+        end
+        local us = me.us or 1
+        local rx, ry = -math.sin(me.a) * us, math.cos(me.a) * us -- the roof
+        return (px * rx + py * ry) / d > Assist.WHEELS_ROOF
+    end
+    Assist.WHEELS_LEAD, Assist.WHEELS_REACH, Assist.WHEELS_ROOF = 0.25, 3, 0.55
     -- Boost saver: while you drive at the ball with boost held, boost is cut when it barely gets you there any
     -- sooner than plain driving would (the earliest touch with boost against without). Cutting it at top speed
     -- would only slow the car (this physics drops about 20 km/h a second without it), so that is left alone.
@@ -2536,6 +2561,10 @@ do
                 -- flat, the way the car faces
                 out.sx, out.sy = snap.mine.fs, 0
                 did[#did + 1] = "level out"
+            end
+            if Settings.AssistWheels and not out.sf and Assist.wheels(snap, v) then
+                out.sf = true
+                did[#did + 1] = "wheels to the ball"
             end
         end
         if Settings.AssistBoostSave and Assist.boostSaver(out, v) then
@@ -3416,6 +3445,7 @@ do
     toggle(A, "AssistKickoff", "Kickoff", "When you drive or boost at the ball on a kickoff, it takes the kickoff for you: boost at the ball, jump, flip into it, then hands the car back")
     toggle(A, "AssistStrike", "Auto flip hit", "While you drive at the ball on the ground, when the ball is about to reach you and a flip would hit it hard, jumps and flips toward it at the right moment. Timed so the game counts it as a power shot (more points than a flip hit)")
     toggle(A, "AssistDodgeShot", "Auto dodge shot", "Only while you are steering or holding a button. Every dodge also shoots a ball that is right behind the car's tail. When the ball is there and the shot would go toward their goal, the car jumps and dodges (your way if you are steering): a strong clear while you retreat, or a shot with your back to it")
+    toggle(A, "AssistWheels", "Auto wheels (ball reset)", "In the air, when your roof is about to hit the ball, presses side flip so your wheels touch it instead. A wheels touch gives your jumps, dodge and boost back and keeps the ball close. The side flip costs nothing. Only in the air, so only after you jump")
     toggle(A, "AssistAim", "Aerial aim", "In the air, points your nose at where the ball will be (the stick is the nose direction)")
     toggle(A, "AssistBoost", "Boost when lined up")
     toggle(A, "AssistFlip", "Flip into the ball", "Dodges toward the ball when it is within reach and you still have a flip")
