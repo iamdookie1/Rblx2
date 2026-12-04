@@ -457,25 +457,37 @@ Cleanups[#Cleanups + 1] = function()
 end
 
 --// Ball forecast \\--
--- The live world copied into a spare one with every car taken out, stepped forward in slices of the frame budget.
-local Forecast = { path = nil, job = nil, clock = 0, lastStart = -10, goal = nil, status = "Off", needed = false }
+-- A copy of the match with every car taken out, kept running ahead of the real one on the game's own physics. It
+-- is not rebuilt on a timer: every frame the real ball is checked against what the copy said it would be at this
+-- exact physics step (the copy runs in lockstep, so with nobody touching the ball they agree to the last digit), and
+-- the copy is only extended by the 2 steps the match moved on. A touch, a bounce off a car or a correction from the
+-- server makes them disagree, and then the copy is rebuilt at once, nearest part first, in the same frame.
+local Forecast = { path = nil, run = nil, clock = 0, goal = nil, status = "Off", needed = false, rebuilds = 0, lastStart = -10 }
 do
-    local SAMPLE_EVERY = 6 -- substeps between samples (0.05 s)
-    -- Which team a ball at (x, y) would score for, by the game's own rule for the mode.
-    function Forecast.scoredTeam(world, x, y)
+    local SAMPLE_EVERY = 6 -- substeps between path points (0.05 s)
+    local POS_TOL, VEL_TOL = 0.1, 0.5
+    -- Which team a ball at (x, y) would score for, by the match's own rules (a drill's rules and arena in training).
+    function Forecast.scoredTeam(world, x, y, owner)
         local cfg = Game.cfg()
-        local br = cfg.BR * ((world.mut and world.mut.ballScale) or 1)
-        local modes, cs = Game.mod("Modes"), Game.mod("ClientState")
-        if modes and cs and type(modes.get) == "function" and type(modes.scored) == "function" then
-            local okR, rules = pcall(modes.get, cs.mode)
-            if okR and rules then
-                local ok, team = pcall(modes.scored, rules, { x = x, y = y, BR = br, W = cfg.W, GT = cfg.GT }, world.arena)
-                if ok then
-                    return team
-                end
+        local br = (owner and type(owner.br) == "number" and owner.br) or cfg.BR * ((world.mut and world.mut.ballScale) or 1)
+        local modes = (owner and owner.Modes) or Game.mod("Modes")
+        local rules = owner and type(owner.rules) == "table" and owner.rules or nil
+        if not rules then
+            local cs = Game.mod("ClientState")
+            if modes and cs and type(modes.get) == "function" then
+                local okR, r = pcall(modes.get, cs.mode)
+                rules = okR and r or nil
             end
         end
-        if math.abs(x) > cfg.W + br * 0.9 and y < cfg.GT then
+        if modes and rules and type(modes.scored) == "function" then
+            local ok, team = pcall(modes.scored, rules, { x = x, y = y, BR = br, W = cfg.W, GT = cfg.GT }, world.arena)
+            if ok then
+                return team
+            end
+        end
+        local studs = world.arena and world.arena.studs
+        local line, top = studs and studs.goalLine or cfg.W, studs and studs.goalTop or cfg.GT
+        if math.abs(x) > line + br * 0.9 and y < top then
             return x > 0 and 1 or 2
         end
         return nil
@@ -485,72 +497,162 @@ do
         snap = snap or Live.snap
         return snap and snap.t or os.clock()
     end
-    function Forecast.begin(snap)
+
+    local function start(snap)
         local World = Game.mod("World")
         local s = Spare.load("forecast", snap.src)
         if not s then
             Forecast.status = "Could not copy the match"
-            return false
+            return nil
         end
         for i = 1, #s.world.cars do
             pcall(World.setCarActive, s.world, i, false)
         end
+        local b = snap.ball
         local br = Game.cfg().BR * ((s.world.mut and s.world.mut.ballScale) or 1)
-        Forecast.job = {
-            s = s, step = 0, steps = math.floor(Q().horizon / DT),
-            points = { { t = 0, x = snap.ball.x, y = snap.ball.y, vx = snap.ball.vx, vy = snap.ball.vy } },
-            bounces = {}, goal = nil, startedAt = Forecast.now(snap), br = br,
-        }
-        Forecast.lastStart = os.clock()
-        return true
-    end
-    local function publish(job)
-        Forecast.path = { points = job.points, bounces = job.bounces, goal = job.goal, br = job.br }
-        Forecast.clock = job.startedAt
-        Forecast.goal = job.goal
-        Forecast.job = nil
-        Forecast.status = ("%.1f s ahead"):format(job.step * DT)
-    end
-    function Forecast.advance(budget)
-        local job = Forecast.job
-        if not job then
-            return
+        if snap.src.owner and type(snap.src.owner.br) == "number" then
+            br = snap.src.owner.br
         end
+        local run = {
+            s = s, t0 = snap.t, step = 0, owner = snap.src.owner, br = br, done = false,
+            fx = { [0] = b.x }, fy = { [0] = b.y }, fvx = { [0] = b.vx }, fvy = { [0] = b.vy }, fmin = 0,
+            pts = { { step = 0, x = b.x, y = b.y, vx = b.vx, vy = b.vy } }, head = 1, bounces = {}, goal = nil,
+        }
+        Forecast.run = run
+        Forecast.rebuilds += 1
+        Forecast.lastStart = os.clock()
+        return run
+    end
+    -- Steps the copy on to `upto` substeps after it was made, or until the deadline.
+    local function extend(run, upto, deadline)
         local World = Game.mod("World")
-        local w = job.s.world
-        local deadline = os.clock() + budget
-        while job.step < job.steps and os.clock() < deadline do
-            if not pcall(World.substep, w, DT, job.s.idle) then
-                Forecast.job, Forecast.status = nil, "The game's physics refused the copy"
+        local w, idle = run.s.world, run.s.idle
+        while run.step < upto and not run.done do
+            if run.step % 4 == 0 and os.clock() > deadline then
                 return
             end
-            job.step += 1
-            if job.step % SAMPLE_EVERY == 0 then
-                local okB, x, y, vx, vy = pcall(World.ballState, w)
-                if not okB then
-                    Forecast.job = nil
-                    return
-                end
-                local prev = job.points[#job.points]
-                local t = job.step * DT
-                local m1, m2 = hyp(prev.vx, prev.vy), hyp(vx, vy)
-                if m1 > 8 and m2 > 8 and (prev.vx * vx + prev.vy * vy) / (m1 * m2) < 0.82 then
-                    table.insert(job.bounces, { t = t, x = x, y = y })
-                end
-                table.insert(job.points, { t = t, x = x, y = y, vx = vx, vy = vy })
-                local team = Forecast.scoredTeam(w, x, y)
+            if not pcall(World.substep, w, DT, idle) then
+                run.done, run.broken = true, true
+                return
+            end
+            local okB, x, y, vx, vy = pcall(World.ballState, w)
+            if not okB then
+                run.done, run.broken = true, true
+                return
+            end
+            local n = run.step + 1
+            run.step = n
+            run.fx[n], run.fy[n], run.fvx[n], run.fvy[n] = x, y, vx, vy
+            -- the match checks for a goal once a tick (every 2 physics steps): so does the forecast
+            if n % 2 == 0 and not run.goal then
+                local team = Forecast.scoredTeam(w, x, y, run.owner)
                 if team then
-                    job.goal = { t = t, team = team, x = x, y = y, speed = m2 }
-                    publish(job)
-                    return
+                    run.goal = { step = n, team = team, x = x, y = y, speed = hyp(vx, vy) }
+                    run.done = true
+                    if n % SAMPLE_EVERY ~= 0 then
+                        table.insert(run.pts, { step = n, x = x, y = y, vx = vx, vy = vy })
+                    end
                 end
             end
-        end
-        if job.step >= job.steps then
-            publish(job)
+            if n % SAMPLE_EVERY == 0 then
+                local prev = run.pts[#run.pts]
+                local m1, m2 = hyp(prev.vx, prev.vy), hyp(vx, vy)
+                if m1 > 8 and m2 > 8 and (prev.vx * vx + prev.vy * vy) / (m1 * m2) < 0.82 then
+                    table.insert(run.bounces, { step = n, x = x, y = y })
+                end
+                table.insert(run.pts, { step = n, x = x, y = y, vx = vx, vy = vy })
+            end
         end
     end
-    -- Where a forecast puts the ball `elapsed` seconds after it was made.
+    -- Does the real ball, at physics step n of the copy, sit where the copy has it?
+    local function agrees(run, n, b)
+        local x = run.fx[n]
+        if not x then
+            return false
+        end
+        return math.abs(b.x - x) + math.abs(b.y - run.fy[n]) <= POS_TOL
+            and math.abs(b.vx - run.fvx[n]) + math.abs(b.vy - run.fvy[n]) <= VEL_TOL
+    end
+    -- What the rest of the script reads: points from now on, times counted from Forecast.clock.
+    local function publish(run, n)
+        local pts, head = run.pts, run.head
+        while head < #pts and pts[head + 1].step <= n do
+            head += 1
+        end
+        run.head = head
+        local base = pts[head].step
+        local out = table.create(#pts - head + 1)
+        for i = head, #pts do
+            local p = pts[i]
+            out[#out + 1] = { t = (p.step - base) * DT, x = p.x, y = p.y, vx = p.vx, vy = p.vy }
+        end
+        local bounces = {}
+        for _, bo in run.bounces do
+            if bo.step >= base then
+                bounces[#bounces + 1] = { t = (bo.step - base) * DT, x = bo.x, y = bo.y }
+            end
+        end
+        local goal = run.goal and {
+            t = (run.goal.step - base) * DT, team = run.goal.team, x = run.goal.x, y = run.goal.y, speed = run.goal.speed,
+        } or nil
+        Forecast.path = { points = out, bounces = bounces, goal = goal, br = run.br }
+        Forecast.clock = run.t0 + base * DT
+        Forecast.goal = goal
+        -- forget what is behind now (the fine record and points), a few steps back
+        for k = run.fmin, n - 4 do
+            run.fx[k], run.fy[k], run.fvx[k], run.fvy[k] = nil, nil, nil, nil
+        end
+        run.fmin = math.max(run.fmin, n - 3)
+        if head > 256 then
+            run.pts = table.move(pts, head, #pts, 1, {})
+            run.head = 1
+        end
+        Forecast.status = ("%.1f s ahead%s, rebuilt %d times"):format((run.step - n) * DT, run.goal and " (goal)" or "", Forecast.rebuilds)
+    end
+
+    function Forecast.step(snap)
+        local want = Settings.ShowPath or Forecast.needed
+        if not want or not snap then
+            Forecast.run = nil
+            Forecast.status = want and "No match" or "Off"
+            return
+        end
+        local horizon = math.floor(Q().horizon / DT)
+        -- the nearest second is worth a longer frame; after that the copy grows within the frame's budget
+        local budget = math.max(Frame.take(Frame.playsBusy and 0.6 or 1), 0.0015)
+        local deadline = os.clock() + budget
+        local run = Forecast.run
+        local n
+        if run and run.owner == snap.src.owner and not run.broken and type(snap.t) == "number" then
+            n = math.floor((snap.t - run.t0) / DT + 0.5)
+            if n >= 0 and n > run.step and not run.done then
+                extend(run, n, deadline + 0.004) -- catch up to now (a slow frame)
+            end
+            if n < 0 or not agrees(run, n, snap.ball) then
+                run = nil
+            end
+        else
+            run = nil
+        end
+        if not run then
+            -- rebuilding many frames in a row (the ball pinned on a car, a laggy server): stay inside the budget
+            local busy = os.clock() - Forecast.lastStart < 0.1
+            run = start(snap)
+            if not run then
+                Forecast.path, Forecast.goal = nil, nil
+                return
+            end
+            n = 0
+            Frame.began = true
+            extend(run, math.min(horizon, 120), os.clock() + (busy and budget or math.max(budget, 0.004))) -- the first second, now
+        end
+        extend(run, n + horizon, deadline)
+        publish(run, n)
+    end
+    function Forecast.reset()
+        Forecast.path, Forecast.run, Forecast.goal = nil, nil, nil
+    end
+    -- Where a forecast puts the ball `elapsed` seconds after its clock.
     function Forecast.at(path, elapsed)
         if not path then
             return nil
@@ -566,32 +668,6 @@ do
         end
         local last = pts[#pts]
         return last.x, last.y
-    end
-    function Forecast.step(snap)
-        local want = Settings.ShowPath or Forecast.needed
-        if not want or not snap then
-            Forecast.job = nil
-            Forecast.status = want and "No match" or "Off"
-            return
-        end
-        local now = os.clock()
-        if not Forecast.job then
-            local due = now - Forecast.lastStart >= Q().refresh
-            if not due and Forecast.path then
-                -- the ball was touched: it is no longer where the forecast put it
-                local ex, ey = Forecast.at(Forecast.path, Forecast.now(snap) - Forecast.clock)
-                if ex and hyp(snap.ball.x - ex, snap.ball.y - ey) > 3 then
-                    due = now - Forecast.lastStart >= 0.05
-                end
-            end
-            if (due or not Forecast.path) and Forecast.begin(snap) then
-                Frame.began = true
-            end
-        end
-        Forecast.advance(Frame.take(Frame.playsBusy and 0.6 or 1))
-    end
-    function Forecast.reset()
-        Forecast.path, Forecast.job, Forecast.goal = nil, nil, nil
     end
 end
 --// The brain \\--
@@ -1664,7 +1740,7 @@ do
             if not ok then
                 return finish(job, run)
             end
-            local team = Forecast.scoredTeam(w, x, y)
+            local team = Forecast.scoredTeam(w, x, y, job.src.owner)
             if team then
                 run.goal, run.goalT = team == job.team and "me" or "foe", run.ballSteps * DT
                 return finish(job, run)
@@ -2003,9 +2079,10 @@ do
         end
         local msx, msy, mjp, mjh, mb = brain:continue(v)
         if msx then
-            -- boost during a move is yours, except the kickoff, which is all-out by design
+            -- your boost is never taken away; the move adds its own (a power shot flip boosts into the ball) only
+            -- above the boost you keep
             if Control.move ~= "kickoff" then
-                mb = out.b
+                mb = out.b or (mb and me.boost > Settings.AirReserve) or false
             end
             out.sx, out.sy, out.jp, out.jh, out.b = msx * side, msy, mjp, mjh, mb
             local label = liveTricks(out, snap, v)
@@ -2054,7 +2131,8 @@ do
                     local s1, s2, s3, s4, s5 = brain:strike(v)
                     if s1 then
                         Control.armed, Control.move = nil, "power shot"
-                        out.sx, out.sy, out.jp, out.jh, out.b = s1 * side, s2, s3, s4, out.b
+                        out.sx, out.sy, out.jp, out.jh = s1 * side, s2, s3, s4
+                        out.b = out.b or (s5 and me.boost > Settings.AirReserve) or false
                         return said("power shot")
                     end
                     if v.now > armed.untilT then
@@ -2096,10 +2174,11 @@ do
                 end
                 -- power shot: you jump while driving at a ball you are about to reach
                 if Settings.TrickPower and ahead and hx > -0.3 then
-                    local s1, s2, s3, s4 = brain:strike(v)
+                    local s1, s2, s3, s4, s5 = brain:strike(v)
                     if s1 then
                         Control.move = "power shot"
                         out.sx, out.sy, out.jp, out.jh = s1 * side, s2, s3, s4
+                        out.b = out.b or (s5 and me.boost > Settings.AirReserve) or false
                         return said("power shot")
                     end
                     local tHit, _, hitY = brain:contact(v)
@@ -2117,8 +2196,8 @@ do
         local did
         -- air aim, only right after an aerial takeoff you asked for: point at where the ball will be, pulse boost to
         -- the thrust needed (never below the reserve), dodge into the ball when close. Steering against it ends it.
-        -- Holding boost in the air with the stick let go or toward the ball also turns the aim on, for as long as you
-        -- hold it (then it pulses your boost to what the touch needs instead of burning all of it).
+        -- Holding boost in the air with the stick let go or toward the ball also turns the aim on (the nose is pointed
+        -- at the meeting point) for as long as you hold it.
         local window = st.aerialUntil and v.now < st.aerialUntil
         if Settings.TrickAerial and not Control.airTouched and (window or out.b) then
             local asx, asy, ajp, _, ab, _, aiming = brain:air(v, true)
@@ -2134,10 +2213,9 @@ do
                 st.aerialUntil, st.againstSince = nil, nil
             elseif aiming and not against then
                 out.sx, out.sy = wx, wy
+                -- your boost button always boosts; the aerial adds pulses of its own only above the boost you keep
                 if window then
                     out.b = out.b or (ab and me.boost > Settings.AirReserve) or false
-                else
-                    out.b = ab and true or false -- your boost, pulsed
                 end
                 if ajp and me.flip then
                     out.jp = true
@@ -3226,7 +3304,24 @@ local function frame(dt)
     guard("effects", Visuals.fx)
     guard("practice", Trainer.step)
 end
-bind(RunService.RenderStepped, frame)
+-- The game steps its match inside its camera render step (NetBridge.step, priority Camera + 1). Running right after
+-- it, in the same frame, means every forecast, assist and drawing uses the physics state that is about to be shown,
+-- not the one from the frame before.
+do
+    local name = "SidestrikeHelper" .. tostring(math.random(1e6))
+    local ok = pcall(function()
+        RunService:BindToRenderStep(name, Enum.RenderPriority.Camera.Value + 2, frame)
+    end)
+    if ok then
+        Cleanups[#Cleanups + 1] = function()
+            pcall(function()
+                RunService:UnbindFromRenderStep(name)
+            end)
+        end
+    else
+        bind(RunService.RenderStepped, frame)
+    end
+end
 bind(RunService.Heartbeat, function()
     if alive() then
         guard("auto", Auto.step)
@@ -3323,7 +3418,7 @@ do
     end)
     local G = Tab:AddRightGroupbox("Ground tricks", "car")
     toggle(G, "TrickKickoff", "Speed-flip kickoff", "Hold boost on a kickoff: it drives at the ball, then does an early diagonal flip that gets there first")
-    toggle(G, "TrickPower", "Power shot", "Tap jump while driving at the ball (up to half a second early): the jump waits for the exact moment and flips into it as a power shot. Your boost stays yours")
+    toggle(G, "TrickPower", "Power shot", "Tap jump while driving at the ball (up to half a second early): the jump waits for the exact moment and flips into it as a power shot, boosting through the flip while you have more than Keep air boost")
     toggle(G, "TrickDodgeShot", "Dodge shot", "Tap jump with the ball rolling at your tail: it waits until the ball is in reach, then dodges so the tail fires it toward their goal")
     toggle(G, "TrickSave", "Auto save", "A goal against is coming and you are the one who can stop it: it plays the save the simulator found")
     local A = Tab:AddRightGroupbox("Air tricks", "plane")
