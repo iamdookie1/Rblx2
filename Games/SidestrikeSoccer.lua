@@ -98,7 +98,7 @@ local Settings = {
     PlaysDepth = "Normal", PlaysAfter = 2.0, PlaysCars = "Left out", SimPreset = "Custom",
     -- input assists
     AssistAnywhere = true, AssistAim = false, AssistBoost = false, AssistFlip = false, AssistRecover = false,
-    AssistKickoff = false, AssistStrike = false, Bot = false, BotDodgeShot = true, AssistDodgeShot = false, AssistWheels = false, BoostReserve = 20,
+    AssistKickoff = false, AssistStrike = false, Bot = false, BotDodgeShot = true, AssistDodgeShot = false, AssistWheels = false, AssistWheelsAim = true, BoostReserve = 20, SimBudgetMode = "Auto", SimBudgetMax = 12,
     AssistPlay = false, PlayMode = "Saves only", AssistTakeoff = false, AssistBoostSave = false,
     -- visuals
     FovOffset = 0, LowEffects = false, CalmCamera = false,
@@ -405,6 +405,40 @@ end
 -- forward: a spare world (built the way the game builds its own) is loaded with a copy of the live state,
 -- every car is taken out of the way, and it is stepped at 120 Hz in small slices so a frame is never held
 -- up. The live world is only ever read.
+-- One time budget per frame shared by the ball predictor, the plays and auto wheels. In Auto it follows the
+-- device: it grows while frames keep up with the fastest frame time seen (the device's cap) and drops at once
+-- when a frame runs long, then stays under the level that cost the frame for a few seconds. So a strong device
+-- runs far more simulation per second, and a phone is never pushed into dropping frames.
+local Frame = { budget = 3, ceiling = math.huge, ceilUntil = 0, best = 1 / 60, deadline = 0, began = false, status = "" }
+function Frame.start(dt)
+    local now = os.clock()
+    Frame.began = false
+    if Settings.SimBudgetMode ~= "Auto" then
+        Frame.deadline = nil
+        Frame.status = "Fixed: the sliders below"
+        return
+    end
+    dt = math.clamp(dt or 1 / 60, 1 / 360, 0.5)
+    Frame.best = math.min(Frame.best * 1.0005, dt) -- the device's frame cap, forgetting a lucky frame slowly
+    local maxB = Settings.SimBudgetMax or 12
+    if dt > Frame.best * 1.3 + 0.002 then
+        Frame.ceiling, Frame.ceilUntil = math.max(Frame.budget * 0.8, 1), now + 4
+        Frame.budget = math.max(Frame.budget * 0.6, 1)
+    else
+        local cap = now < Frame.ceilUntil and Frame.ceiling or maxB
+        Frame.budget = math.min(Frame.budget + 0.08, cap, maxB)
+    end
+    Frame.deadline = now + Frame.budget / 1000
+    Frame.status = ("Auto: %.1f ms a frame (%.0f fps cap)"):format(Frame.budget, 1 / Frame.best)
+end
+-- Seconds this part may run now: the fixed slider in Fixed mode, else a share of what is left of the frame.
+function Frame.take(fixedMs, share)
+    if not Frame.deadline then
+        return fixedMs / 1000
+    end
+    return math.max((Frame.deadline - os.clock()) * (share or 1), 0)
+end
+
 local Pred = { path = nil, job = nil, scratch = nil, clock = 0, lastStart = -10, goal = nil, status = "Off" }
 do
     local DT = 1 / 120
@@ -575,10 +609,13 @@ do
                 end
             end
             if due or not Pred.path then
-                Pred.begin(snap)
+                if Pred.begin(snap) then
+                    Frame.began = true
+                end
             end
         end
-        Pred.advance(Settings.PredictBudget / 1000)
+        -- the forecast comes first (everything else reads it), but leaves the plays a share while they run
+        Pred.advance(Frame.take(Settings.PredictBudget, Frame.playsBusy and 0.6 or 1))
     end
     function Pred.reset()
         Pred.path, Pred.job, Pred.goal = nil, nil, nil
@@ -1525,8 +1562,8 @@ do
         local World = Game.mod("World")
         local w, slot, side = run.world, job.slot, job.side
         if run.phase == "ball" then
-            -- three 60 Hz ticks; with other cars in the play they get their inputs every tick
-            for _ = 1, 3 do
+            -- one 60 Hz tick per call, so a frame's deadline is never overrun by more than a tick
+            for _ = 1, 1 do
                 if #run.others > 0 then
                     driveOthers(job, run)
                     run.k += 1
@@ -1534,7 +1571,7 @@ do
                 pcall(World.substep, w, DT, run.idle)
                 pcall(World.substep, w, DT, run.idle)
             end
-            run.ballSteps += 6
+            run.ballSteps += 2
             local ok, x, y = pcall(World.ballState, w)
             if not ok then
                 return finish(job, run)
@@ -1672,13 +1709,15 @@ do
             end
         end
         if not Plays.job then
-            if os.clock() - Plays.lastStart >= Settings.PlaysRefresh and Pred.path then
+            -- never start both jobs in the same frame (a touch restarts both): the plays wait one frame
+            if os.clock() - Plays.lastStart >= Settings.PlaysRefresh and Pred.path and not Frame.began then
                 Plays.begin(snap)
             elseif not Pred.path then
                 Plays.status = "Waiting for the ball forecast"
             end
         end
-        Plays.advance(Settings.PlaysBudget / 1000)
+        Plays.advance(Frame.take(Settings.PlaysBudget))
+        Frame.playsBusy = Plays.job ~= nil
     end
     function Plays.reset()
         Plays.job, Plays.result = nil, nil
@@ -2418,32 +2457,128 @@ do
     end
     -- Auto wheels: in the air, when the roof is about to meet the ball, a side flip (free: no jump, dodge or
     -- boost) turns the wheels to it. A wheels touch is a ball reset (jumps, dodges and boost back) and a soft
-    -- touch that keeps the ball close; a roof touch is neither. Ball and car fall alike, so their gap moves in a
-    -- straight line over the next instant and the closest approach says where the touch lands on the car.
-    function Assist.wheels(snap, v, landing)
+    -- touch that keeps the ball close; a roof touch is neither. The side flip swaps which side counts as the
+    -- wheels on the very tick it is pressed, so the call is made at the last moment: when a quick straight-line
+    -- check says the ball is close, the game's own physics runs the next few ticks on a spare copy of the match
+    -- with your inputs exactly as they are (so the car's spin, its real shape and the suspension are all in it).
+    -- A roof touch coming, and a side flip that turns it into a reset, is when it presses.
+    Assist.WHEELS_GATE, Assist.WHEELS_TICKS = 0.2, 8
+    local wheelsScratch
+    local function wheelsWorld(src)
+        local World = Game.mod("World")
+        local s = wheelsScratch
+        if s and s.owner == src.owner and s.mutators == src.mutators and s.mode == src.mode then
+            return s
+        end
+        local ok, w = pcall(World.new, src.mutators)
+        if not ok or not w then
+            return nil
+        end
+        for slot, preset in src.presets or {} do
+            pcall(World.setCarPreset, w, slot, preset)
+        end
+        s = { world = w, owner = src.owner, mutators = src.mutators, mode = src.mode, act = { true, true, true, true, true, true } }
+        wheelsScratch = s
+        return s
+    end
+    -- Run the next few ticks with these inputs: "reset" (wheels on the ball), the touch kind ("roof", ...), or nil.
+    local function wheelsTrial(snap, out, sf)
+        local World = Game.mod("World")
+        local s = World and wheelsWorld(snap.src)
+        if not s then
+            return nil
+        end
+        local okS, state = pcall(World.serialize, snap.src.world)
+        if not okS or not pcall(World.deserialize, s.world, state) then
+            return nil
+        end
+        local w, slot = s.world, snap.mine.slot
+        local car = w.cars and w.cars[slot]
+        if not car then
+            return nil
+        end
+        local t0 = car.tBallReset
+        if w.events then
+            table.clear(w.events)
+        end
+        for k = 1, Assist.WHEELS_TICKS do
+            pcall(World.setInput, w, slot, out.sx or 0, out.sy or 0, k == 1 and out.jp == true, out.jh == true,
+                out.b == true, out.r == true, out.rr == true, k == 1 and sf)
+            pcall(World.substep, w, 1 / 120, s.act)
+            pcall(World.substep, w, 1 / 120, s.act)
+            if car.tBallReset ~= t0 then
+                return "reset", k
+            end
+            for _, e in w.events or {} do
+                if e[1] == "balltouch" and e[2] == slot then
+                    return tostring(e[6] or "touch"), k
+                end
+            end
+            if w.events then
+                table.clear(w.events)
+            end
+        end
+        return nil
+    end
+    -- Turning for it: a side flip only turns a roof touch into a wheels touch, and most touches land on the nose,
+    -- the tail or a side. So in the last moments before a touch the car is turned flat side-on to the ball (the
+    -- nose square to it, whichever way is the smaller turn), and the flip then picks the wheels side.
+    -- Returns the world stick direction to hold, or nil.
+    function Assist.wheelsAim(snap, v)
         local me, b = snap.mine, snap.ball
         if not (me and b) or me.grounded then
-            return false
+            return nil
         end
         local dx, dy = b.x - me.x, b.y - me.y
         local rvx, rvy = b.vx - me.vx, b.vy - me.vy
         local rv2 = rvx * rvx + rvy * rvy
-        local t = rv2 > 1e-6 and -(dx * rvx + dy * rvy) / rv2 or 0
-        t = math.clamp(t, 0, Assist.WHEELS_LEAD)
+        if rv2 < 1 then
+            return nil
+        end
+        local t = -(dx * rvx + dy * rvy) / rv2
+        if t < 0.03 or t > Assist.WHEELS_AIM_T then
+            return nil
+        end
         local px, py = dx + rvx * t, dy + rvy * t
-        local d = math.sqrt(px * px + py * py)
-        if d < 1e-3 or d > (v.cfg.BR or 4.75) + Assist.WHEELS_REACH then
-            return false
+        local reach = (v.cfg.BR or 4.75) + 4
+        if px * px + py * py > reach * reach then
+            return nil
         end
-        local us = me.us or 1
-        local rx, ry = -math.sin(me.a) * us, math.cos(me.a) * us -- the roof
-        local dot = (px * rx + py * ry) / d
-        if landing then
-            return t <= 0.1 and dot < -Assist.WHEELS_ROOF -- the wheels are about to touch
+        local m = math.sqrt(dx * dx + dy * dy)
+        local ux, uy = dx / m, dy / m -- toward the ball now
+        local nx, ny = math.cos(me.a) * me.fs, math.sin(me.a) * me.fs
+        local ax, ay = -uy, ux
+        if ax * nx + ay * ny < 0 then
+            ax, ay = -ax, -ay
         end
-        return dot > Assist.WHEELS_ROOF
+        return ax, ay
     end
-    Assist.WHEELS_LEAD, Assist.WHEELS_REACH, Assist.WHEELS_ROOF = 0.25, 3, 0.55
+    Assist.WHEELS_AIM_T = 0.4
+    -- Returns flip (press side flip now) and landing (a reset is a tick or two away: let go of boost so it refills).
+    function Assist.wheels(snap, v, out)
+        local me, b = snap.mine, snap.ball
+        if not (me and b) or me.grounded then
+            return false, false
+        end
+        -- cheap gate: is the ball anywhere near, soon?
+        local dx, dy = b.x - me.x, b.y - me.y
+        local rvx, rvy = b.vx - me.vx, b.vy - me.vy
+        local rv2 = rvx * rvx + rvy * rvy
+        local t = rv2 > 1e-6 and math.clamp(-(dx * rvx + dy * rvy) / rv2, 0, Assist.WHEELS_GATE) or 0
+        local px, py = dx + rvx * t, dy + rvy * t
+        if math.sqrt(px * px + py * py) > (v.cfg.BR or 4.75) + 8 then
+            return false, false
+        end
+        local plain, k = wheelsTrial(snap, out, false)
+        if plain == "reset" then
+            return false, k <= 2
+        end
+        if plain ~= "roof" or out.sf then
+            return false, false
+        end
+        local flipped = wheelsTrial(snap, out, true)
+        return flipped == "reset", false
+    end
     -- Boost saver: while you drive at the ball with boost held, boost is cut when it barely gets you there any
     -- sooner than plain driving would (the earliest touch with boost against without). Cutting it at top speed
     -- would only slow the car (this physics drops about 20 km/h a second without it), so that is left alone.
@@ -2583,14 +2718,23 @@ do
                 out.sx, out.sy = snap.mine.fs, 0
                 did[#did + 1] = "level out"
             end
-            if Settings.AssistWheels and not out.sf and Assist.wheels(snap, v) then
-                out.sf = true
-                did[#did + 1] = "wheels to the ball"
+            if Settings.AssistWheels and Settings.AssistWheelsAim then
+                local ax, ay = Assist.wheelsAim(snap, v)
+                if ax then
+                    out.sx, out.sy = ax, ay
+                    did[#did + 1] = "turning wheels to the ball"
+                end
             end
-            -- a reset refills boost only when boost is not held on that tick: let go just before the wheels land
-            if Settings.AssistWheels and out.b and Assist.wheels(snap, v, true) then
-                out.b = false
-                did[#did + 1] = "boost off for the refill"
+            if Settings.AssistWheels then
+                local flip, landing = Assist.wheels(snap, v, out)
+                if flip then
+                    out.sf = true
+                    did[#did + 1] = "wheels to the ball"
+                elseif landing and out.b then
+                    -- a reset refills boost only when boost is not held on that tick: let go just before
+                    out.b = false
+                    did[#did + 1] = "boost off for the refill"
+                end
             end
         end
         if Settings.AssistBoostSave and Assist.boostSaver(out, v) then
@@ -3165,6 +3309,7 @@ bind(RunService.RenderStepped, function(dt)
         Pred.reset()
         Plays.reset()
     end
+    guard("frame", Frame.start, dt)
     guard("predictor", Pred.step, snap)
     guard("aware", Aware.step, snap)
     guard("plays", Plays.step, snap)
@@ -3398,6 +3543,11 @@ do
         return Plays.status
     end)
     local Q = Tab:AddRightGroupbox("Simulation quality", "gauge")
+    dropdown(Q, "SimBudgetMode", "Time per frame", { "Auto", "Fixed" }, "Auto (best): the predictor and the plays share one time budget that grows while your frames keep up and drops the moment a frame runs long, so a fast device does far more simulation and a phone does not stutter. Fixed uses the two Time per frame sliders")
+    slider(Q, "SimBudgetMax", "Auto: most per frame", 2, 30, 0, " ms", "The most Auto will ever use in one frame")
+    status(Q, function()
+        return Frame.status
+    end)
     dropdown(Q, "SimPreset", "Preset", SIM_PRESET_NAMES, "Picking one sets every simulator slider at once (the ball predictor's too); move any slider afterwards and it goes back to Custom, keeping your values. Higher presets look further, try more plays and use more time per frame: better answers, more CPU. Phone (light) is for weak devices, Max (PC) for strong ones", applySimPreset)
     dropdown(Q, "PlaysDepth", "Plays to try", { "Quick", "Normal", "Deep" }, "Quick: what you are doing and the autoplay's line. Normal adds driving, a power shot, an aerial and the dodge shot. Deep adds waiting for the ball and the autoplay with an earlier and a later flip")
     dropdown(Q, "PlaysCars", "Other cars", Plays.CAR_MODES, "Left out is cheapest. Coast keeps them moving the way they are going. Chase the ball drives each of them with its own copy of the brain, so a challenge or a block shows up (and plays that get beaten say so)")
@@ -3472,6 +3622,7 @@ do
     toggle(A, "AssistStrike", "Auto flip hit", "While you drive at the ball on the ground, when the ball is about to reach you and a flip would hit it hard, jumps and flips toward it at the right moment. Timed so the game counts it as a power shot (more points than a flip hit)")
     toggle(A, "AssistDodgeShot", "Auto dodge shot", "Only while you are steering or holding a button. Every dodge also shoots a ball that is right behind the car's tail. When the ball is there and the shot would go toward their goal, the car jumps and dodges (your way if you are steering): a strong clear while you retreat, or a shot with your back to it")
     toggle(A, "AssistWheels", "Auto wheels (ball reset)", "In the air, when your roof is about to hit the ball, presses side flip so your wheels touch it instead. A wheels touch gives your jumps, dodge and boost back and keeps the ball close. The side flip costs nothing. Only in the air, so only after you jump")
+    toggle(A, "AssistWheelsAim", "Auto wheels: turn the car too", "With Auto wheels on: in the last 0.4 s before your car meets the ball in the air, it takes the stick and turns the car side-on to the ball so the touch lands on the top or bottom, and the side flip then makes it the wheels. Off: only the side flip, never the stick")
     toggle(A, "AssistAim", "Aerial aim", "In the air, points your nose at where the ball will be (the stick is the nose direction)")
     toggle(A, "AssistBoost", "Boost when lined up", "In the air, pulses boost to just the thrust the aerial needs, only for an aerial your fuel can finish, never below the reserve, and not again after you touch the ball until you land. On the ground boost refills faster than it burns, so only air boost is rationed")
     slider(A, "BoostReserve", "Keep in reserve (air)", 0, 60, 0, "", "The assists never spend air boost below this. Your own boost button is never limited")
