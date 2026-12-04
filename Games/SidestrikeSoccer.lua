@@ -95,11 +95,11 @@ local Settings = {
     Radar = true, RadarSize = 220, RadarPos = "Bottom left", Offscreen = true, RoleTags = true, OpenNet = true,
     -- play simulator: what each action would do, on the game's own physics
     Plays = true, PlaysHorizon = 2.0, PlaysBudget = 3, PlaysRefresh = 0.5, PlaysTrace = true, PlaysPanel = true,
-    PlaysDepth = "Normal", PlaysAfter = 2.0, PlaysCars = "Left out", SimPreset = "Balanced",
+    PlaysDepth = "Normal", PlaysAfter = 2.0, PlaysCars = "Left out", SimPreset = "Custom",
     -- input assists
     AssistAnywhere = true, AssistAim = false, AssistBoost = false, AssistFlip = false, AssistRecover = false,
     AssistKickoff = false, AssistStrike = false, Bot = false, BotDodgeShot = true, AssistDodgeShot = false,
-    AssistPlay = false, PlayMode = "Idle and saves", AssistTakeoff = false, AssistBoostSave = false,
+    AssistPlay = false, PlayMode = "Saves only", AssistTakeoff = false, AssistBoostSave = false,
     -- visuals
     FovOffset = 0, LowEffects = false, CalmCamera = false,
     -- misc
@@ -2477,7 +2477,11 @@ do
             Assist.status = "Assisting: flip"
             return out
         end
-        if Settings.AssistKickoff then
+        -- You decide when to go: no assist starts a move while the stick is centred and no button is held, and the
+        -- ground ones only when you are already driving at the ball.
+        local active = math.abs(out.sx) > 0.3 or math.abs(out.sy) > 0.3 or out.jp or out.jh or out.b
+        local toward = out.sx * side > 0.3 or (out.b and math.abs(out.sx) <= 0.3)
+        if Settings.AssistKickoff and active and toward then
             local ksx, ksy, kjp, kjh, kb = brain:kickoff(v)
             if ksx then
                 out.sx, out.sy, out.jp, out.jh, out.b = ksx * side, ksy, kjp, kjh, kb
@@ -2492,14 +2496,14 @@ do
                 return out
             end
         end
-        if Settings.AssistDodgeShot and Assist.dodgeShot(out, v, brain) then
+        if Settings.AssistDodgeShot and active and Assist.dodgeShot(out, v, brain) then
             Assist.status = "Assisting: dodge shot"
             return out
         end
         if v.me.grounded then
             if Settings.AssistTakeoff and Assist.takeoff(out, v, brain) then
                 did[#did + 1] = "takeoff"
-            elseif Settings.AssistStrike and out.sx * side > -0.3 then
+            elseif Settings.AssistStrike and toward then
                 local ssx, ssy, sjp, sjh, sb = brain:strike(v)
                 if ssx then
                     out.sx, out.sy, out.jp, out.jh, out.b = ssx * side, ssy, sjp, sjh, sb
@@ -3171,10 +3175,27 @@ local function toggle(box, key, text, tip, after)
         end,
     })
 end
+-- The simulator settings a preset sets. Changing one by hand makes the preset "Custom", so nothing you set is undone.
+local SIM_KEYS = { PredictHorizon = true, PredictRefresh = true, PredictBudget = true, PlaysHorizon = true, PlaysBudget = true, PlaysRefresh = true, PlaysDepth = true, PlaysAfter = true, PlaysCars = true }
+local PresetApplying, UiReady = false, false
+local function simTouched(key, v)
+    if SIM_KEYS[key] and UiReady and not PresetApplying and Settings[key] ~= v and Settings.SimPreset ~= "Custom" then
+        Settings.SimPreset = "Custom"
+        local ref = UiRefs.SimPreset
+        if ref then
+            PresetApplying = true
+            pcall(function()
+                ref:SetValue("Custom")
+            end)
+            PresetApplying = false
+        end
+    end
+end
 local function slider(box, key, text, min, max, rounding, suffix, tip)
     local ref = box:AddSlider(key, {
         Text = text, Default = Settings[key], Min = min, Max = max, Rounding = rounding, Suffix = suffix, Tooltip = tip,
         Callback = function(v)
+            simTouched(key, v)
             Settings[key] = v
         end,
     })
@@ -3185,6 +3206,7 @@ local function dropdown(box, key, text, values, tip, after)
     local ref = box:AddDropdown(key, {
         Text = text, Values = values, Default = Settings[key], Tooltip = tip,
         Callback = function(v)
+            simTouched(key, v)
             Settings[key] = v
             if after then
                 after(v)
@@ -3201,12 +3223,14 @@ local SIM_PRESETS = {
     ["Strong"] = { PredictHorizon = 4, PredictRefresh = 0.1, PredictBudget = 6, PlaysHorizon = 3, PlaysBudget = 6, PlaysRefresh = 0.3, PlaysDepth = "Deep", PlaysAfter = 3, PlaysCars = "Coast" },
     ["Max (PC)"] = { PredictHorizon = 6, PredictRefresh = 0.05, PredictBudget = 12, PlaysHorizon = 4, PlaysBudget = 14, PlaysRefresh = 0.2, PlaysDepth = "Deep", PlaysAfter = 4, PlaysCars = "Chase the ball" },
 }
-local SIM_PRESET_NAMES = { "Phone (light)", "Balanced", "Strong", "Max (PC)" }
-local function applySimPreset(name)
+local SIM_PRESET_NAMES = { "Custom", "Phone (light)", "Balanced", "Strong", "Max (PC)" }
+-- Only a preset you pick sets anything: "Custom" leaves your sliders alone, and nothing is applied while the menu loads.
+local function applySimPreset(name, force)
     local p = SIM_PRESETS[name]
-    if not p then
+    if not p or PresetApplying or not (UiReady or force) then
         return false
     end
+    PresetApplying = true
     for k, v in pairs(p) do
         Settings[k] = v
         local ref = UiRefs[k]
@@ -3216,6 +3240,8 @@ local function applySimPreset(name)
             end)
         end
     end
+    Settings.SimPreset = name
+    PresetApplying = false
     return true
 end
 local function color(box, key, text)
@@ -3317,7 +3343,7 @@ do
         return Plays.status
     end)
     local Q = Tab:AddRightGroupbox("Simulation quality", "gauge")
-    dropdown(Q, "SimPreset", "Preset", SIM_PRESET_NAMES, "Sets every simulator slider at once (the ball predictor's too). Higher presets look further, try more plays and use more time per frame: better answers, more CPU. Phone (light) is for weak devices, Max (PC) for strong ones", applySimPreset)
+    dropdown(Q, "SimPreset", "Preset", SIM_PRESET_NAMES, "Picking one sets every simulator slider at once (the ball predictor's too); move any slider afterwards and it goes back to Custom, keeping your values. Higher presets look further, try more plays and use more time per frame: better answers, more CPU. Phone (light) is for weak devices, Max (PC) for strong ones", applySimPreset)
     dropdown(Q, "PlaysDepth", "Plays to try", { "Quick", "Normal", "Deep" }, "Quick: what you are doing and the autoplay's line. Normal adds driving, a power shot, an aerial and the dodge shot. Deep adds waiting for the ball and the autoplay with an earlier and a later flip")
     dropdown(Q, "PlaysCars", "Other cars", Plays.CAR_MODES, "Left out is cheapest. Coast keeps them moving the way they are going. Chase the ball drives each of them with its own copy of the brain, so a challenge or a block shows up (and plays that get beaten say so)")
     slider(Q, "PlaysAfter", "Follow the ball after the hit", 0.5, 5, 1, " s", "How long the ball flies on after a touch to see whether it scores")
@@ -3387,9 +3413,9 @@ do
     local W = Tab:AddLeftGroupbox("Where", "shield")
     toggle(W, "AssistAnywhere", "Allow in real matches", "Off keeps autoplay and assists to freeplay. On works online too, because the server simulates the inputs you send: that is competitive play against other people, so it is your call")
     local A = Tab:AddRightGroupbox("Assists (you drive)", "crosshair")
-    toggle(A, "AssistKickoff", "Kickoff", "Takes the kickoff for you: boost at the ball, jump, flip into it, then hands the car back")
-    toggle(A, "AssistStrike", "Auto flip hit", "On the ground, when the ball is about to reach you and a flip would hit it hard, jumps and flips toward it at the right moment. Timed so the game counts it as a power shot (more points than a flip hit)")
-    toggle(A, "AssistDodgeShot", "Auto dodge shot", "Every dodge also shoots a ball that is right behind the car's tail. When the ball is there and the shot would go toward their goal, the car jumps and dodges (your way if you are steering): a strong clear while you retreat, or a shot with your back to it")
+    toggle(A, "AssistKickoff", "Kickoff", "When you drive or boost at the ball on a kickoff, it takes the kickoff for you: boost at the ball, jump, flip into it, then hands the car back")
+    toggle(A, "AssistStrike", "Auto flip hit", "While you drive at the ball on the ground, when the ball is about to reach you and a flip would hit it hard, jumps and flips toward it at the right moment. Timed so the game counts it as a power shot (more points than a flip hit)")
+    toggle(A, "AssistDodgeShot", "Auto dodge shot", "Only while you are steering or holding a button. Every dodge also shoots a ball that is right behind the car's tail. When the ball is there and the shot would go toward their goal, the car jumps and dodges (your way if you are steering): a strong clear while you retreat, or a shot with your back to it")
     toggle(A, "AssistAim", "Aerial aim", "In the air, points your nose at where the ball will be (the stick is the nose direction)")
     toggle(A, "AssistBoost", "Boost when lined up")
     toggle(A, "AssistFlip", "Flip into the ball", "Dodges toward the ball when it is within reach and you still have a flip")
@@ -3398,7 +3424,7 @@ do
     toggle(A, "AssistBoostSave", "Boost saver", "While you boost at the ball, cuts the boost when it would get you there less than a tenth of a second sooner than plain driving")
     local S = Tab:AddLeftGroupbox("Smart play", "brain")
     toggle(S, "AssistPlay", "Smart play", "Uses the play simulator: when it finds a play that touches the ball and beats what you are doing, the brain flies that play until the ball is touched. Only for the car that is first to the ball, and never against a hard steer the other way")
-    dropdown(S, "PlayMode", "When", { "Idle and saves", "Idle only", "Saves only", "Always" }, "Idle: you are not steering or boosting. Saves: a goal is coming and the save is yours")
+    dropdown(S, "PlayMode", "When", { "Saves only", "Idle and saves", "Idle only", "Always" }, "Saves only: it only steps in when a goal against you is coming and the save is yours. Idle: it also drives to the ball whenever you let go of the stick, so pick that only if you want it to play for you while you rest")
 end
 
 do
@@ -3469,4 +3495,7 @@ Genv.__SidestrikeUnload = function()
     pcall(Library.Unload, Library)
 end
 
+task.delay(1, function()
+    UiReady = true -- presets only apply when you pick one, never while the menu loads
+end)
 notify("Loaded. Aware has the radar, Plays shows what gets the ball, assists are on the Assist tab, Practice is freeplay only", 5)
