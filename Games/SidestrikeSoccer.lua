@@ -98,7 +98,7 @@ local Settings = {
     PlaysDepth = "Normal", PlaysAfter = 2.0, PlaysCars = "Left out", SimPreset = "Custom",
     -- input assists
     AssistAnywhere = true, AssistAim = false, AssistBoost = false, AssistFlip = false, AssistRecover = false,
-    AssistKickoff = false, AssistStrike = false, Bot = false, BotDodgeShot = true, AssistDodgeShot = false, AssistWheels = false,
+    AssistKickoff = false, AssistStrike = false, Bot = false, BotDodgeShot = true, AssistDodgeShot = false, AssistWheels = false, BoostReserve = 20,
     AssistPlay = false, PlayMode = "Saves only", AssistTakeoff = false, AssistBoostSave = false,
     -- visuals
     FovOffset = 0, LowEffects = false, CalmCamera = false,
@@ -670,6 +670,8 @@ Brain.P = {
     hopExtra = 9,           -- hop over the ball this much farther than the bare minimum
     gCar = 31, aBoost = 62, -- measured: car gravity and boost acceleration in the air (studs/s^2)
     airSlack = 0.8,         -- plan aerials with this fraction of the boost acceleration
+    burn = 40,              -- boost fuel burnt per second of thrust (the game's boostBurnRate; no refill in the air)
+    fuelSpare = 1.15,       -- an aerial plan must fit in the fuel left with this much to spare
     dodgeRange = 6.5,       -- dodge into the ball from this close in the air
     airMinT = 0.35,         -- shortest aerial plan
     airLoose = 1.7,         -- the assists also aim at a plan this much harder than the boost allows (best effort)
@@ -718,7 +720,9 @@ local function airPlan(self, v, vy0)
                 local ax = 2 * (tx - me.x - me.vx * tc) / (tc * tc)
                 local ay = 2 * (ty - me.y - (vy0 or me.vy) * tc) / (tc * tc) + p.gCar
                 local m = math.sqrt(ax * ax + ay * ay)
-                if m <= p.aBoost * p.airSlack then
+                -- thrust is pulsed to the fraction the plan needs, so it burns m/aBoost of the full rate
+                local fuel = math.min(m / p.aBoost, 1) * tc * p.burn * p.fuelSpare
+                if m <= p.aBoost * p.airSlack and fuel <= me.boost then
                     return k, tc, ax, ay, m, tx, ty
                 end
                 if not bestMag or m < bestMag then
@@ -822,7 +826,13 @@ function Brain:air(v, loose)
         local ux, uy = ax / m, ay / m
         if m < 3 then ux, uy = me.nx, me.ny end
         local sx, sy, jp = ux, uy, false
-        local b = me.boost > 2 and (me.nx * ux + me.ny * uy) > 0.9 and m > 6
+        -- Pulse the boost to the share of thrust the plan needs (holding it all the time overshoots and empties
+        -- the tank in 2.5 s), and spend nothing on a plan the fuel or the car cannot make.
+        self.bAcc = math.min((self.bAcc or 0) + clamp(m / p.aBoost, 0, 1), 1.5)
+        local b = false
+        if not infeasible and me.boost > 2 and (me.nx * ux + me.ny * uy) > 0.9 and m > 6 and self.bAcc >= 1 then
+            b, self.bAcc = true, self.bAcc - 1
+        end
         local dist = math.sqrt((ball.x - me.x) ^ 2 + (ball.y - me.y) ^ 2)
         if me.flip and dist <= p.dodgeRange and ball.vx - me.vx < 25 then
             jp = true
@@ -2410,7 +2420,7 @@ do
     -- boost) turns the wheels to it. A wheels touch is a ball reset (jumps, dodges and boost back) and a soft
     -- touch that keeps the ball close; a roof touch is neither. Ball and car fall alike, so their gap moves in a
     -- straight line over the next instant and the closest approach says where the touch lands on the car.
-    function Assist.wheels(snap, v)
+    function Assist.wheels(snap, v, landing)
         local me, b = snap.mine, snap.ball
         if not (me and b) or me.grounded then
             return false
@@ -2427,7 +2437,11 @@ do
         end
         local us = me.us or 1
         local rx, ry = -math.sin(me.a) * us, math.cos(me.a) * us -- the roof
-        return (px * rx + py * ry) / d > Assist.WHEELS_ROOF
+        local dot = (px * rx + py * ry) / d
+        if landing then
+            return t <= 0.1 and dot < -Assist.WHEELS_ROOF -- the wheels are about to touch
+        end
+        return dot > Assist.WHEELS_ROOF
     end
     Assist.WHEELS_LEAD, Assist.WHEELS_REACH, Assist.WHEELS_ROOF = 0.25, 3, 0.55
     -- Boost saver: while you drive at the ball with boost held, boost is cut when it barely gets you there any
@@ -2525,6 +2539,13 @@ do
             Assist.status = "Assisting: dodge shot"
             return out
         end
+        -- One aerial, one boost budget: once the car has met the ball in this jump, assisted boost stops until it
+        -- lands (chasing the ball around the air after the touch is what empties the tank).
+        if v.me.grounded then
+            Assist.airTouched = false
+        elseif math.sqrt((v.ball.x - v.me.x) ^ 2 + (v.ball.y - v.me.y) ^ 2) < (v.cfg.BR or 4.75) + 4 then
+            Assist.airTouched = true
+        end
         if v.me.grounded then
             if Settings.AssistTakeoff and Assist.takeoff(out, v, brain) then
                 did[#did + 1] = "takeoff"
@@ -2548,7 +2569,7 @@ do
                     out.sx, out.sy, steered = wx, wy, true
                     did[#did + 1] = "aim"
                 end
-                if Settings.AssistBoost and ab then
+                if Settings.AssistBoost and ab and not Assist.airTouched and v.me.boost > (Settings.BoostReserve or 0) then
                     out.b = true
                     did[#did + 1] = "boost"
                 end
@@ -2565,6 +2586,11 @@ do
             if Settings.AssistWheels and not out.sf and Assist.wheels(snap, v) then
                 out.sf = true
                 did[#did + 1] = "wheels to the ball"
+            end
+            -- a reset refills boost only when boost is not held on that tick: let go just before the wheels land
+            if Settings.AssistWheels and out.b and Assist.wheels(snap, v, true) then
+                out.b = false
+                did[#did + 1] = "boost off for the refill"
             end
         end
         if Settings.AssistBoostSave and Assist.boostSaver(out, v) then
@@ -3447,7 +3473,8 @@ do
     toggle(A, "AssistDodgeShot", "Auto dodge shot", "Only while you are steering or holding a button. Every dodge also shoots a ball that is right behind the car's tail. When the ball is there and the shot would go toward their goal, the car jumps and dodges (your way if you are steering): a strong clear while you retreat, or a shot with your back to it")
     toggle(A, "AssistWheels", "Auto wheels (ball reset)", "In the air, when your roof is about to hit the ball, presses side flip so your wheels touch it instead. A wheels touch gives your jumps, dodge and boost back and keeps the ball close. The side flip costs nothing. Only in the air, so only after you jump")
     toggle(A, "AssistAim", "Aerial aim", "In the air, points your nose at where the ball will be (the stick is the nose direction)")
-    toggle(A, "AssistBoost", "Boost when lined up")
+    toggle(A, "AssistBoost", "Boost when lined up", "In the air, pulses boost to just the thrust the aerial needs, only for an aerial your fuel can finish, never below the reserve, and not again after you touch the ball until you land. On the ground boost refills faster than it burns, so only air boost is rationed")
+    slider(A, "BoostReserve", "Keep in reserve (air)", 0, 60, 0, "", "The assists never spend air boost below this. Your own boost button is never limited")
     toggle(A, "AssistFlip", "Flip into the ball", "Dodges toward the ball when it is within reach and you still have a flip")
     toggle(A, "AssistRecover", "Level out", "Turns your wheels down when you are in the air and not going for the ball")
     toggle(A, "AssistTakeoff", "Aerial takeoff", "Tap jump and, when a ball above a jump's reach can be met in the air, the jump is held for the right time and aimed at where the ball will be")
