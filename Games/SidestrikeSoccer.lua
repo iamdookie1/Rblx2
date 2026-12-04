@@ -439,6 +439,14 @@ function Spare.load(key, src, state)
     if not pcall(World.deserialize, s.world, state) then
         return nil
     end
+    -- What serialize leaves out. Training drills float the ball with no gravity until it is touched, or give it 0.3x
+    -- or 0.6x gravity (LocalPlay sets ball.gravityScale), and freeplay's unlimited boost is world.mut.maxBoostScale.
+    pcall(function()
+        local from, to = src.world, s.world
+        to.ball.gravityScale = from.ball.gravityScale
+        to.mut.maxBoostScale = from.mut.maxBoostScale
+        to.seekTeam, to.seekSpeed, to.seekCd = from.seekTeam, from.seekSpeed, from.seekCd
+    end)
     if s.world.events then
         table.clear(s.world.events)
     end
@@ -1865,10 +1873,14 @@ do
             out.sx, out.sy, out.jp, out.jh, out.b, out.sf = 0, 0, true, true, false, false
             return "wheels pop"
         end
-        if Settings.TrickWheels then
+        -- for you, a reset only matters when it gives something back: a dodge you do not have, or boost you are missing
+        local useful = auto or not me.flip or me.boost < (snap.fuel or 100) - 1
+        if Settings.TrickWheels and useful then
             if Settings.TrickWheelsTurn then
                 local ax, ay = Tricks.wheelsTurn(snap)
-                if ax then
+                -- your stick wins: the car is only turned when you let go of the stick or already steer that way
+                local hm = hyp(out.sx, out.sy)
+                if ax and (auto or hm < 0.3 or (out.sx * ax + out.sy * ay) / hm > 0.5) then
                     out.sx, out.sy = ax, ay
                 end
             end
@@ -1941,25 +1953,71 @@ do
         Tricks.say(label)
         return "Assist: " .. label
     end
+    -- Assist never moves the car on its own. Every move starts from something you press, and steering against a
+    -- move it started hands the car straight back to you.
+    --   jump on the ground, ball ahead and coming:  power shot (the jump is held back until the game rates the
+    --                                               touch a power shot, at most a fraction of a second)
+    --   jump on the ground, ball high and ahead:    aerial takeoff, then 2 s of air aim unless you steer away
+    --   jump on the ground, ball behind your tail:  dodge shot
+    --   boost held at the ball on a kickoff:        speed flip
+    --   in the air:                                 wheels reset / pop / slam on your own touches (see liveTricks)
+    Control.armed = nil
+    local function moveDir(st)
+        if st.dodge and not st.dodged then
+            return st.ddx or 0, st.ddy or 0
+        end
+        return st.dx or 0, st.dy or 0
+    end
+    -- Will the ball, rolling on as it is, come into the tail ray's reach within `within` seconds, with a shot their way?
+    function Control.dodgeSoon(v, within)
+        local me, ball = v.me, v.ball
+        local rvx, rvy = ball.vx - me.vx, ball.vy - me.vy
+        for k = 1, math.floor(within * 60) do
+            local t = k / 60
+            local bx, by = ball.x + rvx * t, ball.y + rvy * t
+            if Brain.tailRay(me.x, me.y + 0.22, me.nx, me.ny, bx, by, v.cfg.BR or 4.75) then
+                local ex, ey = bx - me.x, by - me.y
+                local d = hyp(ex, ey)
+                local ovx = d > 1e-3 and ball.vx + ex / d * (60 + 0.75 * math.max(-(ex * ball.vx + ey * ball.vy) / d, 0)) or 0
+                return ovx > 8 and ovx > ball.vx + 15
+            end
+        end
+        return false
+    end
     function Control.assist(out, snap, v)
         local brain, side, me = Control.brain, v.side, v.me
         tune(brain)
         local st = brain.st
+        local hx, hy = out.sx * side, out.sy -- your stick, with their goal at +x
+        local hm = hyp(hx, hy)
         if st.mode == "air" and st.dodged and v.now - st.t0 > st.delay + 0.45 then
             st.mode = "none" -- the flip is done: the car is yours again
         end
+        -- you steer against the move: it stops at once
+        if st.mode == "air" and not st.dodged and hm > 0.5 then
+            local mx, my = moveDir(st)
+            local mm = hyp(mx, my)
+            if mm > 0.3 and (hx * mx + hy * my) / (hm * mm) < -0.3 then
+                st.mode, st.aerialUntil, Control.move = "none", nil, nil
+            end
+        end
         local msx, msy, mjp, mjh, mb = brain:continue(v)
         if msx then
+            -- boost during a move is yours, except the kickoff, which is all-out by design
+            if Control.move ~= "kickoff" then
+                mb = out.b
+            end
             out.sx, out.sy, out.jp, out.jh, out.b = msx * side, msy, mjp, mjh, mb
             local label = liveTricks(out, snap, v)
-            return "Assist: " .. (label or (st.aerial and "aerial" or "flip"))
+            return "Assist: " .. (label or Control.move or "flip")
         end
+        Control.move = nil
         st.aerial = nil
-        local active = math.abs(out.sx) > 0.3 or math.abs(out.sy) > 0.3 or out.jp or out.jh or out.b
-        local toward = out.sx * side > 0.3 or (out.b and math.abs(out.sx) <= 0.3)
-        if Settings.TrickKickoff and active and toward then
+        -- kickoff: you hold boost and do not steer away from the ball
+        if Settings.TrickKickoff and out.b and hx > -0.3 then
             local s1, s2, s3, s4, s5 = brain:kickoff(v)
             if s1 then
+                Control.move = "kickoff"
                 out.sx, out.sy, out.jp, out.jh, out.b = s1 * side, s2, s3, s4, s5
                 return said("kickoff")
             end
@@ -1970,46 +2028,116 @@ do
                 return said(label)
             end
         end
-        if Settings.TrickDodgeShot and active and brain:dodgeShot(v) then
-            local hx, hy = out.sx * side, out.sy
-            local hm = hyp(hx, hy)
-            local s1, s2, s3, s4, s5 = brain:startDodgeShot(v, 0.12, hm > 0.3 and hx / hm or nil, hm > 0.3 and hy / hm or nil)
-            out.sx, out.sy, out.jp, out.jh, out.b = s1 * side, s2, s3, s4, s5
-            return said("dodge shot")
-        end
         if me.grounded then
-            -- aerial takeoff: you tap jump and a ball above a jump's reach can be met in the air
-            if Settings.TrickAerial and out.jp and v.ball.x - me.x > 0 then
-                local k, tc, ax, ay, m, _, _, infeasible = Brain.airPlan(brain, v, 17)
-                if k and not infeasible and m >= 1 and tc >= 0.35 and tc <= 2 and (v.path and v.path.y[k] or 0) >= 9 then
-                    local ux, uy = ax / m, ay / m
-                    brain:startAerial(v, ux, uy)
-                    out.sx, out.sy, out.jp, out.jh, out.b = ux * side, uy, true, true, false
-                    return said("aerial takeoff")
+            -- a dodge shot you asked for, waiting for the ball to roll into the tail's reach
+            local armed = Control.armed
+            if armed and armed.kind == "dodge" then
+                if brain:dodgeShot(v) then
+                    local s1, s2, s3, s4 = brain:startDodgeShot(v, 0.12, armed.dx, armed.dy)
+                    Control.armed, Control.move = nil, "dodge shot"
+                    out.sx, out.sy, out.jp, out.jh = s1 * side, s2, s3, s4
+                    return said("dodge shot")
+                end
+                if v.now > armed.untilT then
+                    Control.armed = nil
+                    out.jp, out.jh = true, true
+                    return "Assist: jump"
+                end
+                out.jp, out.jh = false, false
+                return "Assist: dodge shot ready"
+            end
+            -- a power shot you asked for, waiting for its moment
+            if armed then
+                if hx < -0.3 or v.ball.x - me.x <= 0 then
+                    Control.armed = nil -- you turned away: drop it
+                else
+                    local s1, s2, s3, s4, s5 = brain:strike(v)
+                    if s1 then
+                        Control.armed, Control.move = nil, "power shot"
+                        out.sx, out.sy, out.jp, out.jh, out.b = s1 * side, s2, s3, s4, out.b
+                        return said("power shot")
+                    end
+                    if v.now > armed.untilT then
+                        -- the moment never came (you slowed down or the ball changed): your jump, late
+                        Control.armed = nil
+                        out.jp, out.jh = true, true
+                        return "Assist: jump"
+                    end
+                    out.jp, out.jh = false, false
+                    return "Assist: power shot ready"
                 end
             end
-            -- power shot: driving at the ball, flip into it at the moment the game rates it a power shot
-            if Settings.TrickPower and toward then
-                local s1, s2, s3, s4, s5 = brain:strike(v)
-                if s1 then
-                    out.sx, out.sy, out.jp, out.jh, out.b = s1 * side, s2, s3, s4, s5
-                    return said("power shot")
+            if out.jp then
+                -- dodge shot: the ball is behind your tail and the shot goes their way
+                if Settings.TrickDodgeShot and brain:dodgeShot(v) then
+                    local s1, s2, s3, s4, s5 = brain:startDodgeShot(v, 0.12, hm > 0.3 and hx / hm or nil, hm > 0.3 and hy / hm or nil)
+                    Control.move = "dodge shot"
+                    out.sx, out.sy, out.jp, out.jh, out.b = s1 * side, s2, s3, s4, out.b
+                    return said("dodge shot")
+                end
+                -- the ball is coming at the tail but not in reach yet: hold the jump until it is (at most 0.4 s)
+                if Settings.TrickDodgeShot and Control.dodgeSoon(v, 0.4) then
+                    Control.armed = { kind = "dodge", untilT = v.now + 0.4, dx = hm > 0.3 and hx / hm or nil, dy = hm > 0.3 and hy / hm or nil }
+                    out.jp, out.jh = false, false
+                    return "Assist: dodge shot ready"
+                end
+                local ahead = v.ball.x - me.x > 0
+                -- aerial takeoff: a ball above a jump's reach that can be met in the air
+                if Settings.TrickAerial and ahead then
+                    local k, tc, ax, ay, m, _, _, infeasible = Brain.airPlan(brain, v, 17)
+                    local reach = not infeasible or m <= brain.p.aBoost * brain.p.airLoose
+                    if k and reach and m >= 1 and tc >= 0.35 and tc <= 2.5 and (v.path and v.path.y[k] or 0) >= 9 then
+                        local ux, uy = ax / m, ay / m
+                        brain:startAerial(v, ux, uy)
+                        Control.move = "aerial"
+                        out.sx, out.sy, out.jp, out.jh, out.b = ux * side, uy, true, true, out.b
+                        return said("aerial takeoff")
+                    end
+                end
+                -- power shot: you jump while driving at a ball you are about to reach
+                if Settings.TrickPower and ahead and hx > -0.3 then
+                    local s1, s2, s3, s4 = brain:strike(v)
+                    if s1 then
+                        Control.move = "power shot"
+                        out.sx, out.sy, out.jp, out.jh = s1 * side, s2, s3, s4
+                        return said("power shot")
+                    end
+                    local tHit, _, hitY = brain:contact(v)
+                    local lead = brain.p.flipLead
+                    if tHit and hitY < 9.5 and tHit <= lead + 0.55 then
+                        Control.armed = { untilT = v.now + (tHit - lead) + 0.08 }
+                        out.jp, out.jh = false, false
+                        return "Assist: power shot ready"
+                    end
                 end
             end
             return "Assist: ready"
         end
+        Control.armed = nil
         local did
-        -- aerials: point at where the ball will be, pulse boost to the thrust needed (only for an aerial the fuel can
-        -- finish, never below the reserve, not after the touch), dodge into the ball when close
-        if Settings.TrickAerial and not Control.airTouched then
+        -- air aim, only right after an aerial takeoff you asked for: point at where the ball will be, pulse boost to
+        -- the thrust needed (never below the reserve), dodge into the ball when close. Steering against it ends it.
+        -- Holding boost in the air with the stick let go or toward the ball also turns the aim on, for as long as you
+        -- hold it (then it pulses your boost to what the touch needs instead of burning all of it).
+        local window = st.aerialUntil and v.now < st.aerialUntil
+        if Settings.TrickAerial and not Control.airTouched and (window or out.b) then
             local asx, asy, ajp, _, ab, _, aiming = brain:air(v, true)
             local wx, wy = asx * side, asy
-            local hm = hyp(out.sx, out.sy)
-            local opposed = hm > 0.5 and (out.sx * wx + out.sy * wy) / hm < 0.5
-            if aiming and not opposed and (out.jh or out.b or hm > 0.3 or st.aerialUntil and v.now < st.aerialUntil) then
+            local sm = hyp(out.sx, out.sy)
+            local against = sm > 0.5 and (out.sx * wx + out.sy * wy) / sm < (window and -0.2 or 0.5)
+            if not window then
+                ajp = false -- the dodge into the ball is only part of an aerial you took off for
+            end
+            -- steering against the aim for a quarter of a second ends the aerial; a moment of it only pauses it
+            st.againstSince = against and (st.againstSince or v.now) or nil
+            if window and against and v.now - st.againstSince > 0.25 then
+                st.aerialUntil, st.againstSince = nil, nil
+            elseif aiming and not against then
                 out.sx, out.sy = wx, wy
-                if ab and me.boost > Settings.AirReserve then
-                    out.b = true
+                if window then
+                    out.b = out.b or (ab and me.boost > Settings.AirReserve) or false
+                else
+                    out.b = ab and true or false -- your boost, pulsed
                 end
                 if ajp and me.flip then
                     out.jp = true
@@ -2027,12 +2155,12 @@ do
         local snap = Live.snap
         if not (ctl and type(ctl.isActive) == "function" and ctl.isActive() and snap and snap.mine) then
             Control.status = "Waiting for a match"
-            Control.brain.st.mode = "none"
+            Control.brain.st.mode, Control.armed = "none", nil
             return false
         end
         if Live.phase() ~= "Play" then
             Control.status = "Waiting for play"
-            Control.brain.st.mode = "none"
+            Control.brain.st.mode, Control.armed = "none", nil
             return false
         end
         if not Game.soccar() then
@@ -2044,12 +2172,15 @@ do
             return false
         end
         -- one aerial per jump: after the car meets the ball in the air, no more assisted air boost until it lands
-        local me = snap.mine
+        -- a touch is the ball's velocity jumping (more than gravity can do in a tick) with my car right by it
+        local me, ball = snap.mine, snap.ball
+        local lb = Control.lastBall
         if me.grounded then
             Control.airTouched = false
-        elseif hyp(snap.ball.x - me.x, snap.ball.y - me.y) < Game.cfg().BR + 4 then
+        elseif lb and lb.t ~= snap.t and hyp(ball.vx - lb.vx, ball.vy - lb.vy) > 6 and hyp(ball.x - me.x, ball.y - me.y) < Game.cfg().BR + 7 then
             Control.airTouched = true
         end
+        Control.lastBall = { t = snap.t, vx = ball.vx, vy = ball.vy }
         if Settings.Mode == "Autoplay" then
             Control.status = Control.autoplay(out, snap, v)
         else
@@ -2075,10 +2206,10 @@ do
         local out = { sx = sx, sy = sy, jp = jp, jh = jh, b = b, r = r, rr = rr, sf = sf }
         if Settings.Mode == "Off" then
             Control.status = "Off"
-            Control.brain.st.mode = "none"
+            Control.brain.st.mode, Control.armed = "none", nil
         elseif not Control.allowed() then
             Control.status = "Freeplay only (turn on Real matches)"
-            Control.brain.st.mode = "none"
+            Control.brain.st.mode, Control.armed = "none", nil
         else
             Live.read() -- the world has moved on since the frame's read: this very tick
             Control.apply(out, Control.tick / 60)
@@ -3181,7 +3312,7 @@ end
 do
     local Tab = Window:AddTab("Play", "gamepad-2", "Assist or autoplay")
     local M = Tab:AddLeftGroupbox("Mode", "wand")
-    dropdown(M, "Mode", "Mode", { "Off", "Assist", "Autoplay" }, "Assist: you drive, and a trick only happens when what you are doing asks for it (driving at the ball, a jump, being in the air near it). Steering hard the other way always wins. Autoplay: it plays the car for you. Soccar only")
+    dropdown(M, "Mode", "Mode", { "Off", "Assist", "Autoplay" }, "Assist: it never moves the car by itself. A trick only starts from a button you press (jump near the ball), and steering against it hands the car straight back. Autoplay: it plays the car for you. Soccar only")
     toggle(M, "Online", "Real matches too", "Off keeps it to freeplay")
     status(M, function()
         return Control.status
@@ -3191,14 +3322,14 @@ do
         return Frame.status
     end)
     local G = Tab:AddRightGroupbox("Ground tricks", "car")
-    toggle(G, "TrickKickoff", "Speed-flip kickoff", "Drive at the ball on a kickoff: boost, then an early diagonal flip that gets there first")
-    toggle(G, "TrickPower", "Power shot", "Driving at the ball: flips into it at the moment the game rates it a power shot")
-    toggle(G, "TrickDodgeShot", "Dodge shot", "Ball right behind your tail: a dodge fires it toward their goal at ~200 km/h")
+    toggle(G, "TrickKickoff", "Speed-flip kickoff", "Hold boost on a kickoff: it drives at the ball, then does an early diagonal flip that gets there first")
+    toggle(G, "TrickPower", "Power shot", "Tap jump while driving at the ball (up to half a second early): the jump waits for the exact moment and flips into it as a power shot. Your boost stays yours")
+    toggle(G, "TrickDodgeShot", "Dodge shot", "Tap jump with the ball rolling at your tail: it waits until the ball is in reach, then dodges so the tail fires it toward their goal")
     toggle(G, "TrickSave", "Auto save", "A goal against is coming and you are the one who can stop it: it plays the save the simulator found")
     local A = Tab:AddRightGroupbox("Air tricks", "plane")
-    toggle(A, "TrickAerial", "Aerial", "Tap jump under a high ball: it takes off, aims, pulses boost and flips into the ball. Steer away to cancel")
-    toggle(A, "TrickWheels", "Wheels reset", "Your roof is about to hit the ball: a free side flip turns the wheels to it, which gives back your jumps, flip and boost")
-    toggle(A, "TrickWheelsTurn", "Turn for the reset", "Also turns the car side-on in the last moment so more touches become resets")
+    toggle(A, "TrickAerial", "Aerial", "Tap jump under a high ball: it takes off, aims, pulses boost and flips into the ball (2 s at most, never below Keep air boost). Steer away to cancel")
+    toggle(A, "TrickWheels", "Wheels reset", "Your roof is about to hit the ball and a reset would give you something (a flip or boost): a free side flip turns the wheels to it")
+    toggle(A, "TrickWheelsTurn", "Turn for the reset", "Also turns the car side-on in the last moment so more touches become resets, only while your stick is let go or already turning that way")
     toggle(A, "TrickPop", "Wheels pop", "Wheels on the ball: a jump fires it off them about 2.4x harder than a touch")
     toggle(A, "TrickSlam", "Slam", "On top of the ball, press jump: the stick is let go for that tick so it slams the ball down")
     slider(A, "AirReserve", "Keep air boost", 0, 60, 0, "", "The aerial never spends air boost below this. Your own boost button is never limited")
