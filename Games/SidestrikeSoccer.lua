@@ -20,10 +20,19 @@
 --              the whole pitch, arrows to cars off screen, who is first to the ball on each team, open net, and
 --              whether you, a teammate or nobody can make a save (Aware).
 --   Plays      Because the physics is deterministic, a spare copy of the match given the same inputs plays out
---              exactly like the live one. Four plays (keep doing this, the autoplay line, drive and boost, jump and
---              fly) are run on it and ranked by whether and when they touch the ball and where the ball goes after.
---              Other cars are left out of those runs. Smart play lets the brain fly the best one when you are idle
---              or a save is yours; aerial takeoff and the boost saver use the same forecast.
+--              exactly like the live one. Plays (keep doing this, the autoplay line, drive and boost, a power shot,
+--              jump and fly, a dodge shot, and on Deep waiting and earlier/later flips) are run on it and ranked by
+--              whether and when they touch the ball, how the game rates the hit, and where the ball goes after.
+--              Other cars can be left out, coast on, or be driven by their own copy of the brain. Smart play lets
+--              the brain fly the best one when you are idle or a save is yours; aerial takeoff and the boost saver
+--              use the same forecast. Forecasts are lined up with the match's own simulation time, not os.clock().
+--   Mechanics  From SS2D.Vehicle, measured on the real physics: a flip that meets the ball while the car is still
+--              early in its flip is a "powershot" (40 points to the game, a flip hit is 30); jumping 0.16 s before
+--              the touch and dodging 0.09 s after the jump lands it every time. Every dodge also casts a ray
+--              6.3 studs straight back out of the tail ("dodgeshot"): a ball it meets is shot along the
+--              car-to-ball line at about 60 studs/s whatever the dodge direction, even from a standstill. On the
+--              ground a push toward the tail turns the car round at once, so the jump goes with the stick let go
+--              and the dodge comes a tick later. The autoplay, an assist and the plays all use it.
 --   Server     Position claims are only accepted within 2.5 studs / 12 speed / 20 degrees (ActionSync),
 --              so nothing here moves your car or the ball. Drill, course and map scores, the game's
 --              activity ping, shop, trade and club calls are never touched; this script only repeats
@@ -86,9 +95,10 @@ local Settings = {
     Radar = true, RadarSize = 220, RadarPos = "Bottom left", Offscreen = true, RoleTags = true, OpenNet = true,
     -- play simulator: what each action would do, on the game's own physics
     Plays = true, PlaysHorizon = 2.0, PlaysBudget = 3, PlaysRefresh = 0.5, PlaysTrace = true, PlaysPanel = true,
+    PlaysDepth = "Normal", PlaysAfter = 2.0, PlaysCars = "Left out", SimPreset = "Balanced",
     -- input assists
     AssistAnywhere = true, AssistAim = false, AssistBoost = false, AssistFlip = false, AssistRecover = false,
-    AssistKickoff = false, AssistStrike = false, Bot = false,
+    AssistKickoff = false, AssistStrike = false, Bot = false, BotDodgeShot = true, AssistDodgeShot = false,
     AssistPlay = false, PlayMode = "Idle and saves", AssistTakeoff = false, AssistBoostSave = false,
     -- visuals
     FovOffset = 0, LowEffects = false, CalmCamera = false,
@@ -418,6 +428,18 @@ do
         end
         return nil
     end
+    -- The match's own clock (its simulation time) when it can be read, so a forecast lines up with the world exactly
+    -- however long a frame's work takes (the world moves once a frame, os.clock() keeps running inside it).
+    function Pred.now(snap)
+        snap = snap or Sim.snap
+        local src = snap and snap.src
+        local w = src and src.world
+        local t = type(w) == "table" and w.t
+        if type(t) == "number" then
+            return t
+        end
+        return os.clock()
+    end
     local function ensureScratch(src)
         local World = Game.mod("World")
         local s = Pred.scratch
@@ -460,7 +482,7 @@ do
         Pred.job = {
             scratch = s, step = 0, steps = math.floor(Settings.PredictHorizon / DT),
             points = { { t = 0, x = snap.ball.x, y = snap.ball.y, vx = snap.ball.vx, vy = snap.ball.vy } },
-            bounces = {}, goal = nil, startedAt = os.clock(), br = Game.cfg().BR * ballScale,
+            bounces = {}, goal = nil, startedAt = Pred.now(snap), br = Game.cfg().BR * ballScale,
         }
         Pred.lastStart = os.clock()
         return true
@@ -521,6 +543,7 @@ do
         if not path then
             return nil
         end
+        elapsed = math.max(elapsed, 0)
         local pts = path.points
         for i = 2, #pts do
             if pts[i].t >= elapsed then
@@ -546,7 +569,7 @@ do
             local due = now - Pred.lastStart >= Settings.PredictRefresh
             if not due and Pred.path then
                 -- the ball was touched: it is no longer where the prediction put it
-                local ex, ey = Pred.expected(now - Pred.clock)
+                local ex, ey = Pred.expected(Pred.now(snap) - Pred.clock)
                 if ex and hyp(snap.ball.x - ex, snap.ball.y - ey) > 3 then
                     due = now - Pred.lastStart >= 0.05
                 end
@@ -652,6 +675,7 @@ Brain.P = {
     airLoose = 1.7,         -- the assists also aim at a plan this much harder than the boost allows (best effort)
     wrongSidePenalty = 1.2, -- seconds added to a teammate's arrival when the ball is already behind it
     supportOff = 24,        -- a supporting car waits this far goal-side of the ball
+    dodgeShots = true,      -- dodge when the ball is right behind the tail (the game's dodge shot)
 }
 
 function Brain.new(p)
@@ -838,6 +862,63 @@ function Brain:strike(v)
     return nil
 end
 
+-- Dodge shot (the game's own "dodgeshot"): every dodge also casts a ray straight back out of the car's tail, and a
+-- ball it meets within range is shot along the car-to-ball line at about 60 studs/s, whatever way the dodge goes and
+-- even from a standstill. A ball rolling at the car gets most of its speed turned around too. On the game's physics
+-- this check matched what the dodge did in every one of 216 placements tried.
+local SHOT_RANGE = 200 / 31.578947368421 -- the ray's length: dodgeShotRange (200 units) in studs
+function Brain.tailRay(cx, cy, nx, ny, bx, by, r)
+    local ex, ey = bx - cx, by - cy
+    local along = -(ex * nx + ey * ny)
+    local perp = math.abs(ex * ny - ey * nx)
+    if along <= 0 or perp >= r then
+        return false
+    end
+    return along - math.sqrt(r * r - perp * perp) <= SHOT_RANGE
+end
+-- When a dodge on the next tick would fire a dodge shot that sends the ball toward their goal (at least `margin`
+-- faster that way than it goes now), the ball's expected velocity after it; nil otherwise. On the ground the car
+-- jumps first and dodges a tick later.
+function Brain:dodgeShot(v, margin)
+    local me, ball = v.me, v.ball
+    if not (me.grounded or me.flip) then
+        return nil
+    end
+    local dt = me.grounded and 1 / 60 or 0
+    local cx, cy = me.x + me.vx * dt, me.y + (me.grounded and math.abs(me.ny) < 0.3 and 0.22 or me.vy * dt)
+    local bx, by = ball.x + ball.vx * dt, ball.y + ball.vy * dt
+    if not Brain.tailRay(cx, cy, me.nx, me.ny, bx, by, v.cfg.BR or 4.75) then
+        return nil
+    end
+    local ex, ey = bx - cx, by - cy
+    local d = math.sqrt(ex * ex + ey * ey)
+    if d < 1e-3 then
+        return nil
+    end
+    local ux, uy = ex / d, ey / d
+    local imp = 60 + 0.75 * math.max(-(ux * ball.vx + uy * ball.vy), 0)
+    local ovx, ovy = ball.vx + ux * imp, ball.vy + uy * imp
+    if ovx < 8 or ovx < ball.vx + (margin or 15) then
+        return nil
+    end
+    return ovx, ovy
+end
+-- Starts the dodge shot and returns the first inputs. The dodge goes toward the tail unless told otherwise (dx, dy):
+-- the shot is the same either way, and a dodge toward the tail turns the car to follow the ball.
+function Brain:startDodgeShot(v, dur, dx, dy)
+    local me = v.me
+    if not dx then
+        dx, dy = me.nx >= 0 and -1 or 1, 0
+    end
+    if me.grounded then
+        -- the jump with the stick let go: on the ground a push toward the tail turns the car round at once
+        startAir(self.st, v.now, 0.01, true, 0.01, false, dur or 0.7, 0, 0, dx, dy)
+        return 0, 0, true, true, false
+    end
+    startAir(self.st, v.now, 0, true, 0, false, dur or 0.7, dx, dy)
+    return self:continue(v)
+end
+
 -- On the ground: strike, jump for a high ball, hop over a ball behind me, or get back.
 function Brain:ground(v)
     local p, st, me, ball = self.p, self.st, v.me, v.ball
@@ -893,6 +974,13 @@ end
 function Brain:step(v)
     local st, me = self.st, v.me
     st.n += 1
+    -- the ball is right behind my tail: a dodge sends it their way at once (also from a hop over the ball, or a jump
+    -- with no dodge planned; a flip already planned or done is left to finish)
+    local busy = st.mode == "air" and (st.dodge or st.dodged)
+    if self.p.dodgeShots and not busy and self:dodgeShot(v) then
+        local sx, sy, jp, jh, b = self:startDodgeShot(v)
+        return sx, sy, jp, jh, b, "dodge shot"
+    end
     local sx, sy, jp, jh, b = self:continue(v)
     if sx then return sx, sy, jp, jh, b, "maneuver" end
     local first, mates = self:isFirst(v)
@@ -939,6 +1027,8 @@ end
 --   auto    everything the autoplay would do (kickoff, drive, flip hit, aerial)
 --   drive   a plain run at the ball, no jumps
 --   aerial  jump now and fly at the ball
+--   flip    drive at the ball and flip into it (timed for the game's power shot)
+--   wait    let the ball come, then flip into it
 function Brain:play(v, kind)
     if kind == "auto" then
         return self:step(v)
@@ -950,6 +1040,15 @@ function Brain:play(v, kind)
     if not me.grounded then
         local ax, ay, ajp, _, ab, info = self:air(v, true)
         return ax, ay, ajp, false, ab, info
+    end
+    if kind == "flip" or kind == "wait" then
+        local ssx, ssy, sjp, sjh, sb = self:strike(v)
+        if ssx then
+            return ssx, ssy, sjp, sjh, sb, "power shot"
+        end
+        if kind == "wait" then
+            return clamp(-me.vx * 0.08, -1, 1), 0, false, false, false, "wait"
+        end
     end
     if kind == "aerial" then
         local k, _, ax, ay, m = airPlan(self, v, 17)
@@ -986,7 +1085,7 @@ do
     function Intercept.first(c, snap)
         local path = Pred.path
         if path then
-            local elapsed = os.clock() - Pred.clock
+            local elapsed = Pred.now(snap) - Pred.clock
             for _, p in path.points do
                 local left = p.t - elapsed
                 if left >= 0 and Intercept.eta(c, p.x, p.y) <= left then
@@ -1077,7 +1176,7 @@ do
         Aware.openNet = #foes > 0 and Aware.defenders == 0
         local g = Pred.goal
         if g and g.team ~= me.team then
-            local left = math.max(0, g.t - (os.clock() - Pred.clock))
+            local left = math.max(0, g.t - (Pred.now() - Pred.clock))
             local who
             for _, e in mates do
                 if not e.rough and e.eta < left and (not who or e.eta < who.eta) then
@@ -1109,8 +1208,15 @@ local Plays = { result = nil, job = nil, scratch = nil, status = "Off", lastStar
 do
     local DT = 1 / 120
     local TICKS_AFTER = 4 -- ticks the car keeps going after a touch so the hit resolves
-    local OUT_HORIZON = 2.0 -- seconds of ball-only flight after the touch, to see whether it scores
-    Plays.LABELS = { hold = "Keep doing this", auto = "Best line", drive = "Drive and boost", aerial = "Jump and fly" }
+    Plays.LABELS = {
+        hold = "Keep doing this", auto = "Best line", drive = "Drive and boost", aerial = "Jump and fly",
+        flip = "Drive and power shot", wait = "Wait, then power shot", dodgeshot = "Dodge shot (ball behind you)",
+    }
+    -- The game's own names for a hit, as the touch events give them, and a small bonus for the ones it scores higher
+    -- (a power shot is worth 40 points to it, a flip hit 30, a plain shot 20).
+    Plays.HOW = { powershot = "power shot", critical = "critical hit", dodgehit = "flip hit", dodgeshot = "dodge shot", jumpshot = "jump shot", nose = "nose", roof = "roof", tail = "tail", wheels = "wheels" }
+    Plays.HOW_BONUS = { powershot = 6, critical = 4, dodgehit = 3, dodgeshot = 3 }
+    Plays.CAR_MODES = { "Left out", "Coast", "Chase the ball" }
 
     local function scratchFor(src)
         local World = Game.mod("World")
@@ -1128,6 +1234,42 @@ do
         s = { world = w, owner = src.owner, mutators = src.mutators, mode = src.mode }
         Plays.scratch = s
         return s
+    end
+
+    -- What to try. Quick: what you are doing and the autoplay's line. Normal adds driving, the power shot, an aerial
+    -- when the ball goes high and the dodge shot when the ball is near your tail. Deep adds waiting for the ball and
+    -- the autoplay with an earlier and a later flip.
+    function Plays.candidates(snap, path, side, depth)
+        local me, ball = snap.mine, snap.ball
+        local cands = { { kind = "hold" }, { kind = "auto" } }
+        if depth == "Quick" then
+            return cands
+        end
+        local ahead = (ball.x - me.x) * side > 0
+        if me.grounded and ahead then
+            cands[#cands + 1] = { kind = "drive" }
+            cands[#cands + 1] = { kind = "flip" }
+        end
+        if me.grounded then
+            for _, p in path.points do
+                if p.t < 2 and p.y > 8 then
+                    cands[#cands + 1] = { kind = "aerial" }
+                    break
+                end
+            end
+        end
+        local nose = math.cos(me.a or 0) * (me.fs or 1)
+        if hyp(ball.x - me.x, ball.y - me.y) < 60 and (ball.x - me.x) * nose < 0 then
+            cands[#cands + 1] = { kind = "dodgeshot" }
+        end
+        if depth == "Deep" then
+            if me.grounded and ahead then
+                cands[#cands + 1] = { kind = "wait" }
+            end
+            cands[#cands + 1] = { kind = "auto", params = { flipLead = 0.12 }, label = "Best line, early flip" }
+            cands[#cands + 1] = { kind = "auto", params = { flipLead = 0.22 }, label = "Best line, late flip" }
+        end
+        return cands
     end
 
     function Plays.begin(snap)
@@ -1150,22 +1292,22 @@ do
         end
         local cfg = Game.cfg()
         local side = me.team == 1 and 1 or -1
-        local cands = { { kind = "hold" }, { kind = "auto" } }
-        if me.grounded and (snap.ball.x - me.x) * side > 0 then
-            cands[#cands + 1] = { kind = "drive" }
-        end
-        if me.grounded then
-            for _, p in path.points do
-                if p.t < 2 and p.y > 8 then
-                    cands[#cands + 1] = { kind = "aerial" }
-                    break
+        local cands = Plays.candidates(snap, path, side, Settings.PlaysDepth)
+        local h = Plays.human or {}
+        -- the other cars: left out, coasting on, or each driven by its own copy of the brain chasing the ball
+        local others = {}
+        local mode = Settings.PlaysCars
+        if mode == "Coast" or mode == "Chase the ball" then
+            for _, c in snap.cars do
+                if not c.mine and type(c.slot) == "number" then
+                    others[#others + 1] = { slot = c.slot, side = c.team == 1 and 1 or -1, team = c.team, chase = mode == "Chase the ball" }
                 end
             end
         end
-        local h = Plays.human or {}
         Plays.job = {
-            state = state, scratch = s, cands = cands, ci = 0, slot = me.slot, side = side, team = me.team,
-            cfg = { W = cfg.W, H = cfg.H, GT = cfg.GT, BR = cfg.BR }, base = os.clock() - Pred.clock, pathRef = path,
+            state = state, scratch = s, cands = cands, ci = 0, slot = me.slot, side = side, team = me.team, others = others,
+            after = math.max(Settings.PlaysAfter or 2, 0.5),
+            cfg = { W = cfg.W, H = cfg.H, GT = cfg.GT, BR = cfg.BR }, base = math.max(Pred.now(snap) - Pred.clock, 0), pathRef = path,
             human = { sx = (h.sx or 0) * side, sy = h.sy or 0, jp = h.jp == true, jh = h.jh == true, b = h.b == true },
             results = {}, clock = Pred.clock, startedAt = os.clock(),
         }
@@ -1173,10 +1315,12 @@ do
         return true
     end
 
-    -- The ball's forecast as the brain wants it (mirrored so I attack +x), k 60 Hz ticks after the job started.
-    local function pathAt(job, k)
+    -- The ball's forecast as a brain wants it (mirrored so its team attacks +x), k 60 Hz ticks after the job started.
+    local function pathAt(job, k, side)
+        side = side or job.side
         local shift = math.floor((job.base + k / 60) / 0.05 + 0.5)
-        local c = job.cache
+        job.cache = job.cache or {}
+        local c = job.cache[side]
         if c and c.shift == shift then
             return c.data
         end
@@ -1184,15 +1328,51 @@ do
         local n = #pts - shift
         local data = nil
         if n >= 2 then
-            local side = job.side
             data = { n = n, dt = 0.05, x = {}, y = {}, vx = {}, vy = {} }
             for i = 1, n do
                 local pt = pts[i + shift]
                 data.x[i], data.y[i], data.vx[i], data.vy[i] = pt.x * side, pt.y, pt.vx * side, pt.vy
             end
         end
-        job.cache = { shift = shift, data = data }
+        job.cache[side] = { shift = shift, data = data }
         return data
+    end
+
+    -- A brain's view of one car in the spare world (mirrored by `side`), or nil.
+    local function viewOf(job, w, slot, side, k)
+        local World = Game.mod("World")
+        local ok, x, y, vx, vy, a, _, car = pcall(World.carState, w, slot)
+        local okB, bx, by, bvx, bvy = pcall(World.ballState, w)
+        if not (ok and okB and car) then
+            return nil
+        end
+        local fs = car.fs or 1
+        local grounded = (car.grounded or car.partial) and true or false
+        local me = {
+            slot = slot, team = 1, x = x * side, y = y, vx = vx * side, vy = vy, nx = math.cos(a) * fs * side, ny = math.sin(a) * fs,
+            boost = car.boost or 0, grounded = grounded, mine = true,
+            flip = (not grounded) and (car.dodges or 0) > 0 and (car.combined or 0) > 0,
+        }
+        return {
+            now = k / 60, me = me, ball = { x = bx * side, y = by, vx = bvx * side, vy = bvy }, cars = { me }, side = side,
+            cfg = job.cfg, path = pathAt(job, k, side),
+        }
+    end
+
+    -- The other cars for one tick: coasting, or their brains chasing the ball.
+    local function driveOthers(job, run)
+        local World = Game.mod("World")
+        for _, o in run.others do
+            local sx, sy, jp, jh, b = 0, 0, false, false, false
+            if o.brain then
+                local v = viewOf(job, run.world, o.slot, o.side, run.k)
+                if v then
+                    sx, sy, jp, jh, b = o.brain:step(v)
+                    sx = (sx or 0) * o.side
+                end
+            end
+            pcall(World.setInput, run.world, o.slot, sx or 0, sy or 0, jp == true, jh == true, b == true, false, false, false)
+        end
     end
 
     local function startRun(job)
@@ -1206,16 +1386,37 @@ do
         if not pcall(World.deserialize, w, job.state) then
             return nil
         end
+        local act = table.create(6, false)
+        act[job.slot] = true
+        local others = {}
+        local keep = {}
+        for _, o in job.others do
+            keep[o.slot] = true
+            act[o.slot] = true
+            others[#others + 1] = { slot = o.slot, side = o.side, team = o.team, brain = o.chase and Brain.new() or nil }
+        end
         for i = 1, #w.cars do
-            if i ~= job.slot then
+            if i ~= job.slot and not keep[i] then
                 pcall(World.setCarActive, w, i, false)
             end
         end
-        local brain = Brain.new()
+        local brain = Brain.new(cand.params)
         local h = job.human
         local ctl
         if cand.kind == "hold" then
             ctl = function(_, k)
+                return h.sx, h.sy, k == 0 and h.jp, h.jh, h.b
+            end
+        elseif cand.kind == "dodgeshot" then
+            -- what you are doing, plus the dodge the moment the ball is in the tail's range and the shot goes their way
+            ctl = function(v, k)
+                local msx, msy, mjp, mjh, mb = brain:continue(v)
+                if msx then
+                    return msx, msy, mjp, mjh, mb
+                end
+                if brain:dodgeShot(v, 0) then
+                    return brain:startDodgeShot(v)
+                end
                 return h.sx, h.sy, k == 0 and h.jp, h.jh, h.b
             end
         else
@@ -1223,10 +1424,13 @@ do
                 return brain:play(v, cand.kind)
             end
         end
-        local act = table.create(6, false)
-        act[job.slot] = true
+        -- after the touch the ball flies on with my car gone; cars still in the play keep going
+        local idle = table.create(6, false)
+        for _, o in others do
+            idle[o.slot] = true
+        end
         return {
-            cand = cand, world = w, ctl = ctl, k = 0, phase = "car", act = act, idle = table.create(6, false),
+            cand = cand, world = w, ctl = ctl, k = 0, phase = "car", act = act, idle = idle, others = others,
             trace = {}, closest = 1e9, touch = nil, after = 0, ballSteps = 0,
         }
     end
@@ -1240,8 +1444,16 @@ do
             local hit = false
             for i = 1, #events do
                 local e = events[i]
-                if (e[1] == "balltouch" or e[1] == "actionshot") and e[2] == job.slot then
-                    hit = true
+                if e[1] == "balltouch" or e[1] == "actionshot" then
+                    if e[2] == job.slot then
+                        hit = true
+                        local how = e[1] == "balltouch" and e[6] or e[5]
+                        if type(how) == "string" and (not run.how or Plays.HOW_BONUS[how]) then
+                            run.how = how
+                        end
+                    elseif not run.touch and not run.beaten and type(e[2]) == "number" then
+                        run.beaten = e[2] -- another car got there first
+                    end
                 end
             end
             table.clear(events)
@@ -1253,11 +1465,12 @@ do
 
     -- How good a play is: a touch beats a miss, sooner is better, a ball sent toward their goal is better, a goal for
     -- me is much better and an own goal is worse than a miss. A miss is ranked by how close the car got.
-    function Plays.scoreOf(touch, vxc, goal, goalT, closest)
+    -- A hit the game rates higher (`how`) earns a little extra; a play another car's touch cuts short is a miss.
+    function Plays.scoreOf(touch, vxc, goal, goalT, closest, how)
         if not touch then
             return -50 - closest
         end
-        local s = 100 - touch * 12 + vxc * 0.4
+        local s = 100 - touch * 12 + vxc * 0.4 + (how and Plays.HOW_BONUS[how] or 0)
         if goal == "me" then
             s += 150 - (goalT or 0) * 8
         elseif goal == "foe" then
@@ -1269,10 +1482,11 @@ do
     local function finish(job, run)
         local c = run.cand
         local r = {
-            kind = c.kind, label = Plays.LABELS[c.kind] or c.kind, touch = run.touch, closest = run.closest, trace = run.trace,
-            goal = run.goal, goalT = run.goalT, out = run.out,
+            kind = c.kind, label = c.label or Plays.LABELS[c.kind] or c.kind, params = c.params, touch = run.touch,
+            closest = run.closest, trace = run.trace, goal = run.goal, goalT = run.goalT, out = run.out, how = run.how,
+            beaten = run.beaten,
         }
-        r.score = Plays.scoreOf(r.touch, r.out and r.out.vxc or 0, r.goal, r.goalT, run.closest)
+        r.score = Plays.scoreOf(r.touch, r.out and r.out.vxc or 0, r.goal, r.goalT, run.closest, r.how)
         job.results[#job.results + 1] = r
         job.run = nil
     end
@@ -1301,7 +1515,13 @@ do
         local World = Game.mod("World")
         local w, slot, side = run.world, job.slot, job.side
         if run.phase == "ball" then
-            for _ = 1, 6 do
+            -- three 60 Hz ticks; with other cars in the play they get their inputs every tick
+            for _ = 1, 3 do
+                if #run.others > 0 then
+                    driveOthers(job, run)
+                    run.k += 1
+                end
+                pcall(World.substep, w, DT, run.idle)
                 pcall(World.substep, w, DT, run.idle)
             end
             run.ballSteps += 6
@@ -1314,7 +1534,7 @@ do
                 run.goal, run.goalT = team == job.team and "me" or "foe", run.ballSteps * DT
                 return finish(job, run)
             end
-            if run.ballSteps * DT >= OUT_HORIZON then
+            if run.ballSteps * DT >= job.after then
                 return finish(job, run)
             end
             return
@@ -1322,6 +1542,9 @@ do
         local ok, x, y, vx, vy, a, _, car = pcall(World.carState, w, slot)
         local okB, bx, by, bvx, bvy = pcall(World.ballState, w)
         if not (ok and okB and car) then
+            return finish(job, run)
+        end
+        if run.beaten then
             return finish(job, run)
         end
         local d = hyp(x - bx, y - by)
@@ -1336,18 +1559,13 @@ do
         end
         local sx, sy, jp, jh, b = 0, 0, false, false, false
         if run.phase == "car" then
-            local fs = car.fs or 1
-            local grounded = (car.grounded or car.partial) and true or false
-            local me = {
-                slot = slot, team = 1, x = x * side, y = y, vx = vx * side, vy = vy, nx = math.cos(a) * fs * side, ny = math.sin(a) * fs,
-                boost = car.boost or 0, grounded = grounded, mine = true,
-                flip = (not grounded) and (car.dodges or 0) > 0 and (car.combined or 0) > 0,
-            }
-            local v = {
-                now = run.k / 60, me = me, ball = { x = bx * side, y = by, vx = bvx * side, vy = bvy }, cars = { me }, side = side,
-                cfg = job.cfg, path = pathAt(job, run.k),
-            }
-            sx, sy, jp, jh, b = run.ctl(v, run.k)
+            local v = viewOf(job, w, slot, side, run.k)
+            if v then
+                sx, sy, jp, jh, b = run.ctl(v, run.k)
+            end
+        end
+        if #run.others > 0 then
+            driveOthers(job, run)
         end
         pcall(World.setInput, w, slot, (sx or 0) * side, sy or 0, jp == true, jh == true, b == true, false, false, false)
         pcall(World.substep, w, DT, run.act)
@@ -1437,7 +1655,7 @@ do
         -- no longer applies
         local ref = Plays.job or Plays.result
         if ref then
-            local ex, ey = Pred.at(ref.pathRef, os.clock() - ref.clock)
+            local ex, ey = Pred.at(ref.pathRef, Pred.now(snap) - ref.clock)
             if ex and hyp(snap.ball.x - ex, snap.ball.y - ey) > 3 then
                 Plays.job, Plays.result = nil, nil
                 Plays.lastStart = os.clock() - Settings.PlaysRefresh + 0.1
@@ -1643,7 +1861,7 @@ do
         if not (Settings.Predict and path) then
             return
         end
-        local elapsed = os.clock() - Pred.clock
+        local elapsed = Pred.now() - Pred.clock
         local prev, prevOn = toScreen(cam, snap.ball.x, snap.ball.y)
         prevOn = true
         local n = 0
@@ -1753,7 +1971,7 @@ do
         rect(Vector2.new(x0 + w - 4, y0 + h - gh), Vector2.new(4, gh), RED, 0.55)
         local path = Pred.path
         if path then
-            local elapsed = os.clock() - Pred.clock
+            local elapsed = Pred.now() - Pred.clock
             local prev = map(snap.ball.x, snap.ball.y)
             local n = 0
             for _, p in path.points do
@@ -1862,9 +2080,16 @@ do
         if Settings.PlaysPanel then
             local function describe(e)
                 if not e.touch then
+                    if e.beaten then
+                        return ("%s: another car gets there first"):format(e.label)
+                    end
                     return ("%s: misses (%.1f studs)"):format(e.label, math.max(0, e.closest - 4))
                 end
                 local bits = { ("%s: hit in %.2fs"):format(e.label, e.touch) }
+                local how = e.how and Plays.HOW[e.how]
+                if how and Plays.HOW_BONUS[e.how] then
+                    bits[#bits + 1] = how
+                end
                 if e.out then
                     bits[#bits + 1] = ("ball %d km/h"):format(math.floor(e.out.speed * KMH + 0.5))
                 end
@@ -1876,6 +2101,9 @@ do
                 return table.concat(bits, ", ")
             end
             for i, e in r.list do
+                if i > 6 then
+                    break
+                end
                 local color = e.touch and (i == 1 and GREEN or WHITE) or Color3.fromRGB(190, 120, 120)
                 text((i == 1 and "> " or "  ") .. describe(e), Vector2.new(vp.X / 2, y), color, i == 1 and 14 or 12)
                 y += i == 1 and 17 or 14
@@ -1922,7 +2150,7 @@ do
             local banner, bannerColor
             local g = Pred.goal
             if Settings.GoalAlert and g then
-                local left = math.max(0, g.t - (os.clock() - Pred.clock))
+                local left = math.max(0, g.t - (Pred.now() - Pred.clock))
                 if g.team == snap.team then
                     banner, bannerColor = ("GOAL IN %.1fs"):format(left), GREEN
                 else
@@ -2016,7 +2244,7 @@ do
             return nil
         end
         local pts = path.points
-        local shift = math.floor((os.clock() - Pred.clock) / 0.05 + 0.5)
+        local shift = math.max(math.floor((Pred.now() - Pred.clock) / 0.05 + 0.5), 0)
         local c = Bot.cache
         if c.path == path and c.shift == shift and c.side == side then
             return c.data
@@ -2073,6 +2301,8 @@ do
         if not v then
             return false
         end
+        Bot.brain.p.dodgeShots = Settings.BotDodgeShot ~= false
+        Bot.brain.p.flipLead = Brain.P.flipLead
         local sx, sy, jp, jh, b, info = Bot.brain:step(v)
         out.sx, out.sy, out.jp, out.jh, out.b = sx * v.side, sy, jp, jh, b
         out.r, out.rr, out.sf = false, false, false
@@ -2088,7 +2318,7 @@ do
     function Assist.wanted()
         return Settings.AssistAim or Settings.AssistBoost or Settings.AssistFlip or Settings.AssistRecover
             or Settings.AssistKickoff or Settings.AssistStrike or Settings.Bot
-            or Settings.AssistPlay or Settings.AssistTakeoff or Settings.AssistBoostSave
+            or Settings.AssistPlay or Settings.AssistTakeoff or Settings.AssistBoostSave or Settings.AssistDodgeShot
     end
     -- Smart play: the simulator found a play that touches the ball and beats what the player is doing now, so the
     -- brain flies that play (closed loop, the same controller the simulation ran) until the ball is touched. It
@@ -2113,7 +2343,17 @@ do
         if not (brain:isFirst(v)) then
             return nil
         end
-        local sx, sy, jp, jh, b = brain:play(v, best.kind)
+        brain.p.flipLead = (best.params and best.params.flipLead) or Brain.P.flipLead
+        local sx, sy, jp, jh, b
+        if best.kind == "dodgeshot" then
+            -- your own driving until the ball is in the tail's range, then the dodge
+            if not brain:dodgeShot(v, 0) then
+                return nil
+            end
+            sx, sy, jp, jh, b = brain:startDodgeShot(v, 0.12)
+        else
+            sx, sy, jp, jh, b = brain:play(v, best.kind)
+        end
         local side = v.side
         local wx = sx * side
         if v.me.grounded then
@@ -2146,6 +2386,23 @@ do
         local ux, uy = ax / m, ay / m
         startAir(brain.st, v.now, 0.2, false, 0, false, 0.22, ux, uy)
         out.sx, out.sy, out.jp, out.jh, out.b = ux * v.side, uy, true, true, false
+        return true
+    end
+    -- Dodge shot: the ball is right behind your tail and a dodge would send it their way, so the car jumps (on the
+    -- ground) and dodges: the dodge follows your stick if you are steering, otherwise it goes toward the tail so the
+    -- car turns to follow the ball. The car is yours again a tenth of a second later.
+    function Assist.dodgeShot(out, v, brain)
+        if not brain:dodgeShot(v) then
+            return false
+        end
+        local hx, hy = out.sx * v.side, out.sy -- the stick, mirrored like the brain's view
+        local hm = math.sqrt(hx * hx + hy * hy)
+        local dx, dy
+        if hm > 0.3 then
+            dx, dy = hx / hm, hy / hm
+        end
+        local sx, sy, jp, jh, b = brain:startDodgeShot(v, 0.12, dx, dy)
+        out.sx, out.sy, out.jp, out.jh, out.b = sx * v.side, sy, jp, jh, b
         return true
     end
     -- Boost saver: while you drive at the ball with boost held, boost is cut when it barely gets you there any
@@ -2207,6 +2464,7 @@ do
             return nil
         end
         local brain, side = Bot.brain, v.side
+        brain.p.flipLead, brain.p.dodgeShots = Brain.P.flipLead, true
         local did = {}
         -- a kickoff run or a flip already under way keeps going (they are the only maneuvers the assists start)
         local st = brain.st
@@ -2233,6 +2491,10 @@ do
                 Assist.status = "Assisting: smart play (" .. label .. ")"
                 return out
             end
+        end
+        if Settings.AssistDodgeShot and Assist.dodgeShot(out, v, brain) then
+            Assist.status = "Assisting: dodge shot"
+            return out
         end
         if v.me.grounded then
             if Settings.AssistTakeoff and Assist.takeoff(out, v, brain) then
@@ -2395,8 +2657,12 @@ do
         ["Backboard"] = function(cfg)
             return { car = { x = 10, y = 1.6, boost = 60 }, ball = { x = 50, y = 10, vx = 35, vy = 15 } }
         end,
+        -- the car faces its own goal and the ball rolls up behind it: dodge (any way) once it is near the tail
+        ["Dodge shot"] = function(cfg)
+            return { car = { x = 0, y = 1.6, boost = 50 }, ball = { x = 35, y = cfg.BR, vx = -30, vy = 0 }, face = -1 }
+        end,
     }
-    Trainer.PRESET_NAMES = { "Roll to goal", "High ball", "Shot on goal", "Save practice", "Backboard", "Custom" }
+    Trainer.PRESET_NAMES = { "Roll to goal", "High ball", "Shot on goal", "Save practice", "Backboard", "Dodge shot", "Custom" }
     -- The shot the sliders (or a preset) describe, in the shape the game's own placeShot takes.
     function Trainer.shot()
         local cfg = Game.cfg()
@@ -2405,7 +2671,7 @@ do
             car = { x = Settings.TrainerCarX, y = Settings.TrainerCarY, boost = Settings.TrainerBoost },
             ball = { x = Settings.TrainerBallX, y = Settings.TrainerBallY, vx = Settings.TrainerBallVX, vy = Settings.TrainerBallVY },
         }
-        local face = Settings.TrainerFacing == "Left" and -1 or 1
+        local face = p.face or (Settings.TrainerFacing == "Left" and -1 or 1)
         return {
             car = { x = p.car.x, y = p.car.y, angle = 0, fs = face, boost = p.car.boost, vx = 0, vy = 0, infinite = Settings.TrainerInfinite },
             ball = { x = p.ball.x, y = p.ball.y, vx = p.ball.vx, vy = p.ball.vy, spin = 0, g = 1, hold = false },
@@ -2893,6 +3159,7 @@ local Window = Library:CreateWindow({
     Size = IsTouch and UDim2.fromOffset(520, 340) or UDim2.fromOffset(640, 520),
     ConfigFolder = "Ui3/SidestrikeSoccer",
 })
+local UiRefs = {} -- controls by settings key, so a preset can move them
 local function toggle(box, key, text, tip, after)
     return box:AddToggle(key, {
         Text = text, Default = Settings[key], Tooltip = tip,
@@ -2905,20 +3172,51 @@ local function toggle(box, key, text, tip, after)
     })
 end
 local function slider(box, key, text, min, max, rounding, suffix, tip)
-    return box:AddSlider(key, {
+    local ref = box:AddSlider(key, {
         Text = text, Default = Settings[key], Min = min, Max = max, Rounding = rounding, Suffix = suffix, Tooltip = tip,
         Callback = function(v)
             Settings[key] = v
         end,
     })
+    UiRefs[key] = ref
+    return ref
 end
-local function dropdown(box, key, text, values, tip)
-    return box:AddDropdown(key, {
+local function dropdown(box, key, text, values, tip, after)
+    local ref = box:AddDropdown(key, {
         Text = text, Values = values, Default = Settings[key], Tooltip = tip,
         Callback = function(v)
             Settings[key] = v
+            if after then
+                after(v)
+            end
         end,
     })
+    UiRefs[key] = ref
+    return ref
+end
+-- Simulation presets: more look-ahead, more plays and more time per frame cost more CPU and give better answers.
+local SIM_PRESETS = {
+    ["Phone (light)"] = { PredictHorizon = 2, PredictRefresh = 0.25, PredictBudget = 2, PlaysHorizon = 1.5, PlaysBudget = 2, PlaysRefresh = 0.7, PlaysDepth = "Quick", PlaysAfter = 1.5, PlaysCars = "Left out" },
+    ["Balanced"] = { PredictHorizon = 2.5, PredictRefresh = 0.15, PredictBudget = 3, PlaysHorizon = 2, PlaysBudget = 3, PlaysRefresh = 0.5, PlaysDepth = "Normal", PlaysAfter = 2, PlaysCars = "Left out" },
+    ["Strong"] = { PredictHorizon = 4, PredictRefresh = 0.1, PredictBudget = 6, PlaysHorizon = 3, PlaysBudget = 6, PlaysRefresh = 0.3, PlaysDepth = "Deep", PlaysAfter = 3, PlaysCars = "Coast" },
+    ["Max (PC)"] = { PredictHorizon = 6, PredictRefresh = 0.05, PredictBudget = 12, PlaysHorizon = 4, PlaysBudget = 14, PlaysRefresh = 0.2, PlaysDepth = "Deep", PlaysAfter = 4, PlaysCars = "Chase the ball" },
+}
+local SIM_PRESET_NAMES = { "Phone (light)", "Balanced", "Strong", "Max (PC)" }
+local function applySimPreset(name)
+    local p = SIM_PRESETS[name]
+    if not p then
+        return false
+    end
+    for k, v in pairs(p) do
+        Settings[k] = v
+        local ref = UiRefs[k]
+        if ref then
+            pcall(function()
+                ref:SetValue(v)
+            end)
+        end
+    end
+    return true
 end
 local function color(box, key, text)
     local label = box:AddLabel(text)
@@ -2955,9 +3253,9 @@ do
     local Tab = Window:AddTab("Ball", "circle-dot", "Predictor and alerts")
     local P = Tab:AddLeftGroupbox("Ball predictor", "route")
     toggle(P, "Predict", "Show where the ball is going", "Runs the game's own physics forward on a spare copy of the match, so bounces, walls and the ceiling are exact. It never touches the real match")
-    slider(P, "PredictHorizon", "Look ahead", 0.5, 5, 1, " s")
-    slider(P, "PredictRefresh", "Recalculate every", 0.05, 0.6, 2, " s", "It also recalculates the moment the ball is touched")
-    slider(P, "PredictBudget", "Time per frame", 1, 8, 0, " ms", "Lower is lighter on a phone; the prediction just takes more frames to finish")
+    slider(P, "PredictHorizon", "Look ahead", 0.5, 8, 1, " s", "Further ahead costs more work each time it recalculates; the brain and the plays see as far as this")
+    slider(P, "PredictRefresh", "Recalculate every", 0.02, 1, 2, " s", "It also recalculates the moment the ball is touched")
+    slider(P, "PredictBudget", "Time per frame", 1, 20, 0, " ms", "Lower is lighter on a phone; the prediction just takes more frames to finish. A PC can take 10 or more")
     slider(P, "PredictThickness", "Line thickness", 1, 5, 0, " px")
     toggle(P, "PredictMarks", "Mark bounces")
     color(P, "PredictColor", "Line colour")
@@ -3009,15 +3307,20 @@ end
 do
     local Tab = Window:AddTab("Plays", "route", "What each action would do")
     local P = Tab:AddLeftGroupbox("Play simulator", "flask-conical")
-    toggle(P, "Plays", "Show what gets the ball", "Plays four actions out on a spare copy of the match with the game's own physics (keep doing what you are doing, the autoplay's line, drive and boost, jump and fly) and shows which touch the ball, when, and where the ball goes. Other cars are left out, so a challenge is not simulated. It never touches the real match")
+    toggle(P, "Plays", "Show what gets the ball", "Plays actions out on a spare copy of the match with the game's own physics (keep doing what you are doing, the autoplay's line, drive and boost, a power shot, jump and fly, a dodge shot when the ball is behind you, and more on Deep) and shows which touch the ball, when, how hard and whether it scores. It never touches the real match")
     toggle(P, "PlaysTrace", "Draw the path of my car", "Green is the best play, white is what you are doing now, red means it misses")
     toggle(P, "PlaysPanel", "List the plays")
-    slider(P, "PlaysHorizon", "Look ahead", 0.8, 3, 1, " s")
-    slider(P, "PlaysBudget", "Time per frame", 1, 8, 0, " ms", "Lower is lighter on a phone; the answer just takes more frames to arrive")
-    slider(P, "PlaysRefresh", "Recalculate every", 0.2, 1.5, 2, " s", "It also starts over the moment the ball is touched")
+    slider(P, "PlaysHorizon", "Look ahead", 0.8, 5, 1, " s")
+    slider(P, "PlaysBudget", "Time per frame", 1, 20, 0, " ms", "Lower is lighter on a phone; the answer just takes more frames to arrive. A PC can take 10 or more")
+    slider(P, "PlaysRefresh", "Recalculate every", 0.1, 2, 2, " s", "It also starts over the moment the ball is touched")
     status(P, function()
         return Plays.status
     end)
+    local Q = Tab:AddRightGroupbox("Simulation quality", "gauge")
+    dropdown(Q, "SimPreset", "Preset", SIM_PRESET_NAMES, "Sets every simulator slider at once (the ball predictor's too). Higher presets look further, try more plays and use more time per frame: better answers, more CPU. Phone (light) is for weak devices, Max (PC) for strong ones", applySimPreset)
+    dropdown(Q, "PlaysDepth", "Plays to try", { "Quick", "Normal", "Deep" }, "Quick: what you are doing and the autoplay's line. Normal adds driving, a power shot, an aerial and the dodge shot. Deep adds waiting for the ball and the autoplay with an earlier and a later flip")
+    dropdown(Q, "PlaysCars", "Other cars", Plays.CAR_MODES, "Left out is cheapest. Coast keeps them moving the way they are going. Chase the ball drives each of them with its own copy of the brain, so a challenge or a block shows up (and plays that get beaten say so)")
+    slider(Q, "PlaysAfter", "Follow the ball after the hit", 0.5, 5, 1, " s", "How long the ball flies on after a touch to see whether it scores")
 end
 
 do
@@ -3076,7 +3379,8 @@ end
 do
     local Tab = Window:AddTab("Assist", "wand", "Autoplay and input assists")
     local B = Tab:AddLeftGroupbox("Autoplay", "bot")
-    toggle(B, "Bot", "Autoplay", "Plays the car for you with a brain tuned on the game's own physics: kickoff, driving to where the ball will be, flip hits, aerials, shots at goal, defending, and passing the first touch to a teammate who is closer. Soccar only")
+    toggle(B, "Bot", "Autoplay", "Plays the car for you with a brain tuned on the game's own physics: kickoff, driving to where the ball will be, power shots, dodge shots, aerials, shots at goal, defending, and passing the first touch to a teammate who is closer. Soccar only")
+    toggle(B, "BotDodgeShot", "Use dodge shots", "When the ball is right behind the car's tail, a dodge fires the game's dodge shot and sends it their way at about 200 km/h, even from a standstill or while retreating")
     status(B, function()
         return Assist.status
     end)
@@ -3084,7 +3388,8 @@ do
     toggle(W, "AssistAnywhere", "Allow in real matches", "Off keeps autoplay and assists to freeplay. On works online too, because the server simulates the inputs you send: that is competitive play against other people, so it is your call")
     local A = Tab:AddRightGroupbox("Assists (you drive)", "crosshair")
     toggle(A, "AssistKickoff", "Kickoff", "Takes the kickoff for you: boost at the ball, jump, flip into it, then hands the car back")
-    toggle(A, "AssistStrike", "Auto flip hit", "On the ground, when the ball is about to reach you and a flip would hit it hard, jumps and flips toward it at the right moment")
+    toggle(A, "AssistStrike", "Auto flip hit", "On the ground, when the ball is about to reach you and a flip would hit it hard, jumps and flips toward it at the right moment. Timed so the game counts it as a power shot (more points than a flip hit)")
+    toggle(A, "AssistDodgeShot", "Auto dodge shot", "Every dodge also shoots a ball that is right behind the car's tail. When the ball is there and the shot would go toward their goal, the car jumps and dodges (your way if you are steering): a strong clear while you retreat, or a shot with your back to it")
     toggle(A, "AssistAim", "Aerial aim", "In the air, points your nose at where the ball will be (the stick is the nose direction)")
     toggle(A, "AssistBoost", "Boost when lined up")
     toggle(A, "AssistFlip", "Flip into the ball", "Dodges toward the ball when it is within reach and you still have a flip")
