@@ -180,6 +180,8 @@ local GameIds = {
     [7539883665] = { Name = 'Soccer: One Touch', Script = 'Games/SoccerOneTouch.lua' },
     -- Dead Rails (game 7018190066): lobby and run places alike.
     [7018190066] = { Name = 'Dead Rails', Script = 'Games/DeadRails.lua' },
+    -- Abandoned mall survival (game 10775216853).
+    [10775216853] = { Name = 'Abandoned Mall', Script = 'Games/AbandonedMall.lua' },
     [911750776] = { Name = 'Broken Bones IV', Script = 'Games/BrokenBones.lua' },
     [7872343282] = { Name = 'OVERKILL', Script = 'Games/Overkill.lua', AutoLoad = true },
     [9845585365] = { Name = 'Dodge or Die', Script = 'Games/DodgeOrDie.lua', AutoLoad = true },
