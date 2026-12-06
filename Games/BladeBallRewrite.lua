@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.7.0"
+local SCRIPT_VERSION = "rewrite-0.7.1"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -257,7 +257,7 @@ do
 
     local S = {
         autoparry = false, triggerbot = false, parry_mode = "Remote",
-        one_parry_capture = true, rescue_press = true, preparry = false, preparry_range = 30, hp_preparry = true, dot_protect = true,
+        one_parry_capture = true, parry_source = "Game function", rescue_press = true, preparry = false, preparry_range = 30, hp_preparry = true, dot_protect = true,
         fast_follow = false,
         accuracy = 50, accuracy_base = 50, smart_timing = false,
         random_accuracy = false, random_accuracy_amount = 10,
@@ -669,7 +669,13 @@ do
 
     local H = { fire = nil, nc = nil, want = false, until_t = 0 }
 
-    local function capMethod() return S.one_parry_capture and "Both" or "Namecall" end
+    -- "Game function": nothing is captured or forged, the game's own PRY function is called with the same
+    -- arguments its parry handler gives it (works whatever the packet looks like; the 6461 update rewrote PRY as a
+    -- VM and changed what the hook sees). Falls back to the hook if PRY can't be required three times in a row.
+    local function capMethod()
+        if S.parry_source == "Game function" and not Core.fn_failed then return "getgc" end
+        return S.one_parry_capture and "Both" or "Namecall"
+    end
 
     local function restoreNc(original)
         local ok = pcall_(function()
@@ -1071,7 +1077,7 @@ do
             return true
         end
         if clock_() - Util.gcFailAt < 1 then return false end
-        local mode = getgenv().GcSender or "handler"
+        local mode = getgenv().GcSender or "pry"
         local fn, kind
         if mode == "pry" then
             local pry = Util.findPry()
@@ -1084,13 +1090,37 @@ do
                 fn = Util.gcScan.handler; if type(fn) == "function" then kind = "handler" end
             end
         end
-        if type(fn) ~= "function" then Util.gcFailAt = clock_(); GC.log("getgc: parry function not found (mode=" .. mode .. ")"); return false end
+        if type(fn) ~= "function" then
+            Util.gcFailAt = clock_()
+            Util.gcFails = (Util.gcFails or 0) + 1
+            GC.log("getgc: parry function not found (mode=" .. mode .. ")")
+            if Util.gcFails >= 3 and S.parry_source == "Game function" then
+                Core.fn_failed = true
+                logp("game function: PRY couldn't be required 3 times -- using the capture hook instead")
+            end
+            return false
+        end
         local chunk
         if getgenv().GcChunk ~= false then pcall(function() chunk = debug.info(fn, "s") end) end
         local job = { n = 0 }
+        -- the game wraps its PRY call in ParryFuncTiming Begin/Finish (it reports how long the call took, and
+        -- whether it stayed in one frame): do the same so the report looks like a normal press
+        local tm
+        pcall(function()
+            local sc = ReplicatedStorage:FindFirstChild("Controllers")
+            sc = sc and sc:FindFirstChild("SwordsController")
+            local m = sc and sc:FindFirstChild("ParryFuncTiming")
+            if m then tm = require(m) end
+        end)
+        if type(tm) ~= "table" or type(tm.Begin) ~= "function" or type(tm.Finish) ~= "function" then tm = nil end
         local disp = Util.mkBody([[
-local job, fn = ...
-return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
+local job, fn, tm, pcall_, unpack_ = ...
+return function()
+    local a, b
+    if tm then local ok, x, y = pcall_(tm.Begin, tm); if ok then a, b = x, y end end
+    fn(unpack_(job, 1, job.n))
+    if tm and a then pcall_(tm.Finish, tm, a, b) end
+end]], chunk, job, fn, tm, pcall, table.unpack)
         if type(disp) ~= "function" then Util.gcFailAt = clock_(); GC.log("getgc: could not build a clean dispatcher (no loadstring?)"); return false end
         GC.fn, GC.kind, GC.job, GC.dispatcher = fn, kind, job, disp
         Core.cap = { gc = true }
@@ -1117,7 +1147,20 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
             if name and mode ~= "Cursor" then local sp = points[name]; if sp then aim = { sp.X, sp.Y } end end
             local cf, look = cam.CFrame, curveLookC(cam)
             if look then local o = cf.Position; cf = CFrame.lookAt(o, o + look) end
-            if getgenv().GcBall2 then
+            local ball2 = getgenv().GcBall2
+            if ball2 == nil then
+                -- the game's own switch (Shared.UseBall2): the short (camera, aim ray, flag) call or the long one
+                local now = clock_()
+                if now - (GC.b2_at or -10) > 5 then
+                    GC.b2_at = now
+                    pcall(function()
+                        local m = require(ReplicatedStorage.Shared.UseBall2)
+                        GC.b2 = type(m) == "function" and m() == true or false
+                    end)
+                end
+                ball2 = GC.b2
+            end
+            if ball2 then
                 local ray = cam:ScreenPointToRay(aim[1], aim[2], 0)
                 job[1], job[2], job[3], job[4], job[5] = cf, CFrame.lookAt(ray.Origin, ray.Origin + ray.Direction), false, nil, nil
                 job.n = 3
@@ -3644,6 +3687,10 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         logp("rehook: capture dropped -- taking a fresh one at the next safe moment (" .. capMethod() .. ")")
         return active
     end
+    function Parry.rehookSource()
+        Core.fn_failed, Util.gcFails = nil, 0
+        if Core.cap then Parry.rehook() end
+    end
     function Parry.gameSwing()
         if clock_() - Core.last_send_at < 0.5 then return end
         gateStart()
@@ -4115,6 +4162,14 @@ Gui.AIM:AddLabel("Previous curve"):AddKeyPicker("PrevCurveKey", {
 Gui.CAP = Gui.Tabs.Parry:AddLeftGroupbox("Capture", "key-round")
 Gui.CapLabel = Gui.CAP:AddLabel("Capture: off (turn on auto parry or spam)", true)
 Gui.CAP:AddLabel("Parry once yourself: the hook reads that real parry (the real hash only, never the game's decoys) and auto parry takes over. A notification says when it has it.", true)
+Gui.CAP:AddDropdown("ParrySource", {
+    Values = { "Game function", "Hook (forge)" }, Default = "Game function", Text = "Parry source",
+    Tooltip = "Game function: calls the game's own parry (PRY) with your aim and curve, nothing to capture or forge, so it keeps working when the game changes its packet. Hook (forge): the old way, reads one real parry and forges the rest (needs a capture). Switching takes effect on the next parry; Rehook drops the old capture.",
+    Callback = function(v)
+        S.parry_source = v
+        Parry.rehookSource()
+    end,
+})
 Gui.CAP:AddToggle("OneParryCapture", {
     Text = "One-parry capture", Default = true,
     Tooltip = "Catches your first parry every time: also hooks FireServer while there's no capture (the game sends half its parries that way). That path only takes the game's real hash. Off = namecall only, which can take a few parries.",

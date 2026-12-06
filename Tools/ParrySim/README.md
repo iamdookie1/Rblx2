@@ -47,6 +47,9 @@ Environment switches
   `SIM_ONLY=n` run only trial n, `SIM_LOG=1` the script's flight log, `SIM_DBG=1` debug events and
   holds, `SIM_EVAL=1` every auto parry evaluation, `SIM_WLOG=1` server events.
 - `SIM_S=key=value,...` override settings (`hp_preparry=false`, `dot_protect=false`, `preparry=true`, ...).
+- `SIM_PRY=1` uses the script's "Game function" parry source against a mocked game PRY / ParryFuncTiming /
+  UseBall2 (a call to PRY is a parry reaching the server). Without it the sim uses the "Hook (forge)" source with
+  an injected capture.
 - `SIM_KILL=8` the distance at which the ball kills (default 3.5). Real recordings show slow balls killing at
   about 8-9 studs.
 - `SIM_PINGBIAS=0.5` Data Ping reports half the real round trip; `SIM_BUF=0.22` a long render
