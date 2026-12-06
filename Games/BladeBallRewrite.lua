@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.7.5"
+local SCRIPT_VERSION = "rewrite-0.7.6"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -715,8 +715,25 @@ do
             exact and "exact (the sender's own clock read)" or "from the hook's clock read -- a second key is kept in case it was a tick off"))
     end
 
+    -- 6461+ packet: 9 args, a 64-hex signature, a counter, server time x100, a text payload ("d0.500;c...;F;"), the
+    -- window, a CFrame, a player -> position table, the aim {x, y} and false. The remote's name is a random hash that
+    -- differs per session, so it is recognised by this shape. The signature covers the payload and counter, so it
+    -- can't be replayed or forged from a capture: it is only noted here, and "Game function" makes the game sign it.
+    local function isSignedParry(self, a)
+        return typeof_(self) == 'Instance' and self.ClassName == 'RemoteEvent'
+            and type_(a[1]) == 'string' and #a[1] == 64 and not a[1]:find("%X")
+            and type_(a[2]) == 'number' and type_(a[3]) == 'number' and type_(a[4]) == 'string' and a[4]:find("^d[%d%.]+;c")
+            and typeof_(a[6]) == 'CFrame' and type_(a[7]) == 'table' and type_(a[8]) == 'table'
+    end
     local function inspect(entry)
         local self, a = entry[1], entry[3]
+        if isSignedParry(self, a) then
+            if Core.signed_remote ~= self.Name then
+                Core.signed_remote = self.Name
+                logp(("signed parry packet seen on %s (counter %s): it can't be replayed from a capture -- use the \"Game function\" parry source"):format(self.Name, tostring_(a[2])))
+            end
+            return false
+        end
         local a1, a2, a3, a4, a5 = a[1], a[2], a[3], a[4], a[5]
         local real, f1, f2 = Core.bac()
         if a1 == f1 or a1 == f2 or Core.known_fakes[a1] then return false end
