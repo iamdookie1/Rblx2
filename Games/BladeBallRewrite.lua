@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.7.0"
+local SCRIPT_VERSION = "rewrite-0.8.2"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -257,7 +257,7 @@ do
 
     local S = {
         autoparry = false, triggerbot = false, parry_mode = "Remote",
-        one_parry_capture = true, rescue_press = true, preparry = false, preparry_range = 30, hp_preparry = true, dot_protect = true,
+        one_parry_capture = true, parry_source = "Hook (forge)", rescue_press = true, preparry = false, preparry_range = 30, hp_preparry = true, dot_protect = true,
         fast_follow = false,
         accuracy = 50, accuracy_base = 50, smart_timing = false,
         random_accuracy = false, random_accuracy_amount = 10,
@@ -669,7 +669,13 @@ do
 
     local H = { fire = nil, nc = nil, want = false, until_t = 0 }
 
-    local function capMethod() return S.one_parry_capture and "Both" or "Namecall" end
+    -- "Game function": nothing is captured or forged, the game's own PRY function is called with the same
+    -- arguments its parry handler gives it (works whatever the packet looks like; the 6461 update rewrote PRY as a
+    -- VM and changed what the hook sees). Falls back to the hook if PRY can't be required three times in a row.
+    local function capMethod()
+        if S.parry_source == "Game function" and not Core.fn_failed then return "getgc" end
+        return S.one_parry_capture and "Both" or "Namecall"
+    end
 
     local function restoreNc(original)
         local ok = pcall_(function()
@@ -709,8 +715,52 @@ do
             exact and "exact (the sender's own clock read)" or "from the hook's clock read -- a second key is kept in case it was a tick off"))
     end
 
+    -- 6461+ packet: 9 args, a 64-hex signature, a counter, server time x100, a text payload ("d0.500;c...;F;"), the
+    -- window, a CFrame, a player -> position table, the aim {x, y} and false. The remote's name is a random hash that
+    -- differs per session, so it is recognised by this shape. The signature covers the payload and counter, so it
+    -- can't be replayed or forged from a capture: it is only noted here, and "Game function" makes the game sign it.
+    -- The argument order has already changed between servers/builds (sig, counter, time, payload, ... then counter,
+    -- token, payload, time, ...), so a parry packet is recognised by what its arguments ARE, not where they are:
+    -- the payload text ("d0.500;c...;F;"), a CFrame, a table of Vector3, an {x, y} table, numbers and other strings.
+    local function parryRoles(a)
+        local r, others = { tokens = {} }, 0
+        for i = 1, 12 do
+            local v = a[i]
+            if v == nil then break end
+            local t = typeof_(v)
+            if t == "string" then
+                if v:find("^d[%d%.]+;c") and v:find(";F;", 1, true) then r.payload = i else r.tokens[#r.tokens + 1] = i end
+            elseif t == "CFrame" then r.cf = i
+            elseif t == "table" then
+                if type_(v[1]) == "number" and type_(v[2]) == "number" and v[3] == nil then r.aim = i
+                else
+                    local _, x = next(v)
+                    if typeof_(x) == "Vector3" then r.targets = i end
+                end
+            elseif t == "number" then
+                if v > 1e9 then r.time = i
+                elseif v <= 10 and v % 1 ~= 0 and not r.window then r.window = i
+                else r.counter = i end
+            end
+        end
+        if r.payload and r.cf and r.targets and r.aim and r.time and r.counter then return r end
+        return nil
+    end
+    local function isSignedParry(self, a)
+        if typeof_(self) ~= 'Instance' then return false end
+        local okc, cls = pcall_(function() return self.ClassName end)
+        if not okc or (cls ~= "RemoteEvent" and cls ~= "UnreliableRemoteEvent") then return false end
+        return parryRoles(a) ~= nil
+    end
     local function inspect(entry)
         local self, a = entry[1], entry[3]
+        if isSignedParry(self, a) then
+            if Core.signed_remote ~= self.Name then
+                Core.signed_remote = self.Name
+                logp(("signed parry packet seen on %s: it can't be replayed from a capture -- use the \"Game function\" parry source"):format(self.Name))
+            end
+            return false
+        end
         local a1, a2, a3, a4, a5 = a[1], a[2], a[3], a[4], a[5]
         local real, f1, f2 = Core.bac()
         if a1 == f1 or a1 == f2 or Core.known_fakes[a1] then return false end
@@ -827,6 +877,275 @@ do
         return true
     end
 
+    -- Parry spy: records every remote the game fires for a few seconds (class, name, argument count and each
+    -- argument's type and value, strings also as hex) while you press Parry once yourself, and writes it to
+    -- BladeBall/parry_spy.txt. It is how the layout of a new parry packet is read when the hook stops matching.
+    local Spy = { on = false, rows = {} }
+    local function spyVal(v, depth)
+        local t = typeof_(v)
+        if t == "string" then
+            -- in full (parry packets carry a signature and a ~1300 character payload): raw text when printable,
+            -- hex of every byte when not
+            local full = v:sub(1, 4000)
+            if full:find("[^%w%p ]") then
+                local hex = {}
+                for i = 1, math.min(#full, 256) do hex[#hex + 1] = ("%02x"):format(byte_(full, i)) end
+                return ("string(%d) hex %s"):format(#v, table.concat(hex))
+            end
+            return ("string(%d) %s"):format(#v, full)
+        elseif t == "number" then return ("number %.17g"):format(v)
+        elseif t == "boolean" or t == "nil" then return t .. " " .. tostring_(v)
+        elseif t == "CFrame" then
+            return "CFrame " .. table.concat({ v:GetComponents() }, ",")
+        elseif t == "Vector3" then return ("Vector3(%.1f,%.1f,%.1f)"):format(v.X, v.Y, v.Z)
+        elseif t == "Vector2" then return ("Vector2(%.1f,%.1f)"):format(v.X, v.Y)
+        elseif t == "Instance" then return ("Instance %s %s"):format(v.ClassName, v.Name)
+        elseif t == "buffer" then
+            local n = buffer.len(v)
+            local hex = {}
+            for i = 0, math.min(n, 48) - 1 do hex[#hex + 1] = ("%02x"):format(buffer.readu8(v, i)) end
+            return ("buffer(%d) hex %s"):format(n, table.concat(hex))
+        elseif t == "table" then
+            if depth >= 2 then return "table" end
+            local parts, n = {}, 0
+            for k, x in pairs(v) do
+                n = n + 1
+                if n <= 40 then parts[#parts + 1] = ("[%s]=%s"):format(tostring_(k), spyVal(x, depth + 1)) end
+            end
+            return ("table(%d){%s}"):format(n, table.concat(parts, ", "))
+        end
+        return t .. " " .. tostring_(v)
+    end
+    local spyBox = { nc = nil, fires = {} }
+    local function spyRecord(self, ...)
+        if Spy.on and Parry.rpFeed then Parry.rpFeed(self, ...) end
+        if not Spy.on or #Spy.rows >= 150 then return end
+        local okc, cls = pcall_(function() return self.ClassName end)
+        if not okc or (cls ~= "RemoteEvent" and cls ~= "UnreliableRemoteEvent") then return end
+        local n = select_("#", ...)
+        local args = { ... }
+        -- the noise (analytics, ping, AFK) is skipped: a parry packet has 9 arguments and a camera frame
+        if n < 3 and not (self.Name:find("Block") or self.Name:find("Parry")) then return end
+        local row = { ("t+%.3f  server %.4f  %s  %s  %d args"):format(clock_() - Spy.t0, Workspace:GetServerTimeNow(), cls, self.Name, n) }
+        for i = 1, math.min(n, 12) do
+            local ok, txt = pcall_(spyVal, args[i], 0)
+            row[#row + 1] = ("    #%d %s"):format(i, ok and txt or "?")
+        end
+        local okS, cs = pcall_(function() return getcallingscript and getcallingscript() end)
+        if okS and cs then row[#row + 1] = "    from " .. tostring_(cs:GetFullName()) end
+        Spy.rows[#Spy.rows + 1] = table.concat(row, "\n")
+    end
+    function Parry.spyStart(seconds)
+        if Spy.on then return false end
+        Spy.on, Spy.rows, Spy.t0 = true, {}, clock_()
+        -- what the signature could be built from: ids, the old hash globals, the sword and match state
+        local head = { ("JobId %s  PlaceId %s  UserId %s  Name %s"):format(tostring_(game.JobId), tostring_(game.PlaceId), tostring_(LocalPlayer.UserId), me) }
+        pcall_(function()
+            local g = getrenv and getrenv()._G
+            if type_(g) == "table" then
+                local ks = {}
+                for k, v in pairs(g) do ks[#ks + 1] = tostring_(k) .. "=" .. (type_(v) == "string" and v:sub(1, 80) or type_(v)) end
+                head[#head + 1] = "_G: " .. table.concat(ks, ", ")
+            end
+        end)
+        pcall_(function()
+            local ats = {}
+            for k, v in pairs(LocalPlayer:GetAttributes()) do ats[#ats + 1] = tostring_(k) .. "=" .. tostring_(v) end
+            head[#head + 1] = "player attributes: " .. table.concat(ats, ", ")
+        end)
+        Spy.head = table.concat(head, "\n")
+        if hookmetamethod_ and getnamecallmethod_ then
+            local ok, old = pcall_(hookmetamethod_, game, "__namecall", newcclosure_(function(self, ...)
+                if Spy.on and getnamecallmethod_() == "FireServer" then spyRecord(self, ...) end
+                return spyBox.nc(self, ...)
+            end))
+            if ok and type_(old) == "function" then spyBox.nc = old end
+        end
+        spyBox.fires = {}
+        local seen = {}
+        local function hookClass(cls)
+            local inst
+            pcall_(function()
+                for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+                    if d.ClassName == cls then inst = d; break end
+                end
+            end)
+            local fn = inst and inst.FireServer
+            if type_(fn) ~= "function" or seen[fn] or not hookfunction_ then return end
+            seen[fn] = true
+            local ok, old = pcall_(hookfunction_, fn, newcclosure_(function(self, ...)
+                if Spy.on then spyRecord(self, ...) end
+                return spyBox.fires[fn](self, ...)
+            end))
+            if ok and type_(old) == "function" then spyBox.fires[fn] = old end
+            spyBox.hooked = spyBox.hooked or {}
+            spyBox.hooked[#spyBox.hooked + 1] = fn
+        end
+        hookClass("RemoteEvent")
+        hookClass("UnreliableRemoteEvent")
+        task.delay(seconds or 10, function() Parry.spyStop() end)
+        return true
+    end
+    function Parry.spyStop()
+        if not Spy.on then return end
+        Spy.on = false
+        if spyBox.nc then restoreNc(spyBox.nc); spyBox.nc = nil end
+        for _, fn in ipairs(spyBox.hooked or {}) do
+            local old = spyBox.fires[fn]
+            if old then pcall_(hookfunction_, fn, old) end
+        end
+        spyBox.hooked, spyBox.fires = nil, {}
+        local text = ("==== parry spy %s, %d remote calls\n%s\n%s\n"):format(SCRIPT_VERSION, #Spy.rows, Spy.head or "", table.concat(Spy.rows, "\n"))
+        pcall_(function()
+            if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
+            if writefile then writefile("BladeBall/parry_spy.txt", text) end
+        end)
+        pcall_(function() if setclipboard then setclipboard(text) end end)
+        logp(("parry spy: %d calls -> BladeBall/parry_spy.txt (and the clipboard)"):format(#Spy.rows))
+        if Parry.onSpyDone then pcall_(Parry.onSpyDone, #Spy.rows) end
+    end
+    -- Key hunt: the parry signature is a 64 character digest keyed by something the game holds. This collects every
+    -- string of 16-128 printable characters from the game's tables, upvalues and constants (functions from the
+    -- SwordsController scripts first) into BladeBall/key_hunt.txt, to be tried offline as keys against the packets a
+    -- parry spy recorded. Nothing is sent anywhere.
+    function Parry.keyHunt(done)
+        if Parry.hunting or type_(getgc) ~= "function" then return false end
+        Parry.hunting = true
+        task.spawn(function()
+            local seen, out, n = {}, {}, 0
+            local function add(v, where)
+                if type_(v) == "string" and #v >= 16 and #v <= 128 and not seen[v] and not v:find("[^%w%p ]") then
+                    seen[v] = true
+                    n = n + 1
+                    if n <= 40000 then out[#out + 1] = where .. "\t" .. v end
+                end
+            end
+            local okG, list = pcall_(getgc, true)
+            local getups = Util.rGetUps()
+            local gconst = (debug and debug.getconstants) or getconstants
+            if okG and type_(list) == "table" then
+                for i = 1, #list do
+                    local o = list[i]
+                    local t = type_(o)
+                    if t == "table" then
+                        pcall_(function()
+                            local c = 0
+                            for k, v in next, o do
+                                c = c + 1
+                                if c > 400 then break end
+                                add(v, "table"); add(k, "tablekey")
+                            end
+                        end)
+                    elseif t == "function" and type_(getups) == "function" then
+                        local okS, src = pcall_(debug.info, o, "s")
+                        local mine = okS and type_(src) == "string" and (src:find("SwordsController") or src:find("PRY"))
+                        if mine then
+                            pcall_(function() for _, v in pairs(getups(o)) do add(v, "upvalue") end end)
+                            if type_(gconst) == "function" then pcall_(function() for _, v in pairs(gconst(o)) do add(v, "const") end end) end
+                        end
+                    end
+                    if i % 400 == 0 then task.wait() end
+                end
+            end
+            local text = ("==== key hunt %s, %d strings\n%s\n"):format(SCRIPT_VERSION, #out, table.concat(out, "\n"))
+            pcall_(function()
+                if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
+                if writefile then writefile("BladeBall/key_hunt.txt", text) end
+            end)
+            Parry.hunting = false
+            logp(("key hunt: %d strings -> BladeBall/key_hunt.txt"):format(#out))
+            if done then pcall_(done, #out) end
+        end)
+        return true
+    end
+    -- Replay test: hooks once, keeps the signature (and the remote) of the game's own next parry, then unhooks.
+    -- Parry.replayFire() sends that same 64-hex signature again with every other argument rebuilt (counter + 1,
+    -- fresh server time x100, payload from the live camera, positions and mouse, the same window), to see what the
+    -- server does with a repeated signature.
+    local RP = { armed = false, remote = nil, sig = nil, counter = nil, names = nil, window = 0.5, sent = 0, nc = nil, fires = {} }
+    local function rpFinish(remote, a, roles)
+        RP.remote, RP.args, RP.roles, RP.armed = remote, a, roles, false
+        RP.counter = a[roles.counter]
+        RP.window = roles.window and a[roles.window] or 0.5
+        RP.sig = a[roles.tokens[1] or 0]
+        task.defer(function() Parry.spyStop() end)
+        local kept = {}
+        for _, i in ipairs(roles.tokens) do kept[#kept + 1] = ("arg %d (%d chars)"):format(i, #a[i]) end
+        logp(("replay test: kept %s from %s; counter is arg %d, time arg %d, payload arg %d, cframe %d, targets %d, aim %d"):format(
+            table.concat(kept, ", "), remote.Name, roles.counter, roles.time, roles.payload, roles.cf, roles.targets, roles.aim))
+        if Parry.onReplayCaught then pcall_(Parry.onReplayCaught, table.concat(kept, ", ")) end
+    end
+    local function rpSee(self, ...)
+        if not RP.armed then return end
+        RP.total = (RP.total or 0) + 1
+        local n = select_("#", ...)
+        if n < 6 then return end
+        local a = { ... }
+        local roles = isSignedParry(self, a) and parryRoles(a)
+        if roles then
+            RP.armed = false
+            local copy = {}
+            for i = 1, n do copy[i] = a[i] end
+            task.defer(rpFinish, self, copy, roles)
+        elseif (RP.seen or 0) < 8 then
+            RP.seen = (RP.seen or 0) + 1
+            pcall_(function() logp(("replay test: saw %s with %d args, first is %s -- not the parry packet"):format(tostring_(self.Name), n, typeof_(a[1]))) end)
+        end
+    end
+    -- uses the parry spy's own hooks (the ones that recorded the packet): the spy records for 20s and every call it
+    -- sees is also offered to rpSee, which keeps the first signed parry packet.
+    function Parry.replayArm()
+        if RP.armed or Spy.on then return false end
+        RP.armed, RP.seen, RP.total = true, 0, 0
+        Parry.rpFeed = rpSee
+        if not Parry.spyStart(20) then RP.armed = false; return false end
+        task.delay(20.5, function()
+            if RP.armed then
+                RP.armed = false
+                logp(("replay test: gave up after 20s, saw %d FireServer calls (%d rows in the spy), none was the parry packet"):format(RP.total or 0, #Spy.rows))
+                if Parry.onReplayCaught then pcall_(Parry.onReplayCaught, nil, 0, RP.total or 0) end
+            end
+        end)
+        return true
+    end
+    function Parry.replayFire()
+        if not RP.args or not RP.remote then return false, "no signature kept yet" end
+        local cam = Workspace.CurrentCamera
+        if not cam then return false, "no camera" end
+        local cf, mouse = cam.CFrame, UserInputService:GetMouseLocation()
+        local pos, look, up = cf.Position, cf.LookVector, cf.UpVector
+        -- the game builds this table from workspace.Alive: every character with a HumanoidRootPart, keyed by name,
+        -- value = camera:WorldToScreenPoint(root.Position) (x, y on screen, z = depth), NOT a world position
+        local tbl, parts = {}, {}
+        local alive = Workspace:FindFirstChild("Alive")
+        for _, ch in ipairs(alive and alive:GetChildren() or {}) do
+            local root = ch:FindFirstChild("HumanoidRootPart")
+            if root then
+                local p = cam:WorldToScreenPoint(root.Position)
+                tbl[ch.Name] = p
+                parts[#parts + 1] = ("s%d:%s=v%.2f,%.2f,%.2f,"):format(#ch.Name, ch.Name, p.X, p.Y, p.Z)
+            end
+        end
+        local lit = UserInputService:GetLastInputType()
+        if not (lit == Enum.UserInputType.MouseButton1 or lit == Enum.UserInputType.MouseButton2 or lit == Enum.UserInputType.Keyboard) then
+            mouse = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+        end
+        local payload = ("d%.3f;c%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f;{%s};{d1.000=d%.3f,d2.000=d%.3f,};F;"):format(
+            RP.window, pos.X, pos.Y, pos.Z, look.X, look.Y, look.Z, up.X, up.Y, up.Z, table.concat(parts), mouse.X, mouse.Y)
+        RP.counter = RP.counter + 1
+        RP.sent = RP.sent + 1
+        local R, args = RP.roles, {}
+        for i, v in pairs(RP.args) do args[i] = v end
+        args[R.counter] = RP.counter
+        args[R.time] = floor_(Workspace:GetServerTimeNow() * 100)
+        args[R.payload] = payload
+        args[R.cf] = cf
+        args[R.targets] = tbl
+        args[R.aim] = { mouse.X, mouse.Y }
+        RP.remote:FireServer(table.unpack(args, 1, #RP.args))
+        logp(("replay test: sent #%d, counter %d, same token(s) %s..."):format(RP.sent, RP.counter, tostring_(RP.sig):sub(1, 8)))
+        return true
+    end
     function Parry.hookState()
         if H.fire or H.nc then return "UP right now (capturing)" end
         return "down"
@@ -1032,6 +1351,38 @@ do
         end
         return hasCS and hasBase and hasAC
     end
+    -- The game binds its parry to UserInputService.InputBegan: that connection's function holds the handler (the
+    -- same one a key press runs, sword/animation/ParryFuncTiming/BlockPressInput and all) as an upvalue.
+    function Util.findHandlerConn()
+        local getups = Util.rGetUps()
+        if type(getconnections) ~= "function" or type(getups) ~= "function" then return nil end
+        local ok, conns = pcall(getconnections, UserInputService.InputBegan)
+        if not ok or type(conns) ~= "table" then return nil end
+        for _, c in pairs(conns) do
+            local okF, f = pcall(function() return c.Function end)
+            if okF and type(f) == "function" and GC.is_lua(f) then
+                local okU, ups = pcall(getups, f)
+                if okU and type(ups) == "table" then
+                    for _, v in pairs(ups) do
+                        if type(v) == "function" and Util.isHandler(v) then return v end
+                    end
+                end
+            end
+        end
+        return nil
+    end
+    function Util.callablePry()
+        local pry = Util.findPry()
+        if not pry then return nil end
+        local ok, m = pcall(require, pry)
+        if not ok then return nil end
+        if type(m) == "function" then return m end
+        if type(m) == "table" then
+            local mt = getrawmetatable and getrawmetatable(m)
+            if mt and type(rawget(mt, "__call")) == "function" then return function(...) return m(...) end end
+        end
+        return nil
+    end
     Util.gcScan = { handler = nil, started = false, done = false }
     function Util.gcStart()
         if Util.gcScan.started then return end
@@ -1071,26 +1422,58 @@ do
             return true
         end
         if clock_() - Util.gcFailAt < 1 then return false end
-        local mode = getgenv().GcSender or "handler"
+        local src = S.parry_source
+        local mode = getgenv().GcSender or (src == "Game PRY only" and "pry") or "handler"
         local fn, kind
         if mode == "pry" then
-            local pry = Util.findPry()
-            if pry then local ok, m = pcall(require, pry); if ok and type(m) == "function" then fn, kind = m, "pry" end end
+            fn = Util.callablePry()
+            if fn then kind = "pry" end
         else
-            if type(Util.gcScan.handler) == "function" then fn, kind = Util.gcScan.handler, "handler"
+            fn = (type(Util.gcScan.handler) == "function" and Util.gcScan.handler) or Util.findHandlerConn()
+            if fn then Util.gcScan.handler, kind = fn, "handler"
             else
                 Util.gcStart()
                 if not Util.gcScan.done then return false end
-                fn = Util.gcScan.handler; if type(fn) == "function" then kind = "handler" end
+                fn = Util.gcScan.handler
+                if type(fn) == "function" then kind = "handler"
+                elseif src ~= "Game handler only" then
+                    fn = Util.callablePry()
+                    if fn then kind = "pry" end
+                end
             end
         end
-        if type(fn) ~= "function" then Util.gcFailAt = clock_(); GC.log("getgc: parry function not found (mode=" .. mode .. ")"); return false end
+        if type(fn) ~= "function" then
+            Util.gcFailAt = clock_()
+            Util.gcFails = (Util.gcFails or 0) + 1
+            GC.log("game function: neither the parry handler nor PRY found (mode=" .. mode .. ")")
+            if Util.gcFails >= 3 and src ~= "Hook (forge)" then
+                Core.fn_failed = true
+                logp("game function: not found 3 times -- using the capture hook instead")
+            end
+            return false
+        end
         local chunk
         if getgenv().GcChunk ~= false then pcall(function() chunk = debug.info(fn, "s") end) end
         local job = { n = 0 }
+        -- the game wraps its PRY call in ParryFuncTiming Begin/Finish (it reports how long the call took, and
+        -- whether it stayed in one frame): do the same so the report looks like a normal press
+        local tm
+        pcall(function()
+            local sc = ReplicatedStorage:FindFirstChild("Controllers")
+            sc = sc and sc:FindFirstChild("SwordsController")
+            local m = sc and sc:FindFirstChild("ParryFuncTiming")
+            if m then tm = require(m) end
+        end)
+        -- the handler does its own Begin/Finish; only a bare PRY call needs wrapping
+        if kind ~= "pry" or type(tm) ~= "table" or type(tm.Begin) ~= "function" or type(tm.Finish) ~= "function" then tm = nil end
         local disp = Util.mkBody([[
-local job, fn = ...
-return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
+local job, fn, tm, pcall_, unpack_ = ...
+return function()
+    local a, b
+    if tm then local ok, x, y = pcall_(tm.Begin, tm); if ok then a, b = x, y end end
+    fn(unpack_(job, 1, job.n))
+    if tm and a then pcall_(tm.Finish, tm, a, b) end
+end]], chunk, job, fn, tm, pcall, table.unpack)
         if type(disp) ~= "function" then Util.gcFailAt = clock_(); GC.log("getgc: could not build a clean dispatcher (no loadstring?)"); return false end
         GC.fn, GC.kind, GC.job, GC.dispatcher = fn, kind, job, disp
         Core.cap = { gc = true }
@@ -1117,7 +1500,20 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
             if name and mode ~= "Cursor" then local sp = points[name]; if sp then aim = { sp.X, sp.Y } end end
             local cf, look = cam.CFrame, curveLookC(cam)
             if look then local o = cf.Position; cf = CFrame.lookAt(o, o + look) end
-            if getgenv().GcBall2 then
+            local ball2 = getgenv().GcBall2
+            if ball2 == nil then
+                -- the game's own switch (Shared.UseBall2): the short (camera, aim ray, flag) call or the long one
+                local now = clock_()
+                if now - (GC.b2_at or -10) > 5 then
+                    GC.b2_at = now
+                    pcall(function()
+                        local m = require(ReplicatedStorage.Shared.UseBall2)
+                        GC.b2 = type(m) == "function" and m() == true or false
+                    end)
+                end
+                ball2 = GC.b2
+            end
+            if ball2 then
                 local ray = cam:ScreenPointToRay(aim[1], aim[2], 0)
                 job[1], job[2], job[3], job[4], job[5] = cf, CFrame.lookAt(ray.Origin, ray.Origin + ray.Direction), false, nil, nil
                 job.n = 3
@@ -1126,7 +1522,15 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
                 job.n = 5
             end
         end
+        local cam0, saved
+        if GC.kind == "handler" then
+            -- the handler reads the camera CFrame as it runs: the curve mode turns it for that instant
+            local cam = Workspace.CurrentCamera
+            local look = cam and curveLookC(cam)
+            if look then saved = cam.CFrame; cam0 = cam; cam.CFrame = CFrame.lookAt(saved.Position, saved.Position + look) end
+        end
         task.spawn(GC.dispatcher)
+        if cam0 then cam0.CFrame = saved end
         if not spam then Core.pending = clock_() + (parryWin() or 0.5) + math.max(pingMs(), 1) / 1000 + 0.25 end
         return "sent"
     end
@@ -2239,7 +2643,7 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
             Core.await = { t = tSend, ball = ball, st = st, cap = Core.cap, spam_at = Core.last_spam_at,
                 gap = tSend - (Core.last_single_at or -math.huge) }
             Core.last_single_at = tSend
-            Anim.block()
+            if not (Core.cap and Core.cap.gc and GC.kind == "handler") then Anim.block() end
         end
         Core.last_parry = { t = now, via = via, info = info }
         if Rec.on then Rec.fire(ball, via, how, info) end
@@ -3644,6 +4048,12 @@ return function() fn(table.unpack(job, 1, job.n)) end]], chunk, job, fn)
         logp("rehook: capture dropped -- taking a fresh one at the next safe moment (" .. capMethod() .. ")")
         return active
     end
+    function Parry.rehookSource()
+        Core.fn_failed, Util.gcFails = nil, 0
+        GC.dispatcher, GC.fn, GC.kind = nil, nil, nil
+        if Core.cap and Core.cap.gc then Core.cap = nil end
+        if Core.cap then Parry.rehook() end
+    end
     function Parry.gameSwing()
         if clock_() - Core.last_send_at < 0.5 then return end
         gateStart()
@@ -4115,11 +4525,45 @@ Gui.AIM:AddLabel("Previous curve"):AddKeyPicker("PrevCurveKey", {
 Gui.CAP = Gui.Tabs.Parry:AddLeftGroupbox("Capture", "key-round")
 Gui.CapLabel = Gui.CAP:AddLabel("Capture: off (turn on auto parry or spam)", true)
 Gui.CAP:AddLabel("Parry once yourself: the hook reads that real parry (the real hash only, never the game's decoys) and auto parry takes over. A notification says when it has it.", true)
+Gui.CAP:AddDropdown("ParrySource", {
+    Values = { "Hook (forge)", "Game function", "Game handler only", "Game PRY only" }, Default = "Hook (forge)", Text = "Parry source",
+    Tooltip = "Game function: runs the game's own parry, found by itself: first its key-press handler (exactly what pressing your Parry key runs: animation, timing report and input report included), then PRY. Nothing is captured or forged, so it survives the game changing its packet. The handler uses your camera and cursor for aim; the curve mode still applies. Hook (forge): the old way, reads one real parry and forges the rest. Switching takes effect on the next parry.",
+    Callback = function(v)
+        S.parry_source = v
+        Parry.rehookSource()
+    end,
+})
 Gui.CAP:AddToggle("OneParryCapture", {
     Text = "One-parry capture", Default = true,
     Tooltip = "Catches your first parry every time: also hooks FireServer while there's no capture (the game sends half its parries that way). That path only takes the game's real hash. Off = namecall only, which can take a few parries.",
     Callback = function(v) S.one_parry_capture = v end,
 })
+Gui.CAP:AddButton({ Text = "Spy on the parry packet (10s)", Tooltip = "Press this, then parry 3-5 times yourself within 10 seconds (in a match, with players around). It records every remote the game fires (name, class, each argument's type and value) to BladeBall/parry_spy.txt and the clipboard: send me that file when the hook stops catching parries.",
+    Func = function()
+        if Parry.spyStart(10) then Notify("Parry spy", "Recording for 10s: parry 3-5 times yourself now.", 4)
+        else Notify("Parry spy", "Already recording.", 2) end
+    end })
+Parry.onSpyDone = function(n) Notify("Parry spy", ("Done: %d remote calls saved to BladeBall/parry_spy.txt and copied."):format(n), 6) end
+Gui.CAP:AddButton({ Text = "Replay test: keep next parry's signature", Tooltip = "Hooks once and keeps the signature of the next parry the game sends (press Parry yourself once), then unhooks.",
+    Func = function()
+        if Parry.replayArm() then Notify("Replay test", "Armed: parry once yourself now.", 4)
+        else Notify("Replay test", "Already armed, or no hook available.", 3) end
+    end })
+Parry.onReplayCaught = function(sig, hooked, total)
+    if sig then Notify("Replay test", "Signature kept (" .. sig:sub(1, 8) .. "...). Use 'Replay test: fire'.", 5)
+    else Notify("Replay test", ("Gave up: %d hooks up, saw %d FireServer calls, none was the parry."):format(hooked or 0, total or 0), 8) end
+end
+Gui.CAP:AddButton({ Text = "Replay test: fire (same signature)", Tooltip = "Sends the kept signature again with the counter +1, fresh server time, and a payload rebuilt from your camera, the players and your mouse. Watch whether the ball is parried.",
+    Func = function()
+        local ok, err = Parry.replayFire()
+        Notify("Replay test", ok and "Sent." or ("Not sent: " .. tostring(err)), 3)
+    end })
+Gui.CAP:AddButton({ Text = "Key hunt (collect strings)", Tooltip = "Saves every string of 16-128 printable characters it can find in the game's memory to BladeBall/key_hunt.txt (can be a few MB, takes a few seconds). Used offline to test which one keys the parry signature. Run it once in a match, then send the file with a parry spy recording.",
+    Func = function()
+        if Parry.keyHunt(function(n) Notify("Key hunt", ("Done: %d strings saved to BladeBall/key_hunt.txt"):format(n), 6) end) then
+            Notify("Key hunt", "Collecting, a few seconds...", 3)
+        else Notify("Key hunt", "Already running, or getgc isn't available.", 3) end
+    end })
 Gui.CAP:AddToggle("RescuePress", {
     Text = "Rescue press", Default = true,
     Tooltip = "When the server doesn't answer a remote parry (a bad capture: the swing plays, nothing is parried), that ball is parried with a real F press instead, and a dropped capture is retaken on that press.",

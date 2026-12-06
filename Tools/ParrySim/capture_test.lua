@@ -48,7 +48,7 @@ for trial = 1, trials do
     end
     w.scenario = { choose_target = function() return nil end, choose_curve = function() return "straight" end,
         next_speed = function(_, s) return s end }
-    w:load_script(chunk, { mode = "Remote", inject_cap = false })
+    w:load_script(chunk, { mode = "Remote", inject_cap = false, S = { parry_source = "Hook (forge)" } })
     w:run(0.2)
     local core = w.sim.Parry.__Core
     if not nc_hook then error("the script did not install its namecall hook") end

@@ -814,6 +814,63 @@ function World:load_script(chunk, opts)
     local S = P.S
     S.parry_mode = opts.mode or "Remote"
     for k, v in pairs(opts.S or {}) do S[k] = v end
+    if opts.pry_mock then
+        -- the game's own parry function: ReplicatedStorage.Controllers.SwordsController.PRY (+ ParryFuncTiming,
+        -- Shared.UseBall2), required by the script's "Game function" source. A call is a parry reaching the server.
+        local RS = self.game:GetService("ReplicatedStorage")
+        local function mk(parent, name, class)
+            local i = M.inst(class, name)
+            i.Parent = parent
+            return i
+        end
+        local sc = mk(mk(RS, "Controllers", "Folder"), "SwordsController", "Folder")
+        local pry, ptm = mk(sc, "PRY", "ModuleScript"), mk(sc, "ParryFuncTiming", "ModuleScript")
+        local ub = mk(mk(RS, "Shared", "Folder"), "UseBall2", "ModuleScript")
+        local world = self
+        local mods = {
+            [pry] = function(...)
+                world.pry_calls = (world.pry_calls or 0) + 1
+                world.pry_args = select("#", ...)
+                world.out[#world.out + 1] = { kind = "remote" }
+            end,
+            [ptm] = { Begin = function() return os.clock(), 0 end, Finish = function() world.pry_timing = (world.pry_timing or 0) + 1 end },
+            [ub] = function() return false end,
+        }
+        env.require = function(i)
+            if mods[i] ~= nil then return mods[i] end
+            error("no such module")
+        end
+        if opts.handler_mock then
+            -- the game's key-press handler, reachable the way the script looks for it: an InputBegan connection whose
+            -- function holds it as an upvalue, recognised by its constants. PRY goes away so only this can work.
+            local handler = function()
+                world.handler_calls = (world.handler_calls or 0) + 1
+                world.out[#world.out + 1] = { kind = "remote" }
+                return true
+            end
+            local conn_fn = (function() local h = handler; return function() return h end end)()
+            local dbg = setmetatable({
+                getupvalues = function(f)
+                    local out, i = {}, 1
+                    while true do
+                        local n, v = debug.getupvalue(f, i)
+                        if not n then break end
+                        out[i] = v
+                        i = i + 1
+                    end
+                    return out
+                end,
+                getconstants = function(f)
+                    if f == handler then return { "CharacterSword", "Base Sword", "Single", "AnimationCollection" } end
+                    return {}
+                end,
+                info = function(f, what) if what == "s" then return "ReplicatedStorage.Controllers.SwordsController" end return nil end,
+            }, { __index = debug })
+            env.debug = dbg
+            env.getconnections = function() return { { Function = conn_fn } } end
+            mods[pry] = nil
+        end
+    end
     if opts.after_load then opts.after_load(sim, self) end
     if opts.triggerbot then S.triggerbot = true; sim.Engine.want("triggerbot", true) end
     if opts.autoparry ~= false then S.autoparry = true; sim.Engine.want("autoparry", true) end
