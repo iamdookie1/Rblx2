@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.7.4"
+local SCRIPT_VERSION = "rewrite-0.7.5"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -958,6 +958,60 @@ do
         pcall_(function() if setclipboard then setclipboard(text) end end)
         logp(("parry spy: %d calls -> BladeBall/parry_spy.txt (and the clipboard)"):format(#Spy.rows))
         if Parry.onSpyDone then pcall_(Parry.onSpyDone, #Spy.rows) end
+    end
+    -- Key hunt: the parry signature is a 64 character digest keyed by something the game holds. This collects every
+    -- string of 16-128 printable characters from the game's tables, upvalues and constants (functions from the
+    -- SwordsController scripts first) into BladeBall/key_hunt.txt, to be tried offline as keys against the packets a
+    -- parry spy recorded. Nothing is sent anywhere.
+    function Parry.keyHunt(done)
+        if Parry.hunting or type_(getgc) ~= "function" then return false end
+        Parry.hunting = true
+        task.spawn(function()
+            local seen, out, n = {}, {}, 0
+            local function add(v, where)
+                if type_(v) == "string" and #v >= 16 and #v <= 128 and not seen[v] and not v:find("[^%w%p ]") then
+                    seen[v] = true
+                    n = n + 1
+                    if n <= 40000 then out[#out + 1] = where .. "\t" .. v end
+                end
+            end
+            local okG, list = pcall_(getgc, true)
+            local getups = Util.rGetUps()
+            local gconst = (debug and debug.getconstants) or getconstants
+            if okG and type_(list) == "table" then
+                for i = 1, #list do
+                    local o = list[i]
+                    local t = type_(o)
+                    if t == "table" then
+                        pcall_(function()
+                            local c = 0
+                            for k, v in next, o do
+                                c = c + 1
+                                if c > 400 then break end
+                                add(v, "table"); add(k, "tablekey")
+                            end
+                        end)
+                    elseif t == "function" and type_(getups) == "function" then
+                        local okS, src = pcall_(debug.info, o, "s")
+                        local mine = okS and type_(src) == "string" and (src:find("SwordsController") or src:find("PRY"))
+                        if mine then
+                            pcall_(function() for _, v in pairs(getups(o)) do add(v, "upvalue") end end)
+                            if type_(gconst) == "function" then pcall_(function() for _, v in pairs(gconst(o)) do add(v, "const") end end) end
+                        end
+                    end
+                    if i % 400 == 0 then task.wait() end
+                end
+            end
+            local text = ("==== key hunt %s, %d strings\n%s\n"):format(SCRIPT_VERSION, #out, table.concat(out, "\n"))
+            pcall_(function()
+                if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
+                if writefile then writefile("BladeBall/key_hunt.txt", text) end
+            end)
+            Parry.hunting = false
+            logp(("key hunt: %d strings -> BladeBall/key_hunt.txt"):format(#out))
+            if done then pcall_(done, #out) end
+        end)
+        return true
     end
     function Parry.hookState()
         if H.fire or H.nc then return "UP right now (capturing)" end
@@ -4357,6 +4411,12 @@ Gui.CAP:AddButton({ Text = "Spy on the parry packet (10s)", Tooltip = "Press thi
         else Notify("Parry spy", "Already recording.", 2) end
     end })
 Parry.onSpyDone = function(n) Notify("Parry spy", ("Done: %d remote calls saved to BladeBall/parry_spy.txt and copied."):format(n), 6) end
+Gui.CAP:AddButton({ Text = "Key hunt (collect strings)", Tooltip = "Saves every string of 16-128 printable characters it can find in the game's memory to BladeBall/key_hunt.txt (can be a few MB, takes a few seconds). Used offline to test which one keys the parry signature. Run it once in a match, then send the file with a parry spy recording.",
+    Func = function()
+        if Parry.keyHunt(function(n) Notify("Key hunt", ("Done: %d strings saved to BladeBall/key_hunt.txt"):format(n), 6) end) then
+            Notify("Key hunt", "Collecting, a few seconds...", 3)
+        else Notify("Key hunt", "Already running, or getgc isn't available.", 3) end
+    end })
 Gui.CAP:AddToggle("RescuePress", {
     Text = "Rescue press", Default = true,
     Tooltip = "When the server doesn't answer a remote parry (a bad capture: the swing plays, nothing is parried), that ball is parried with a real F press instead, and a dropped capture is retaken on that press.",
