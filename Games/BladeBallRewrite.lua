@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.7.1"
+local SCRIPT_VERSION = "rewrite-0.7.2"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1038,6 +1038,38 @@ do
         end
         return hasCS and hasBase and hasAC
     end
+    -- The game binds its parry to UserInputService.InputBegan: that connection's function holds the handler (the
+    -- same one a key press runs, sword/animation/ParryFuncTiming/BlockPressInput and all) as an upvalue.
+    function Util.findHandlerConn()
+        local getups = Util.rGetUps()
+        if type(getconnections) ~= "function" or type(getups) ~= "function" then return nil end
+        local ok, conns = pcall(getconnections, UserInputService.InputBegan)
+        if not ok or type(conns) ~= "table" then return nil end
+        for _, c in pairs(conns) do
+            local okF, f = pcall(function() return c.Function end)
+            if okF and type(f) == "function" and GC.is_lua(f) then
+                local okU, ups = pcall(getups, f)
+                if okU and type(ups) == "table" then
+                    for _, v in pairs(ups) do
+                        if type(v) == "function" and Util.isHandler(v) then return v end
+                    end
+                end
+            end
+        end
+        return nil
+    end
+    function Util.callablePry()
+        local pry = Util.findPry()
+        if not pry then return nil end
+        local ok, m = pcall(require, pry)
+        if not ok then return nil end
+        if type(m) == "function" then return m end
+        if type(m) == "table" then
+            local mt = getrawmetatable and getrawmetatable(m)
+            if mt and type(rawget(mt, "__call")) == "function" then return function(...) return m(...) end end
+        end
+        return nil
+    end
     Util.gcScan = { handler = nil, started = false, done = false }
     function Util.gcStart()
         if Util.gcScan.started then return end
@@ -1077,26 +1109,33 @@ do
             return true
         end
         if clock_() - Util.gcFailAt < 1 then return false end
-        local mode = getgenv().GcSender or "pry"
+        local src = S.parry_source
+        local mode = getgenv().GcSender or (src == "Game PRY only" and "pry") or "handler"
         local fn, kind
         if mode == "pry" then
-            local pry = Util.findPry()
-            if pry then local ok, m = pcall(require, pry); if ok and type(m) == "function" then fn, kind = m, "pry" end end
+            fn = Util.callablePry()
+            if fn then kind = "pry" end
         else
-            if type(Util.gcScan.handler) == "function" then fn, kind = Util.gcScan.handler, "handler"
+            fn = (type(Util.gcScan.handler) == "function" and Util.gcScan.handler) or Util.findHandlerConn()
+            if fn then Util.gcScan.handler, kind = fn, "handler"
             else
                 Util.gcStart()
                 if not Util.gcScan.done then return false end
-                fn = Util.gcScan.handler; if type(fn) == "function" then kind = "handler" end
+                fn = Util.gcScan.handler
+                if type(fn) == "function" then kind = "handler"
+                elseif src ~= "Game handler only" then
+                    fn = Util.callablePry()
+                    if fn then kind = "pry" end
+                end
             end
         end
         if type(fn) ~= "function" then
             Util.gcFailAt = clock_()
             Util.gcFails = (Util.gcFails or 0) + 1
-            GC.log("getgc: parry function not found (mode=" .. mode .. ")")
-            if Util.gcFails >= 3 and S.parry_source == "Game function" then
+            GC.log("game function: neither the parry handler nor PRY found (mode=" .. mode .. ")")
+            if Util.gcFails >= 3 and src ~= "Hook (forge)" then
                 Core.fn_failed = true
-                logp("game function: PRY couldn't be required 3 times -- using the capture hook instead")
+                logp("game function: not found 3 times -- using the capture hook instead")
             end
             return false
         end
@@ -1112,7 +1151,8 @@ do
             local m = sc and sc:FindFirstChild("ParryFuncTiming")
             if m then tm = require(m) end
         end)
-        if type(tm) ~= "table" or type(tm.Begin) ~= "function" or type(tm.Finish) ~= "function" then tm = nil end
+        -- the handler does its own Begin/Finish; only a bare PRY call needs wrapping
+        if kind ~= "pry" or type(tm) ~= "table" or type(tm.Begin) ~= "function" or type(tm.Finish) ~= "function" then tm = nil end
         local disp = Util.mkBody([[
 local job, fn, tm, pcall_, unpack_ = ...
 return function()
@@ -1169,7 +1209,15 @@ end]], chunk, job, fn, tm, pcall, table.unpack)
                 job.n = 5
             end
         end
+        local cam0, saved
+        if GC.kind == "handler" then
+            -- the handler reads the camera CFrame as it runs: the curve mode turns it for that instant
+            local cam = Workspace.CurrentCamera
+            local look = cam and curveLookC(cam)
+            if look then saved = cam.CFrame; cam0 = cam; cam.CFrame = CFrame.lookAt(saved.Position, saved.Position + look) end
+        end
         task.spawn(GC.dispatcher)
+        if cam0 then cam0.CFrame = saved end
         if not spam then Core.pending = clock_() + (parryWin() or 0.5) + math.max(pingMs(), 1) / 1000 + 0.25 end
         return "sent"
     end
@@ -2282,7 +2330,7 @@ end]], chunk, job, fn, tm, pcall, table.unpack)
             Core.await = { t = tSend, ball = ball, st = st, cap = Core.cap, spam_at = Core.last_spam_at,
                 gap = tSend - (Core.last_single_at or -math.huge) }
             Core.last_single_at = tSend
-            Anim.block()
+            if not (Core.cap and Core.cap.gc and GC.kind == "handler") then Anim.block() end
         end
         Core.last_parry = { t = now, via = via, info = info }
         if Rec.on then Rec.fire(ball, via, how, info) end
@@ -3689,6 +3737,8 @@ end]], chunk, job, fn, tm, pcall, table.unpack)
     end
     function Parry.rehookSource()
         Core.fn_failed, Util.gcFails = nil, 0
+        GC.dispatcher, GC.fn, GC.kind = nil, nil, nil
+        if Core.cap and Core.cap.gc then Core.cap = nil end
         if Core.cap then Parry.rehook() end
     end
     function Parry.gameSwing()
@@ -4163,8 +4213,8 @@ Gui.CAP = Gui.Tabs.Parry:AddLeftGroupbox("Capture", "key-round")
 Gui.CapLabel = Gui.CAP:AddLabel("Capture: off (turn on auto parry or spam)", true)
 Gui.CAP:AddLabel("Parry once yourself: the hook reads that real parry (the real hash only, never the game's decoys) and auto parry takes over. A notification says when it has it.", true)
 Gui.CAP:AddDropdown("ParrySource", {
-    Values = { "Game function", "Hook (forge)" }, Default = "Game function", Text = "Parry source",
-    Tooltip = "Game function: calls the game's own parry (PRY) with your aim and curve, nothing to capture or forge, so it keeps working when the game changes its packet. Hook (forge): the old way, reads one real parry and forges the rest (needs a capture). Switching takes effect on the next parry; Rehook drops the old capture.",
+    Values = { "Game function", "Game handler only", "Game PRY only", "Hook (forge)" }, Default = "Game function", Text = "Parry source",
+    Tooltip = "Game function: runs the game's own parry, found by itself: first its key-press handler (exactly what pressing your Parry key runs: animation, timing report and input report included), then PRY. Nothing is captured or forged, so it survives the game changing its packet. The handler uses your camera and cursor for aim; the curve mode still applies. Hook (forge): the old way, reads one real parry and forges the rest. Switching takes effect on the next parry.",
     Callback = function(v)
         S.parry_source = v
         Parry.rehookSource()

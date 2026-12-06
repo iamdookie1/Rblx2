@@ -840,6 +840,36 @@ function World:load_script(chunk, opts)
             if mods[i] ~= nil then return mods[i] end
             error("no such module")
         end
+        if opts.handler_mock then
+            -- the game's key-press handler, reachable the way the script looks for it: an InputBegan connection whose
+            -- function holds it as an upvalue, recognised by its constants. PRY goes away so only this can work.
+            local handler = function()
+                world.handler_calls = (world.handler_calls or 0) + 1
+                world.out[#world.out + 1] = { kind = "remote" }
+                return true
+            end
+            local conn_fn = (function() local h = handler; return function() return h end end)()
+            local dbg = setmetatable({
+                getupvalues = function(f)
+                    local out, i = {}, 1
+                    while true do
+                        local n, v = debug.getupvalue(f, i)
+                        if not n then break end
+                        out[i] = v
+                        i = i + 1
+                    end
+                    return out
+                end,
+                getconstants = function(f)
+                    if f == handler then return { "CharacterSword", "Base Sword", "Single", "AnimationCollection" } end
+                    return {}
+                end,
+                info = function(f, what) if what == "s" then return "ReplicatedStorage.Controllers.SwordsController" end return nil end,
+            }, { __index = debug })
+            env.debug = dbg
+            env.getconnections = function() return { { Function = conn_fn } } end
+            mods[pry] = nil
+        end
     end
     if opts.after_load then opts.after_load(sim, self) end
     if opts.triggerbot then S.triggerbot = true; sim.Engine.want("triggerbot", true) end

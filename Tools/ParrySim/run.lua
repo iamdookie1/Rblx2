@@ -39,6 +39,7 @@ local opts = VARIANTS[variant] or error("unknown variant " .. variant)
 opts.S = opts.S or {}
 if os.getenv("SIM_PRY") then
     opts.pry_mock, opts.inject_cap = true, false
+    opts.handler_mock = os.getenv("SIM_PRY") == "2"
     opts.S.parry_source = "Game function"
 else
     opts.S.parry_source = "Hook (forge)"
