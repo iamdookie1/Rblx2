@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.1"
+local SCRIPT_VERSION = "rewrite-0.8.2"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -719,18 +719,45 @@ do
     -- window, a CFrame, a player -> position table, the aim {x, y} and false. The remote's name is a random hash that
     -- differs per session, so it is recognised by this shape. The signature covers the payload and counter, so it
     -- can't be replayed or forged from a capture: it is only noted here, and "Game function" makes the game sign it.
+    -- The argument order has already changed between servers/builds (sig, counter, time, payload, ... then counter,
+    -- token, payload, time, ...), so a parry packet is recognised by what its arguments ARE, not where they are:
+    -- the payload text ("d0.500;c...;F;"), a CFrame, a table of Vector3, an {x, y} table, numbers and other strings.
+    local function parryRoles(a)
+        local r, others = { tokens = {} }, 0
+        for i = 1, 12 do
+            local v = a[i]
+            if v == nil then break end
+            local t = typeof_(v)
+            if t == "string" then
+                if v:find("^d[%d%.]+;c") and v:find(";F;", 1, true) then r.payload = i else r.tokens[#r.tokens + 1] = i end
+            elseif t == "CFrame" then r.cf = i
+            elseif t == "table" then
+                if type_(v[1]) == "number" and type_(v[2]) == "number" and v[3] == nil then r.aim = i
+                else
+                    local _, x = next(v)
+                    if typeof_(x) == "Vector3" then r.targets = i end
+                end
+            elseif t == "number" then
+                if v > 1e9 then r.time = i
+                elseif v <= 10 and v % 1 ~= 0 and not r.window then r.window = i
+                else r.counter = i end
+            end
+        end
+        if r.payload and r.cf and r.targets and r.aim and r.time and r.counter then return r end
+        return nil
+    end
     local function isSignedParry(self, a)
-        return typeof_(self) == 'Instance' and self.ClassName == 'RemoteEvent'
-            and type_(a[1]) == 'string' and #a[1] == 64 and not a[1]:find("%X")
-            and type_(a[2]) == 'number' and type_(a[3]) == 'number' and type_(a[4]) == 'string' and a[4]:find("^d[%d%.]+;c")
-            and typeof_(a[6]) == 'CFrame' and type_(a[7]) == 'table' and type_(a[8]) == 'table'
+        if typeof_(self) ~= 'Instance' then return false end
+        local okc, cls = pcall_(function() return self.ClassName end)
+        if not okc or (cls ~= "RemoteEvent" and cls ~= "UnreliableRemoteEvent") then return false end
+        return parryRoles(a) ~= nil
     end
     local function inspect(entry)
         local self, a = entry[1], entry[3]
         if isSignedParry(self, a) then
             if Core.signed_remote ~= self.Name then
                 Core.signed_remote = self.Name
-                logp(("signed parry packet seen on %s (counter %s): it can't be replayed from a capture -- use the \"Game function\" parry source"):format(self.Name, tostring_(a[2])))
+                logp(("signed parry packet seen on %s: it can't be replayed from a capture -- use the \"Game function\" parry source"):format(self.Name))
             end
             return false
         end
@@ -1036,13 +1063,17 @@ do
     -- fresh server time x100, payload from the live camera, positions and mouse, the same window), to see what the
     -- server does with a repeated signature.
     local RP = { armed = false, remote = nil, sig = nil, counter = nil, names = nil, window = 0.5, sent = 0, nc = nil, fires = {} }
-    local function rpFinish(remote, a)
-        RP.remote, RP.sig, RP.counter, RP.window, RP.armed = remote, a[1], a[2], a[5] or 0.5, false
-        RP.names = {}
-        for k in pairs(a[7]) do RP.names[#RP.names + 1] = k end
+    local function rpFinish(remote, a, roles)
+        RP.remote, RP.args, RP.roles, RP.armed = remote, a, roles, false
+        RP.counter = a[roles.counter]
+        RP.window = roles.window and a[roles.window] or 0.5
+        RP.sig = a[roles.tokens[1] or 0]
         task.defer(function() Parry.spyStop() end)
-        logp(("replay test: signature kept from %s (counter %s)"):format(remote.Name, tostring_(a[2])))
-        if Parry.onReplayCaught then pcall_(Parry.onReplayCaught, a[1]) end
+        local kept = {}
+        for _, i in ipairs(roles.tokens) do kept[#kept + 1] = ("arg %d (%d chars)"):format(i, #a[i]) end
+        logp(("replay test: kept %s from %s; counter is arg %d, time arg %d, payload arg %d, cframe %d, targets %d, aim %d"):format(
+            table.concat(kept, ", "), remote.Name, roles.counter, roles.time, roles.payload, roles.cf, roles.targets, roles.aim))
+        if Parry.onReplayCaught then pcall_(Parry.onReplayCaught, table.concat(kept, ", ")) end
     end
     local function rpSee(self, ...)
         if not RP.armed then return end
@@ -1050,14 +1081,15 @@ do
         local n = select_("#", ...)
         if n < 6 then return end
         local a = { ... }
-        local okc, cls = pcall_(function() return self.ClassName end)
-        if isSignedParry(self, a) or (okc and cls:find("RemoteEvent") and n == 9 and type_(a[1]) == "string" and #a[1] == 64 and type_(a[7]) == "table") then
+        local roles = isSignedParry(self, a) and parryRoles(a)
+        if roles then
             RP.armed = false
-            local copy = { a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9] }
-            task.defer(rpFinish, self, copy)
+            local copy = {}
+            for i = 1, n do copy[i] = a[i] end
+            task.defer(rpFinish, self, copy, roles)
         elseif (RP.seen or 0) < 8 then
             RP.seen = (RP.seen or 0) + 1
-            pcall_(function() logp(("replay test: saw %s %s with %d args, first is %s -- not the parry packet"):format(tostring_(cls), tostring_(self.Name), n, typeof_(a[1]))) end)
+            pcall_(function() logp(("replay test: saw %s with %d args, first is %s -- not the parry packet"):format(tostring_(self.Name), n, typeof_(a[1]))) end)
         end
     end
     -- uses the parry spy's own hooks (the ones that recorded the packet): the spy records for 20s and every call it
@@ -1077,7 +1109,7 @@ do
         return true
     end
     function Parry.replayFire()
-        if not RP.sig or not RP.remote then return false, "no signature kept yet" end
+        if not RP.args or not RP.remote then return false, "no signature kept yet" end
         local cam = Workspace.CurrentCamera
         if not cam then return false, "no camera" end
         local cf, mouse = cam.CFrame, UserInputService:GetMouseLocation()
@@ -1102,9 +1134,16 @@ do
             RP.window, pos.X, pos.Y, pos.Z, look.X, look.Y, look.Z, up.X, up.Y, up.Z, table.concat(parts), mouse.X, mouse.Y)
         RP.counter = RP.counter + 1
         RP.sent = RP.sent + 1
-        local t100 = floor_(Workspace:GetServerTimeNow() * 100)
-        RP.remote:FireServer(RP.sig, RP.counter, t100, payload, RP.window, cf, tbl, { mouse.X, mouse.Y }, false)
-        logp(("replay test: sent #%d, counter %d, same signature %s..."):format(RP.sent, RP.counter, RP.sig:sub(1, 8)))
+        local R, args = RP.roles, {}
+        for i, v in pairs(RP.args) do args[i] = v end
+        args[R.counter] = RP.counter
+        args[R.time] = floor_(Workspace:GetServerTimeNow() * 100)
+        args[R.payload] = payload
+        args[R.cf] = cf
+        args[R.targets] = tbl
+        args[R.aim] = { mouse.X, mouse.Y }
+        RP.remote:FireServer(table.unpack(args, 1, #RP.args))
+        logp(("replay test: sent #%d, counter %d, same token(s) %s..."):format(RP.sent, RP.counter, tostring_(RP.sig):sub(1, 8)))
         return true
     end
     function Parry.hookState()
