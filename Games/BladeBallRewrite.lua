@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.0"
+local SCRIPT_VERSION = "rewrite-0.8.1"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1082,15 +1082,21 @@ do
         if not cam then return false, "no camera" end
         local cf, mouse = cam.CFrame, UserInputService:GetMouseLocation()
         local pos, look, up = cf.Position, cf.LookVector, cf.UpVector
+        -- the game builds this table from workspace.Alive: every character with a HumanoidRootPart, keyed by name,
+        -- value = camera:WorldToScreenPoint(root.Position) (x, y on screen, z = depth), NOT a world position
         local tbl, parts = {}, {}
-        for _, name in ipairs(RP.names) do
-            local pl = Players:FindFirstChild(name)
-            local ch = pl and pl.Character
-            if not ch then ch = (Workspace:FindFirstChild("Alive") or Workspace):FindFirstChild(name) end
-            local root = ch and (ch.PrimaryPart or ch:FindFirstChild("HumanoidRootPart"))
-            local p = root and root.Position or Vector3.new(0, 0, 0)
-            tbl[name] = p
-            parts[#parts + 1] = ("s%d:%s=v%.2f,%.2f,%.2f,"):format(#name, name, p.X, p.Y, p.Z)
+        local alive = Workspace:FindFirstChild("Alive")
+        for _, ch in ipairs(alive and alive:GetChildren() or {}) do
+            local root = ch:FindFirstChild("HumanoidRootPart")
+            if root then
+                local p = cam:WorldToScreenPoint(root.Position)
+                tbl[ch.Name] = p
+                parts[#parts + 1] = ("s%d:%s=v%.2f,%.2f,%.2f,"):format(#ch.Name, ch.Name, p.X, p.Y, p.Z)
+            end
+        end
+        local lit = UserInputService:GetLastInputType()
+        if not (lit == Enum.UserInputType.MouseButton1 or lit == Enum.UserInputType.MouseButton2 or lit == Enum.UserInputType.Keyboard) then
+            mouse = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
         end
         local payload = ("d%.3f;c%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f;{%s};{d1.000=d%.3f,d2.000=d%.3f,};F;"):format(
             RP.window, pos.X, pos.Y, pos.Z, look.X, look.Y, look.Z, up.X, up.Y, up.Z, table.concat(parts), mouse.X, mouse.Y)
