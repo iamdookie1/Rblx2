@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.7.6"
+local SCRIPT_VERSION = "rewrite-0.7.7"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1028,6 +1028,80 @@ do
             logp(("key hunt: %d strings -> BladeBall/key_hunt.txt"):format(#out))
             if done then pcall_(done, #out) end
         end)
+        return true
+    end
+    -- Replay test: hooks once, keeps the signature (and the remote) of the game's own next parry, then unhooks.
+    -- Parry.replayFire() sends that same 64-hex signature again with every other argument rebuilt (counter + 1,
+    -- fresh server time x100, payload from the live camera, positions and mouse, the same window), to see what the
+    -- server does with a repeated signature.
+    local RP = { armed = false, remote = nil, sig = nil, counter = nil, names = nil, window = 0.5, sent = 0, nc = nil, fires = {} }
+    local function rpFinish(remote, a)
+        RP.remote, RP.sig, RP.counter, RP.window, RP.armed = remote, a[1], a[2], a[5] or 0.5, false
+        RP.names = {}
+        for k in pairs(a[7]) do RP.names[#RP.names + 1] = k end
+        if RP.nc then restoreNc(RP.nc); RP.nc = nil end
+        for fn, old in pairs(RP.fires) do pcall_(hookfunction_, fn, old) end
+        RP.fires = {}
+        logp(("replay test: signature kept from %s (counter %s)"):format(remote.Name, tostring_(a[2])))
+        if Parry.onReplayCaught then pcall_(Parry.onReplayCaught, a[1]) end
+    end
+    local function rpSee(self, ...)
+        if not RP.armed or (checkcaller and checkcaller()) then return end
+        local a = { ... }
+        if isSignedParry(self, a) and type_(a[5]) == "number" and type_(a[8]) == "table" then
+            RP.armed = false
+            local copy = { a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9] }
+            task.defer(rpFinish, self, copy)
+        end
+    end
+    function Parry.replayArm()
+        if RP.armed or not hookmetamethod_ or not getnamecallmethod_ then return false end
+        RP.armed = true
+        local ok, old = pcall_(hookmetamethod_, game, "__namecall", newcclosure_(function(self, ...)
+            if RP.armed and getnamecallmethod_() == "FireServer" then rpSee(self, ...) end
+            return RP.nc(self, ...)
+        end))
+        if ok and type_(old) == "function" then RP.nc = old else RP.armed = false; return false end
+        pcall_(function()
+            for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+                if d.ClassName == "RemoteEvent" then
+                    local fn = d.FireServer
+                    if type_(fn) == "function" and hookfunction_ and not RP.fires[fn] then
+                        local ok2, o2 = pcall_(hookfunction_, fn, newcclosure_(function(self, ...)
+                            if RP.armed then rpSee(self, ...) end
+                            return RP.fires[fn](self, ...)
+                        end))
+                        if ok2 and type_(o2) == "function" then RP.fires[fn] = o2 end
+                    end
+                    break
+                end
+            end
+        end)
+        return true
+    end
+    function Parry.replayFire()
+        if not RP.sig or not RP.remote then return false, "no signature kept yet" end
+        local cam = Workspace.CurrentCamera
+        if not cam then return false, "no camera" end
+        local cf, mouse = cam.CFrame, UserInputService:GetMouseLocation()
+        local pos, look, up = cf.Position, cf.LookVector, cf.UpVector
+        local tbl, parts = {}, {}
+        for _, name in ipairs(RP.names) do
+            local pl = Players:FindFirstChild(name)
+            local ch = pl and pl.Character
+            if not ch then ch = (Workspace:FindFirstChild("Alive") or Workspace):FindFirstChild(name) end
+            local root = ch and (ch.PrimaryPart or ch:FindFirstChild("HumanoidRootPart"))
+            local p = root and root.Position or Vector3.new(0, 0, 0)
+            tbl[name] = p
+            parts[#parts + 1] = ("s%d:%s=v%.2f,%.2f,%.2f,"):format(#name, name, p.X, p.Y, p.Z)
+        end
+        local payload = ("d%.3f;c%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f;{%s};{d1.000=d%.3f,d2.000=d%.3f,};F;"):format(
+            RP.window, pos.X, pos.Y, pos.Z, look.X, look.Y, look.Z, up.X, up.Y, up.Z, table.concat(parts), mouse.X, mouse.Y)
+        RP.counter = RP.counter + 1
+        RP.sent = RP.sent + 1
+        local t100 = floor_(Workspace:GetServerTimeNow() * 100)
+        RP.remote:FireServer(RP.sig, RP.counter, t100, payload, RP.window, cf, tbl, { mouse.X, mouse.Y }, false)
+        logp(("replay test: sent #%d, counter %d, same signature %s..."):format(RP.sent, RP.counter, RP.sig:sub(1, 8)))
         return true
     end
     function Parry.hookState()
@@ -4428,6 +4502,17 @@ Gui.CAP:AddButton({ Text = "Spy on the parry packet (10s)", Tooltip = "Press thi
         else Notify("Parry spy", "Already recording.", 2) end
     end })
 Parry.onSpyDone = function(n) Notify("Parry spy", ("Done: %d remote calls saved to BladeBall/parry_spy.txt and copied."):format(n), 6) end
+Gui.CAP:AddButton({ Text = "Replay test: keep next parry's signature", Tooltip = "Hooks once and keeps the signature of the next parry the game sends (press Parry yourself once), then unhooks.",
+    Func = function()
+        if Parry.replayArm() then Notify("Replay test", "Armed: parry once yourself now.", 4)
+        else Notify("Replay test", "Already armed, or no hook available.", 3) end
+    end })
+Parry.onReplayCaught = function(sig) Notify("Replay test", "Signature kept (" .. sig:sub(1, 8) .. "...). Use 'Replay test: fire'.", 5) end
+Gui.CAP:AddButton({ Text = "Replay test: fire (same signature)", Tooltip = "Sends the kept signature again with the counter +1, fresh server time, and a payload rebuilt from your camera, the players and your mouse. Watch whether the ball is parried.",
+    Func = function()
+        local ok, err = Parry.replayFire()
+        Notify("Replay test", ok and "Sent." or ("Not sent: " .. tostring(err)), 3)
+    end })
 Gui.CAP:AddButton({ Text = "Key hunt (collect strings)", Tooltip = "Saves every string of 16-128 printable characters it can find in the game's memory to BladeBall/key_hunt.txt (can be a few MB, takes a few seconds). Used offline to test which one keys the parry signature. Run it once in a match, then send the file with a parry spy recording.",
     Func = function()
         if Parry.keyHunt(function(n) Notify("Key hunt", ("Done: %d strings saved to BladeBall/key_hunt.txt"):format(n), 6) end) then
