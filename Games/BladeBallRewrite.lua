@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.7.3"
+local SCRIPT_VERSION = "rewrite-0.7.4"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -840,14 +840,19 @@ do
     local function spyVal(v, depth)
         local t = typeof_(v)
         if t == "string" then
-            local hex = {}
-            for i = 1, math.min(#v, 48) do hex[#hex + 1] = ("%02x"):format(byte_(v, i)) end
-            local shown = v:sub(1, 48):gsub("[^%w%p ]", "?")
-            return ("string(%d) %q hex %s"):format(#v, shown, table.concat(hex))
-        elseif t == "number" or t == "boolean" or t == "nil" then return t .. " " .. tostring_(v)
+            -- in full (parry packets carry a signature and a ~1300 character payload): raw text when printable,
+            -- hex of every byte when not
+            local full = v:sub(1, 4000)
+            if full:find("[^%w%p ]") then
+                local hex = {}
+                for i = 1, math.min(#full, 256) do hex[#hex + 1] = ("%02x"):format(byte_(full, i)) end
+                return ("string(%d) hex %s"):format(#v, table.concat(hex))
+            end
+            return ("string(%d) %s"):format(#v, full)
+        elseif t == "number" then return ("number %.17g"):format(v)
+        elseif t == "boolean" or t == "nil" then return t .. " " .. tostring_(v)
         elseif t == "CFrame" then
-            local p, l = v.Position, v.LookVector
-            return ("CFrame pos(%.1f,%.1f,%.1f) look(%.2f,%.2f,%.2f)"):format(p.X, p.Y, p.Z, l.X, l.Y, l.Z)
+            return "CFrame " .. table.concat({ v:GetComponents() }, ",")
         elseif t == "Vector3" then return ("Vector3(%.1f,%.1f,%.1f)"):format(v.X, v.Y, v.Z)
         elseif t == "Vector2" then return ("Vector2(%.1f,%.1f)"):format(v.X, v.Y)
         elseif t == "Instance" then return ("Instance %s %s"):format(v.ClassName, v.Name)
@@ -861,7 +866,7 @@ do
             local parts, n = {}, 0
             for k, x in pairs(v) do
                 n = n + 1
-                if n <= 8 then parts[#parts + 1] = ("[%s]=%s"):format(tostring_(k), spyVal(x, depth + 1)) end
+                if n <= 40 then parts[#parts + 1] = ("[%s]=%s"):format(tostring_(k), spyVal(x, depth + 1)) end
             end
             return ("table(%d){%s}"):format(n, table.concat(parts, ", "))
         end
@@ -869,12 +874,14 @@ do
     end
     local spyBox = { nc = nil, fires = {} }
     local function spyRecord(self, ...)
-        if not Spy.on or #Spy.rows >= 80 then return end
+        if not Spy.on or #Spy.rows >= 150 then return end
         local okc, cls = pcall_(function() return self.ClassName end)
         if not okc or (cls ~= "RemoteEvent" and cls ~= "UnreliableRemoteEvent") then return end
         local n = select_("#", ...)
         local args = { ... }
-        local row = { ("t+%.3f  %s  %s  %d args"):format(clock_() - Spy.t0, cls, self.Name, n) }
+        -- the noise (analytics, ping, AFK) is skipped: a parry packet has 9 arguments and a camera frame
+        if n < 3 and not (self.Name:find("Block") or self.Name:find("Parry")) then return end
+        local row = { ("t+%.3f  server %.4f  %s  %s  %d args"):format(clock_() - Spy.t0, Workspace:GetServerTimeNow(), cls, self.Name, n) }
         for i = 1, math.min(n, 12) do
             local ok, txt = pcall_(spyVal, args[i], 0)
             row[#row + 1] = ("    #%d %s"):format(i, ok and txt or "?")
@@ -886,6 +893,22 @@ do
     function Parry.spyStart(seconds)
         if Spy.on then return false end
         Spy.on, Spy.rows, Spy.t0 = true, {}, clock_()
+        -- what the signature could be built from: ids, the old hash globals, the sword and match state
+        local head = { ("JobId %s  PlaceId %s  UserId %s  Name %s"):format(tostring_(game.JobId), tostring_(game.PlaceId), tostring_(LocalPlayer.UserId), me) }
+        pcall_(function()
+            local g = getrenv and getrenv()._G
+            if type_(g) == "table" then
+                local ks = {}
+                for k, v in pairs(g) do ks[#ks + 1] = tostring_(k) .. "=" .. (type_(v) == "string" and v:sub(1, 80) or type_(v)) end
+                head[#head + 1] = "_G: " .. table.concat(ks, ", ")
+            end
+        end)
+        pcall_(function()
+            local ats = {}
+            for k, v in pairs(LocalPlayer:GetAttributes()) do ats[#ats + 1] = tostring_(k) .. "=" .. tostring_(v) end
+            head[#head + 1] = "player attributes: " .. table.concat(ats, ", ")
+        end)
+        Spy.head = table.concat(head, "\n")
         if hookmetamethod_ and getnamecallmethod_ then
             local ok, old = pcall_(hookmetamethod_, game, "__namecall", newcclosure_(function(self, ...)
                 if Spy.on and getnamecallmethod_() == "FireServer" then spyRecord(self, ...) end
@@ -915,7 +938,7 @@ do
         end
         hookClass("RemoteEvent")
         hookClass("UnreliableRemoteEvent")
-        task.delay(seconds or 6, function() Parry.spyStop() end)
+        task.delay(seconds or 10, function() Parry.spyStop() end)
         return true
     end
     function Parry.spyStop()
@@ -927,7 +950,7 @@ do
             if old then pcall_(hookfunction_, fn, old) end
         end
         spyBox.hooked, spyBox.fires = nil, {}
-        local text = ("==== parry spy %s, %d remote calls\n%s\n"):format(SCRIPT_VERSION, #Spy.rows, table.concat(Spy.rows, "\n"))
+        local text = ("==== parry spy %s, %d remote calls\n%s\n%s\n"):format(SCRIPT_VERSION, #Spy.rows, Spy.head or "", table.concat(Spy.rows, "\n"))
         pcall_(function()
             if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
             if writefile then writefile("BladeBall/parry_spy.txt", text) end
@@ -4328,9 +4351,9 @@ Gui.CAP:AddToggle("OneParryCapture", {
     Tooltip = "Catches your first parry every time: also hooks FireServer while there's no capture (the game sends half its parries that way). That path only takes the game's real hash. Off = namecall only, which can take a few parries.",
     Callback = function(v) S.one_parry_capture = v end,
 })
-Gui.CAP:AddButton({ Text = "Spy on the parry packet (6s)", Tooltip = "Press this, then parry once yourself within 6 seconds. It records every remote the game fires (name, class, each argument's type and value) to BladeBall/parry_spy.txt and the clipboard: send me that file when the hook stops catching parries.",
+Gui.CAP:AddButton({ Text = "Spy on the parry packet (10s)", Tooltip = "Press this, then parry 3-5 times yourself within 10 seconds (in a match, with players around). It records every remote the game fires (name, class, each argument's type and value) to BladeBall/parry_spy.txt and the clipboard: send me that file when the hook stops catching parries.",
     Func = function()
-        if Parry.spyStart(6) then Notify("Parry spy", "Recording for 6s: parry once yourself now.", 4)
+        if Parry.spyStart(10) then Notify("Parry spy", "Recording for 10s: parry 3-5 times yourself now.", 4)
         else Notify("Parry spy", "Already recording.", 2) end
     end })
 Parry.onSpyDone = function(n) Notify("Parry spy", ("Done: %d remote calls saved to BladeBall/parry_spy.txt and copied."):format(n), 6) end
