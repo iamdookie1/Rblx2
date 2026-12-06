@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.7.7"
+local SCRIPT_VERSION = "rewrite-0.7.8"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1046,12 +1046,18 @@ do
         if Parry.onReplayCaught then pcall_(Parry.onReplayCaught, a[1]) end
     end
     local function rpSee(self, ...)
-        if not RP.armed or (checkcaller and checkcaller()) then return end
+        if not RP.armed then return end
+        local n = select_("#", ...)
+        if n < 6 then return end
         local a = { ... }
-        if isSignedParry(self, a) and type_(a[5]) == "number" and type_(a[8]) == "table" then
+        local okc, cls = pcall_(function() return self.ClassName end)
+        if isSignedParry(self, a) or (okc and cls:find("RemoteEvent") and n == 9 and type_(a[1]) == "string" and #a[1] == 64 and type_(a[7]) == "table") then
             RP.armed = false
             local copy = { a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9] }
             task.defer(rpFinish, self, copy)
+        elseif (RP.seen or 0) < 8 then
+            RP.seen = (RP.seen or 0) + 1
+            pcall_(function() logp(("replay test: saw %s %s with %d args, first is %s -- not the parry packet"):format(tostring_(cls), tostring_(self.Name), n, typeof_(a[1]))) end)
         end
     end
     function Parry.replayArm()
@@ -1062,9 +1068,13 @@ do
             return RP.nc(self, ...)
         end))
         if ok and type_(old) == "function" then RP.nc = old else RP.armed = false; return false end
+        RP.seen = 0
+        local doneCls = {}
         pcall_(function()
-            for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-                if d.ClassName == "RemoteEvent" then
+            for _, d in ipairs(game:GetDescendants()) do
+                local c = d.ClassName
+                if (c == "RemoteEvent" or c == "UnreliableRemoteEvent") and not doneCls[c] then
+                    doneCls[c] = true
                     local fn = d.FireServer
                     if type_(fn) == "function" and hookfunction_ and not RP.fires[fn] then
                         local ok2, o2 = pcall_(hookfunction_, fn, newcclosure_(function(self, ...)
@@ -1073,7 +1083,6 @@ do
                         end))
                         if ok2 and type_(o2) == "function" then RP.fires[fn] = o2 end
                     end
-                    break
                 end
             end
         end)
