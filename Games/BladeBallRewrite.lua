@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.7.8"
+local SCRIPT_VERSION = "rewrite-0.7.9"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1047,6 +1047,7 @@ do
     end
     local function rpSee(self, ...)
         if not RP.armed then return end
+        RP.total = (RP.total or 0) + 1
         local n = select_("#", ...)
         if n < 6 then return end
         local a = { ... }
@@ -1063,12 +1064,13 @@ do
     function Parry.replayArm()
         if RP.armed or not hookmetamethod_ or not getnamecallmethod_ then return false end
         RP.armed = true
+        local orig
         local ok, old = pcall_(hookmetamethod_, game, "__namecall", newcclosure_(function(self, ...)
             if RP.armed and getnamecallmethod_() == "FireServer" then rpSee(self, ...) end
-            return RP.nc(self, ...)
+            return orig(self, ...)
         end))
-        if ok and type_(old) == "function" then RP.nc = old else RP.armed = false; return false end
-        RP.seen = 0
+        if ok and type_(old) == "function" then RP.nc, orig = old, old else RP.armed = false; return false end
+        RP.seen, RP.total, RP.hooked = 0, 0, 0
         local doneCls = {}
         pcall_(function()
             for _, d in ipairs(game:GetDescendants()) do
@@ -1081,10 +1083,19 @@ do
                             if RP.armed then rpSee(self, ...) end
                             return RP.fires[fn](self, ...)
                         end))
-                        if ok2 and type_(o2) == "function" then RP.fires[fn] = o2 end
+                        if ok2 and type_(o2) == "function" then RP.fires[fn] = o2; RP.hooked = RP.hooked + 1 end
                     end
                 end
             end
+        end)
+        task.delay(20, function()
+            if not RP.armed then return end
+            RP.armed = false
+            if RP.nc then restoreNc(RP.nc); RP.nc = nil end
+            for fn, o in pairs(RP.fires) do pcall_(hookfunction_, fn, o) end
+            RP.fires = {}
+            logp(("replay test: gave up after 20s -- namecall hook up, %d FireServer hook(s), saw %d FireServer calls, none was the parry packet"):format(RP.hooked, RP.total))
+            if Parry.onReplayCaught then pcall_(Parry.onReplayCaught, nil, RP.hooked, RP.total) end
         end)
         return true
     end
@@ -4516,7 +4527,10 @@ Gui.CAP:AddButton({ Text = "Replay test: keep next parry's signature", Tooltip =
         if Parry.replayArm() then Notify("Replay test", "Armed: parry once yourself now.", 4)
         else Notify("Replay test", "Already armed, or no hook available.", 3) end
     end })
-Parry.onReplayCaught = function(sig) Notify("Replay test", "Signature kept (" .. sig:sub(1, 8) .. "...). Use 'Replay test: fire'.", 5) end
+Parry.onReplayCaught = function(sig, hooked, total)
+    if sig then Notify("Replay test", "Signature kept (" .. sig:sub(1, 8) .. "...). Use 'Replay test: fire'.", 5)
+    else Notify("Replay test", ("Gave up: %d hooks up, saw %d FireServer calls, none was the parry."):format(hooked or 0, total or 0), 8) end
+end
 Gui.CAP:AddButton({ Text = "Replay test: fire (same signature)", Tooltip = "Sends the kept signature again with the counter +1, fresh server time, and a payload rebuilt from your camera, the players and your mouse. Watch whether the ball is parried.",
     Func = function()
         local ok, err = Parry.replayFire()
