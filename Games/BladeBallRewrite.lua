@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.7.9"
+local SCRIPT_VERSION = "rewrite-0.8.0"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -891,6 +891,7 @@ do
     end
     local spyBox = { nc = nil, fires = {} }
     local function spyRecord(self, ...)
+        if Spy.on and Parry.rpFeed then Parry.rpFeed(self, ...) end
         if not Spy.on or #Spy.rows >= 150 then return end
         local okc, cls = pcall_(function() return self.ClassName end)
         if not okc or (cls ~= "RemoteEvent" and cls ~= "UnreliableRemoteEvent") then return end
@@ -1039,9 +1040,7 @@ do
         RP.remote, RP.sig, RP.counter, RP.window, RP.armed = remote, a[1], a[2], a[5] or 0.5, false
         RP.names = {}
         for k in pairs(a[7]) do RP.names[#RP.names + 1] = k end
-        if RP.nc then restoreNc(RP.nc); RP.nc = nil end
-        for fn, old in pairs(RP.fires) do pcall_(hookfunction_, fn, old) end
-        RP.fires = {}
+        task.defer(function() Parry.spyStop() end)
         logp(("replay test: signature kept from %s (counter %s)"):format(remote.Name, tostring_(a[2])))
         if Parry.onReplayCaught then pcall_(Parry.onReplayCaught, a[1]) end
     end
@@ -1061,41 +1060,19 @@ do
             pcall_(function() logp(("replay test: saw %s %s with %d args, first is %s -- not the parry packet"):format(tostring_(cls), tostring_(self.Name), n, typeof_(a[1]))) end)
         end
     end
+    -- uses the parry spy's own hooks (the ones that recorded the packet): the spy records for 20s and every call it
+    -- sees is also offered to rpSee, which keeps the first signed parry packet.
     function Parry.replayArm()
-        if RP.armed or not hookmetamethod_ or not getnamecallmethod_ then return false end
-        RP.armed = true
-        local orig
-        local ok, old = pcall_(hookmetamethod_, game, "__namecall", newcclosure_(function(self, ...)
-            if RP.armed and getnamecallmethod_() == "FireServer" then rpSee(self, ...) end
-            return orig(self, ...)
-        end))
-        if ok and type_(old) == "function" then RP.nc, orig = old, old else RP.armed = false; return false end
-        RP.seen, RP.total, RP.hooked = 0, 0, 0
-        local doneCls = {}
-        pcall_(function()
-            for _, d in ipairs(game:GetDescendants()) do
-                local c = d.ClassName
-                if (c == "RemoteEvent" or c == "UnreliableRemoteEvent") and not doneCls[c] then
-                    doneCls[c] = true
-                    local fn = d.FireServer
-                    if type_(fn) == "function" and hookfunction_ and not RP.fires[fn] then
-                        local ok2, o2 = pcall_(hookfunction_, fn, newcclosure_(function(self, ...)
-                            if RP.armed then rpSee(self, ...) end
-                            return RP.fires[fn](self, ...)
-                        end))
-                        if ok2 and type_(o2) == "function" then RP.fires[fn] = o2; RP.hooked = RP.hooked + 1 end
-                    end
-                end
+        if RP.armed or Spy.on then return false end
+        RP.armed, RP.seen, RP.total = true, 0, 0
+        Parry.rpFeed = rpSee
+        if not Parry.spyStart(20) then RP.armed = false; return false end
+        task.delay(20.5, function()
+            if RP.armed then
+                RP.armed = false
+                logp(("replay test: gave up after 20s, saw %d FireServer calls (%d rows in the spy), none was the parry packet"):format(RP.total or 0, #Spy.rows))
+                if Parry.onReplayCaught then pcall_(Parry.onReplayCaught, nil, 0, RP.total or 0) end
             end
-        end)
-        task.delay(20, function()
-            if not RP.armed then return end
-            RP.armed = false
-            if RP.nc then restoreNc(RP.nc); RP.nc = nil end
-            for fn, o in pairs(RP.fires) do pcall_(hookfunction_, fn, o) end
-            RP.fires = {}
-            logp(("replay test: gave up after 20s -- namecall hook up, %d FireServer hook(s), saw %d FireServer calls, none was the parry packet"):format(RP.hooked, RP.total))
-            if Parry.onReplayCaught then pcall_(Parry.onReplayCaught, nil, RP.hooked, RP.total) end
         end)
         return true
     end
