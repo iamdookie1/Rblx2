@@ -61,14 +61,14 @@ local IsTouch = UserInputService.TouchEnabled and not UserInputService.MouseEnab
 --// Settings \\--
 local Settings = {
     -- combat
-    SilentAim = false, Aimbot = false, AimbotHold = true, AimSmooth = 0.25, Triggerbot = false, AutoReload = true,
+    SilentAim = false, SilentNoSpread = true, Aimbot = false, AimbotHold = true, AimSmooth = 0.25, Triggerbot = false, AutoReload = true,
     AimFov = 180, ShowFov = true, AimPlayers = false, VisibleOnly = true, AimPart = "Head",
     MeleeAura = false,
     -- items
     AutoPickup = false, PickupBonds = true, PickupAmmo = true, PickupHealing = true, PickupOther = false,
     AutoStore = false, LongDrag = false, DragDistance = 14,
     -- see
-    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400,
+    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, ShowSellPrice = false, SellPriceAll = true,
     EspEnemies = true, EspPlayers = true, DangerWarn = true, ShowTrain = true,
     -- move (on foot)
     WalkScale = 1, FootFly = false, FootFlySpeed = 40, FootNoclip = false,
@@ -171,6 +171,20 @@ function Game.isGun(tool)
     local t = cfg and cfg:FindFirstChild("WeaponType")
     return cfg and (not t or t.Value == "Gun") and tool:FindFirstChild("ClientWeaponState") ~= nil
 end
+-- What the item sells for: the replicated Valuable component of its entity (falls back to a "Value" attribute).
+function Game.sellValue(model)
+    local W, C = Game.World, Game.C
+    if W and C and C.Valuable then
+        for _, e in { Game.clientEntity(model), Game.serverEntity(model) } do
+            local ok, v = pcall(W.get, W, e, C.Valuable)
+            if ok and type(v) == "number" then
+                return v
+            end
+        end
+    end
+    local a = model:GetAttribute("Value")
+    return type(a) == "number" and a or nil
+end
 local function alive3(m)
     local h = m and m:FindFirstChildOfClass("Humanoid")
     return h and h.Health > 0 and m:IsDescendantOf(Workspace), h
@@ -217,6 +231,21 @@ local function visible(from, part, ignore)
     local hit = Workspace:Raycast(from, part.Position - from, params)
     return not hit or hit.Instance:IsDescendantOf(part.Parent)
 end
+-- The part to shoot: the chosen one if a shot from the camera reaches it, else another body part that it does reach.
+local BODY = { "Head", "UpperTorso", "Torso", "HumanoidRootPart", "LowerTorso", "Left Arm", "Right Arm", "LeftUpperArm", "RightUpperArm",
+    "Left Leg", "Right Leg", "LeftUpperLeg", "RightUpperLeg" }
+local function hittable(m, first, from, ignore)
+    if first and visible(from, first, ignore) then
+        return first
+    end
+    for _, n in BODY do
+        local p = m:FindFirstChild(n)
+        if p and p:IsA("BasePart") and p ~= first and visible(from, p, ignore) then
+            return p
+        end
+    end
+    return nil
+end
 function Aim.pick()
     local cam = Workspace.CurrentCamera
     local me = LocalPlayer.Character
@@ -234,8 +263,11 @@ function Aim.pick()
             local s, on = cam:WorldToViewportPoint(part.Position)
             if on and s.Z > 0 then
                 local d = (Vector2.new(s.X, s.Y) - center).Magnitude
-                if d < bestD and (not Settings.VisibleOnly or visible(cam.CFrame.Position, part, { me, cam })) then
-                    best, bestD, bestPart = m, d, part
+                if d < bestD then
+                    local shot = hittable(m, part, cam.CFrame.Position, { me, cam })
+                    if shot or not Settings.VisibleOnly then
+                        best, bestD, bestPart = m, d, shot or part
+                    end
                 end
             end
         end
@@ -245,7 +277,31 @@ function Aim.pick()
     return best, bestPart
 end
 
--- Silent aim: the shot's origin CFrame points at the target (the game's own spread and casts still run).
+-- Silent aim: the shot leaves the camera pointed straight at a part of the target the shot can reach. With
+-- "No spread" the gun's spread and bloom are zeroed for that one shot (the game adds several degrees of random
+-- spread per shot, more while moving, which is what made the shots land barely closer than normal).
+local SPREAD_VALUES = { "SpreadAngle", "MoveSpreadAngle", "MaxSpreadAngle", "BloomPerShot", "ADSAngle", "ADSTime" }
+local function withoutSpread(gun, fn, ...)
+    local cfg = gun and gun:FindFirstChild("WeaponConfiguration")
+    local saved = {}
+    if cfg and Settings.SilentNoSpread then
+        for _, n in SPREAD_VALUES do
+            local v = cfg:FindFirstChild(n)
+            if v and v:IsA("ValueBase") and type(v.Value) == "number" then
+                saved[v] = v.Value
+                v.Value = 0
+            end
+        end
+    end
+    local res = table.pack(pcall(fn, ...))
+    for v, val in saved do
+        v.Value = val
+    end
+    if not res[1] then
+        error(res[2], 0)
+    end
+    return table.unpack(res, 2, res.n)
+end
 local Hooks = {}
 function Hooks.install()
     if Hooks.done or not Game.WC then
@@ -263,7 +319,7 @@ function Hooks.install()
                 local cam = Workspace.CurrentCamera
                 local o = opts and table.clone(opts) or {}
                 o.originOverride = CFrame.lookAt(cam.CFrame.Position, part.Position)
-                return orig(gun, burst, o, ...)
+                return withoutSpread(gun, orig, gun, burst, o, ...)
             end
         end
         return orig(gun, burst, opts, ...)
@@ -854,7 +910,7 @@ local function label(pos, text, color, size)
 end
 local COL = {
     bond = Color3.fromRGB(255, 220, 60), valuable = Color3.fromRGB(255, 170, 40), ammo = Color3.fromRGB(150, 200, 255),
-    healing = Color3.fromRGB(120, 255, 140), other = Color3.fromRGB(210, 210, 210),
+    healing = Color3.fromRGB(120, 255, 140), other = Color3.fromRGB(210, 210, 210), price = Color3.fromRGB(120, 255, 120),
     enemy = Color3.fromRGB(255, 80, 70), player = Color3.fromRGB(100, 180, 255), warn = Color3.fromRGB(255, 60, 60),
 }
 local Banner = nil
@@ -863,6 +919,7 @@ function Draw.frame()
     local c, root = Game.char()
     local cam = Workspace.CurrentCamera
     local here = root and root.Position or cam.CFrame.Position
+    local priced = {}
     if Settings.EspItems then
         for _, m in Items.list() do
             local cat = category(m.Name)
@@ -873,9 +930,39 @@ function Draw.frame()
                 if ok then
                     local d = (pivot.Position - here).Magnitude
                     if d <= Settings.EspMaxDistance then
-                        label(pivot.Position, ("%s  %dm"):format(m.Name:gsub("_", " "), math.floor(d)), COL[cat], cat == "bond" and 16 or 13)
+                        local price = Settings.ShowSellPrice and Game.sellValue(m)
+                        priced[m] = true
+                        label(pivot.Position, ("%s%s  %dm"):format(m.Name:gsub("_", " "), price and price > 0 and ("  $" .. math.floor(price)) or "",
+                            math.floor(d)), COL[cat], cat == "bond" and 16 or 13)
                     end
                 end
+            end
+        end
+    end
+    -- sell prices on everything sellable nearby (corpses, loot on the train...) that the item ESP didn't label
+    if Settings.ShowSellPrice and Settings.SellPriceAll then
+        for _, m in CollectionService:GetTagged("Sellable") do
+            if not priced[m] and m:IsA("Model") and m:IsDescendantOf(Workspace) and not (c and m:IsDescendantOf(c)) then
+                local ok, pivot = pcall(m.GetPivot, m)
+                if ok then
+                    local d = (pivot.Position - here).Magnitude
+                    local price = d <= Settings.EspMaxDistance and Game.sellValue(m)
+                    if price and price > 0 then
+                        label(pivot.Position, ("$%d"):format(math.floor(price)), COL.price, 13)
+                    end
+                end
+            end
+        end
+    end
+    -- what you're dragging, with its price, near the crosshair
+    if Settings.ShowSellPrice then
+        local dm = Items.dragged()
+        local price = dm and Game.sellValue(dm)
+        if price then
+            local t = take("Text")
+            if t then
+                t.Position, t.Text, t.Color, t.Size = cam.ViewportSize / 2 + Vector2.new(0, 40),
+                    ("%s sells for $%d"):format(dm.Name:gsub("_", " "), math.floor(price)), COL.price, 16
             end
         end
     end
@@ -1049,7 +1136,8 @@ end
 do
     local Tab = Window:AddTab("Combat", "crosshair", "Guns and melee")
     local G = Tab:AddLeftGroupbox("Guns", "target")
-    toggle(G, "SilentAim", "Silent aim", "Your shots leave toward the target in the circle (the game's own spread and hit check still run)")
+    toggle(G, "SilentAim", "Silent aim", "Your shots go straight at a part of the target in the circle that the shot can reach")
+    toggle(G, "SilentNoSpread", "No spread on silent shots", "Zeroes the gun's random spread and bloom for those shots so they land where aimed")
     toggle(G, "Aimbot", "Aimbot (camera)", "Turns your camera onto the target")
     toggle(G, "AimbotHold", "Only while right mouse is held")
     slider(G, "AimSmooth", "Aimbot speed", 0.02, 1, 2, "")
@@ -1107,6 +1195,8 @@ do
     toggle(I, "EspAmmo", "Ammo")
     toggle(I, "EspHealing", "Healing")
     toggle(I, "EspOther", "Everything else")
+    toggle(I, "ShowSellPrice", "Show sell price", "Adds what each item sells for to its label, and shows the price of what you're dragging")
+    toggle(I, "SellPriceAll", "Price every sellable nearby", "Also labels sellable things the item ESP skips (corpses, loot already on the train)")
     slider(I, "EspMaxDistance", "Max distance", 50, 2000, 0, " studs")
     local E = Tab:AddRightGroupbox("Enemies and players", "skull")
     toggle(E, "EspEnemies", "Enemies (health, distance)")
