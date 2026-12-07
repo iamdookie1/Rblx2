@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.9.0"
+local SCRIPT_VERSION = "rewrite-0.9.1"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -910,8 +910,27 @@ do
         if r.payload and r.cf and r.targets and r.aim and r.time and r.counter then return r end
         return nil
     end
+    -- 0.9.1: a bait. On some servers the game itself fires a parry-shaped packet (9 args, 64-hex signature, 17 fake
+    -- "Target<uuid>" players) from ReplicatedStorage.Shared.JumpModifiers right after a Touch/Button remote. The real
+    -- parry comes from SwordsController. Learning that bait remote and firing on it is what got the account kicked.
+    local function isBait(a)
+        local okS, cs = pcall_(function() return getcallingscript and getcallingscript() end)
+        if okS and cs then
+            local okN, full = pcall_(function() return cs:GetFullName() end)
+            if okN and type_(full) == "string" and not full:find("SwordsController", 1, true) then return true end
+        end
+        for i = 1, 12 do
+            local v = a[i]
+            if type_(v) == "table" then
+                local k = next(v)
+                if type_(k) == "string" and k:find("^Target<") then return true end
+            elseif type_(v) == "string" and v:find("s%d+:Target<") then return true end
+        end
+        return false
+    end
     local function isSignedParry(self, a)
         if typeof_(self) ~= 'Instance' then return false end
+        if isBait(a) then return false end
         local okc, cls = pcall_(function() return self.ClassName end)
         if not okc or (cls ~= "RemoteEvent" and cls ~= "UnreliableRemoteEvent") then return false end
         return parryRoles(a) ~= nil
