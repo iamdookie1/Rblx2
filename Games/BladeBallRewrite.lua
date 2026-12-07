@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.3"
+local SCRIPT_VERSION = "rewrite-0.8.4"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1197,6 +1197,26 @@ do
             end
             out(("Net asked for %d plain names, %d came back as a hashed remote%s"):format(asked, resolved,
                 okN and "" or (" (require(Net) failed: " .. tostring_(Net) .. ")")))
+            -- every server has RE/<its JobId without dashes>, asked for by no readable script and heard by no one:
+            -- PRY's parry remote is Net:RemoteEvent(<JobId without dashes>)
+            local jid = tostring_(game.JobId):gsub("-", ""):lower()
+            local jobRemote
+            if okN and type_(Net) == "table" and #jid == 32 then
+                local okM, fn = pcall_(function() return Net.RemoteEvent end)
+                if okM and type_(fn) == "function" then
+                    local th = task.spawn(function()
+                        local ok, r = pcall_(fn, Net, jid)
+                        if ok and typeof_(r) == "Instance" then jobRemote = r end
+                    end)
+                    if not jobRemote then pcall_(task.cancel, th) end
+                end
+            end
+            if jobRemote then
+                out(("JobId remote: Net:RemoteEvent(\"%s\") -> %s%s"):format(jid, jobRemote.Name,
+                    RP.remote and (RP.remote == jobRemote and "   == the remote a parry was caught on" or ("   (a parry was caught on " .. RP.remote.Name .. ", not this one)")) or ""))
+            else
+                out("JobId remote: Net:RemoteEvent(\"" .. jid .. "\") gave nothing")
+            end
             -- 2. Net's own cache (and any other table) through getgc: plain name -> hashed remote
             local cached = 0
             if type_(getgc) == "function" then
@@ -1248,7 +1268,7 @@ do
             elseif RP.remote then
                 out("the caught parry remote was claimed by " .. tostring_(owner[RP.remote]))
             end
-            Parry.foundRemote = (#quiet == 1 and quiet[1].r) or nil
+            Parry.foundRemote = jobRemote or (#quiet == 1 and quiet[1].r) or nil
             local text = ("==== remote hunt %s, JobId %s\n%s\n"):format(SCRIPT_VERSION, tostring_(game.JobId), table.concat(lines, "\n"))
             pcall_(function()
                 if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
