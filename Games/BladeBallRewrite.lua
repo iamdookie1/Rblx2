@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.9"
+local SCRIPT_VERSION = "rewrite-0.9.0"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -665,6 +665,157 @@ do
         return real, f1, f2
     end
     Core.known_real = "5455ef47-de02-4074-808c-8d82c2cd12ec"
+    -- Signer hunt (0.8.9). The 6-arg parry packet's first string (counter, time, 32-hex signature, payload) is built
+    -- inside the game's PRY VM and can't be forged, but it CAN be asked for: some function reachable from require(PRY)
+    -- returns that string. This hooks every Lua function it can reach from PRY's upvalues (depth-limited, 30 calls
+    -- logged each), waits for a real parry, keeps the function whose result looks like the signed string together with
+    -- the arguments it was called with, and unhooks. From then on Parry.signedFire calls that function itself with
+    -- our own payload (camera, targets, mouse), and fires the packet on the remote the replay hook caught.
+    -- Everything is written to BladeBall/signer_hunt.txt.
+    local SG = { fn = nil, args = nil, running = false, rows = {}, cnt = nil, fails = 0 }
+    Parry.signer = SG
+    local SIGP = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
+    local function looksSigned(v)
+        return type_(v) == "string" and #v >= 54 and v:sub(1, 18):find("^%x+$") ~= nil and v:sub(19, 54):find(SIGP) ~= nil
+    end
+    local function brief(v)
+        local t = typeof_(v)
+        if t == "string" then return ("string(%d) \"%s%s\""):format(#v, v:sub(1, 70), #v > 70 and "..." or "") end
+        if t == "number" or t == "boolean" then return t .. " " .. tostring_(v) end
+        return t
+    end
+    function Parry.signerReady() return SG.fn ~= nil and RP.remote ~= nil and RP.remote.Parent ~= nil end
+    function Parry.signerHunt(seconds, done)
+        if SG.running then return false, "already running" end
+        if not hookfunction_ then return false, "no hookfunction" end
+        local getups = Util.rGetUps()
+        local pry = Util.findPry()
+        if type_(getups) ~= "function" or not pry then return false, "no getupvalues / PRY" end
+        local okR, entry = pcall_(require, pry)
+        if not okR or type_(entry) ~= "function" then return false, "require(PRY) gave " .. typeof_(entry) end
+        SG.running, SG.rows, SG.fn, SG.args, SG.cnt, SG.fails = true, {}, nil, nil, nil, 0
+        pcall_(Parry.replayArm) -- the same parry also teaches us the remote
+        local fns, seen, queue, head = {}, {}, { { entry, 0 } }, 1
+        while head <= #queue and #fns < 250 do
+            local o, depth = queue[head][1], queue[head][2]
+            head = head + 1
+            if type_(o) == "function" and not seen[o] then
+                seen[o] = true
+                local isC = false
+                if type_(iscclosure) == "function" then local okC, r = pcall_(iscclosure, o); isC = okC and r end
+                if not isC then
+                    fns[#fns + 1] = o
+                    if depth < 5 then
+                        pcall_(function()
+                            for _, v in pairs(getups(o)) do
+                                local tv = type_(v)
+                                if tv == "function" then queue[#queue + 1] = { v, depth + 1 }
+                                elseif tv == "table" and depth < 4 then
+                                    local c = 0
+                                    for _, x in next, v do
+                                        c = c + 1
+                                        if c > 40 then break end
+                                        if type_(x) == "function" then queue[#queue + 1] = { x, depth + 1 } end
+                                    end
+                                end
+                            end
+                        end)
+                    end
+                end
+            end
+        end
+        local hooks = {}
+        for idx, fn in ipairs(fns) do
+            local calls, old = 0, nil
+            local ok
+            ok, old = pcall_(hookfunction_, fn, function(...)
+                if SG.running and calls < 30 then
+                    calls = calls + 1
+                    local args = table.pack(...)
+                    local res = table.pack(old(...))
+                    local signed, carried
+                    for i = 1, res.n do if looksSigned(res[i]) then signed = i end end
+                    for i = 1, args.n do if looksSigned(args[i]) then carried = i end end
+                    if signed or carried then
+                        local a, r = {}, {}
+                        for i = 1, args.n do a[i] = brief(args[i]) end
+                        for i = 1, res.n do r[i] = brief(res[i]) end
+                        SG.rows[#SG.rows + 1] = ("fn#%d call %d  %s\n    args: %s\n    returns: %s"):format(idx, calls,
+                            signed and "RETURNS the signed string" or "is GIVEN the signed string", table.concat(a, " | "), table.concat(r, " | "))
+                        if signed and not SG.fn then SG.fn, SG.args = old, args end
+                    end
+                    return table.unpack(res, 1, res.n)
+                end
+                return old(...)
+            end)
+            if ok and type_(old) == "function" then hooks[#hooks + 1] = { fn = fn, old = old } end
+        end
+        logp(("signer hunt: hooked %d of %d functions reachable from PRY -- parry once (or let auto parry fire) within %ds"):format(#hooks, #fns, seconds or 20))
+        task.delay(seconds or 20, function()
+            SG.running = false
+            for _, h in ipairs(hooks) do pcall_(hookfunction_, h.fn, h.old) end
+            local text = ("==== signer hunt %s: %d functions read, %d hooked, signer %s, remote %s\n%s\n"):format(SCRIPT_VERSION, #fns, #hooks,
+                SG.fn and "FOUND" or "not found", RP.remote and RP.remote.Name or "not caught", table.concat(SG.rows, "\n"))
+            pcall_(function()
+                if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
+                if writefile then writefile("BladeBall/signer_hunt.txt", text) end
+            end)
+            pcall_(function() if setclipboard then setclipboard(text) end end)
+            logp(("signer hunt: %s -> BladeBall/signer_hunt.txt"):format(SG.fn and "signer found" or "no function returned a signed string"))
+            if done then pcall_(done, SG.fn ~= nil, RP.remote ~= nil) end
+        end)
+        return true
+    end
+    function Parry.signedFire(spam)
+        local remote = RP.remote
+        if not SG.fn or not remote or not remote.Parent then return "unarmed" end
+        local cam = Workspace.CurrentCamera
+        if not cam then return "blocked" end
+        local cf, mouse = cam.CFrame, UserInputService:GetMouseLocation()
+        local pos, look, up = cf.Position, cf.LookVector, cf.UpVector
+        local tbl, parts = {}, {}
+        local alive = Workspace:FindFirstChild("Alive")
+        for _, ch in ipairs(alive and alive:GetChildren() or {}) do
+            local root = ch:FindFirstChild("HumanoidRootPart")
+            if root then
+                local pt = cam:WorldToScreenPoint(root.Position)
+                tbl[ch.Name] = pt
+                parts[#parts + 1] = ("s%d:%s=v%.2f,%.2f,%.2f,"):format(#ch.Name, ch.Name, pt.X, pt.Y, pt.Z)
+            end
+        end
+        local lit = UserInputService:GetLastInputType()
+        if not (lit == Enum.UserInputType.MouseButton1 or lit == Enum.UserInputType.MouseButton2 or lit == Enum.UserInputType.Keyboard) then
+            mouse = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+        end
+        local window = RP.window or 0.5
+        local payload = ("d%.3f;c%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f;{%s};{d1.000=d%.3f,d2.000=d%.3f,};F;"):format(
+            window, pos.X, pos.Y, pos.Z, look.X, look.Y, look.Z, up.X, up.Y, up.Z, table.concat(parts), mouse.X, mouse.Y)
+        local aim = { mouse.X, mouse.Y }
+        local args = {}
+        for i = 1, SG.args.n do
+            local v, t = SG.args[i], typeof_(SG.args[i])
+            if t == "string" and v:find(";F;", 1, true) then v = payload
+            elseif t == "number" and v > 1e9 then v = floor_(Workspace:GetServerTimeNow() * 100)
+            elseif t == "number" and v % 1 == 0 and v >= 0 then SG.cnt = (SG.cnt or v) + 1; v = SG.cnt
+            elseif t == "CFrame" then v = cf
+            elseif t == "table" then
+                local k, x = next(v)
+                if typeof_(x) == "Vector3" then v = tbl elseif type_(v[1]) == "number" and v[3] == nil then v = aim end
+            end
+            args[i] = v
+        end
+        local res = table.pack(pcall_(SG.fn, table.unpack(args, 1, SG.args.n)))
+        local signed
+        if res[1] then for i = 2, res.n do if looksSigned(res[i]) then signed = res[i]; break end end end
+        if not signed then
+            SG.fails = SG.fails + 1
+            if SG.fails <= 3 then logp("signer: the function gave no signed string (" .. tostring_(res[2]) .. ")") end
+            return "blocked"
+        end
+        Core.last_send_at, Core.sends = clock_(), (Core.sends or 0) + 1
+        remote:FireServer(signed, window, cf, tbl, aim, false)
+        return "sent"
+    end
     Core.known_fakes = { ["90fa5062-066f-4376-b9e9-8adc47fbd983"] = true, ["2983784e-7f10-4278-a8d1-259db4906a2b"] = true }
 
     local H = { fire = nil, nc = nil, want = false, until_t = 0 }
@@ -1687,6 +1838,12 @@ end]], chunk, job, fn, tm, pcall, table.unpack)
         return true
     end
     function Util.gcFire(spam)
+        if Parry.signerReady() and isLive() then
+            if not canParryNow() then return "blocked" end
+            if not spam and not gateOpen() then return "blocked" end
+            if not spam then gateStart() end
+            return Parry.signedFire(spam)
+        end
         if type(GC.dispatcher) ~= "function" then return "unarmed" end
         if not isLive() then return "blocked" end
         if not canParryNow() then return "blocked" end
@@ -1752,6 +1909,12 @@ end]], chunk, job, fn, tm, pcall, table.unpack)
     end
     local function send(spam)
         if not isLive() then return "blocked" end
+        if Parry.signerReady() then
+            if not canParryNow() then return "blocked" end
+            if not spam and not gateOpen() then return "blocked" end
+            if not spam then gateStart() end
+            return Parry.signedFire(spam)
+        end
         local cap = Core.cap
         if not cap then return "unarmed" end
         if cap.gc then return Util.gcFire(spam) end
@@ -4770,6 +4933,13 @@ Gui.CAP:AddButton({ Text = "Replay test: fire (same signature)", Tooltip = "Send
     Func = function()
         local ok, err = Parry.replayFire()
         Notify("Replay test", ok and "Sent." or ("Not sent: " .. tostring(err)), 3)
+    end })
+Gui.CAP:AddButton({ Text = "Signer hunt (20s) - parry once", Tooltip = "Hooks the functions inside the game's parry code, waits for a real parry (press Parry yourself once, or let auto parry fire), and keeps the function that returns the signed packet string. From then on the script calls it itself to sign its own parries. Needs a match with a ball. Saves BladeBall/signer_hunt.txt and copies it: send that file if it says 'not found'.",
+    Func = function()
+        local ok, err = Parry.signerHunt(20, function(found, remote)
+            Notify("Signer hunt", found and (remote and "Signer found and remote caught: Remote parry now signs itself." or "Signer found but the remote wasn't caught - run it again.") or "No signer found - see BladeBall/signer_hunt.txt", 8)
+        end)
+        Notify("Signer hunt", ok and "Hooked. Parry once now." or ("Not started: " .. tostring(err)), 5)
     end })
 Gui.CAP:AddButton({ Text = "Key hunt (collect strings)", Tooltip = "Follows the parry function's own upvalues and constants (no memory scan, no hooks) and saves every string, buffer and large number it finds there to BladeBall/key_hunt.txt (a few seconds). Used offline to test which one keys the parry signature. Run it once in a match, then send the file with a parry spy recording.",
     Func = function()
