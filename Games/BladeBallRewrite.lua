@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.4"
+local SCRIPT_VERSION = "rewrite-0.8.5"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1064,7 +1064,7 @@ do
     -- server does with a repeated signature.
     local RP = { armed = false, remote = nil, sig = nil, counter = nil, names = nil, window = 0.5, sent = 0, nc = nil, fires = {} }
     local function rpFinish(remote, a, roles)
-        RP.remote, RP.args, RP.roles, RP.armed = remote, a, roles, false
+        RP.remote, RP.args, RP.roles, RP.armed, RP.caught_at = remote, a, roles, false, clock_()
         RP.counter = a[roles.counter]
         RP.window = roles.window and a[roles.window] or 0.5
         RP.sig = a[roles.tokens[1] or 0]
@@ -1152,6 +1152,18 @@ do
     -- through the game's own Net, read Net's own cache through getgc (plain name -> remote, including what PRY asked
     -- for), and what is left over -- hashed RemoteEvents nobody else owns and nobody on the client listens to -- is
     -- the parry remote. Writes BladeBall/remote_hunt.txt.
+    -- Net folder watcher, from script load: when each hashed remote showed up (the parry remote looks like it is only
+    -- created by the server once you parry, together with one other remote).
+    local NetWatch = { at_load = {}, added = {}, t0 = clock_() }
+    task.spawn(function()
+        local folder
+        pcall_(function() folder = ReplicatedStorage.Packages._Index["sleitnick_net@0.1.0"].net end)
+        if not folder then return end
+        for _, ch in ipairs(folder:GetChildren()) do NetWatch.at_load[ch] = true end
+        folder.ChildAdded:Connect(function(ch)
+            NetWatch.added[ch] = { t = clock_() - NetWatch.t0, since_parry = RP and RP.caught_at and (clock_() - RP.caught_at) or nil }
+        end)
+    end)
     function Parry.findRemote(done)
         if Parry.remoteHunting then return false end
         Parry.remoteHunting = true
@@ -1198,7 +1210,7 @@ do
             out(("Net asked for %d plain names, %d came back as a hashed remote%s"):format(asked, resolved,
                 okN and "" or (" (require(Net) failed: " .. tostring_(Net) .. ")")))
             -- every server has RE/<its JobId without dashes>, asked for by no readable script and heard by no one:
-            -- PRY's parry remote is Net:RemoteEvent(<JobId without dashes>)
+            -- checked against a caught parry (0.8.4): it is NOT the parry remote, kept only for the record
             local jid = tostring_(game.JobId):gsub("-", ""):lower()
             local jobRemote
             if okN and type_(Net) == "table" and #jid == 32 then
@@ -1224,7 +1236,7 @@ do
                 if okG and type_(list) == "table" then
                     for i = 1, #list do
                         local o = list[i]
-                        if type_(o) == "table" then
+                        if type_(o) == "table" and o ~= RP and o ~= NetWatch and o ~= NetWatch.added and o ~= NetWatch.at_load then
                             pcall_(function()
                                 local c = 0
                                 for k, v in next, o do
@@ -1260,15 +1272,24 @@ do
             out(("%d hashed RemoteEvents left over, %d with no client listener:"):format(#cands, #quiet))
             for _, c in ipairs(cands) do
                 local mark = (RP.remote and RP.remote == c.r) and "   <== the remote a parry was caught on" or ""
-                out(("  %s  listeners=%s  plain name=%s%s"):format(c.r.Name, c.listeners < 0 and "?" or tostring_(c.listeners),
-                    c.plain and ('"' .. c.plain .. '"') or "?", mark))
+                local a = NetWatch.added[c.r]
+                local when = NetWatch.at_load[c.r] and "there when the script loaded"
+                    or (a and ("appeared %.1fs after load"):format(a.t)) or "appeared before the watcher started"
+                out(("  %s  listeners=%s  plain name=%s  %s%s"):format(c.r.Name, c.listeners < 0 and "?" or tostring_(c.listeners),
+                    c.plain and ('"' .. c.plain .. '"') or "?", when, mark))
             end
             if RP.remote and not owner[RP.remote] then
                 out("the caught parry remote IS in the leftovers" .. (plainOf[RP.remote] and (', its plain name is "' .. plainOf[RP.remote] .. '"') or ""))
             elseif RP.remote then
                 out("the caught parry remote was claimed by " .. tostring_(owner[RP.remote]))
             end
-            Parry.foundRemote = jobRemote or (#quiet == 1 and quiet[1].r) or nil
+            local newOnes = {}
+            for ch, a in pairs(NetWatch.added) do
+                if ch.Parent == folder then newOnes[#newOnes + 1] = ("  %s (%s)  +%.1fs after load, owned by %s"):format(ch.Name, ch.ClassName, a.t, owner[ch] or "no plain name") end
+            end
+            out(("%d remotes were added to the Net folder after the script loaded:"):format(#newOnes))
+            for _, l in ipairs(newOnes) do out(l) end
+            Parry.foundRemote = (#quiet == 1 and quiet[1].r) or nil
             local text = ("==== remote hunt %s, JobId %s\n%s\n"):format(SCRIPT_VERSION, tostring_(game.JobId), table.concat(lines, "\n"))
             pcall_(function()
                 if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
