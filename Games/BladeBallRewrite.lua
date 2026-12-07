@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.5"
+local SCRIPT_VERSION = "rewrite-0.8.6"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1256,17 +1256,17 @@ do
             out(("getgc: %d hashed remotes found in tables under a plain name"):format(cached))
             -- 3. what's left: hashed RemoteEvents no plain name owns, and who listens to each
             local cands = {}
-            for _, ch in ipairs(folder:GetChildren()) do
+            for idx, ch in ipairs(folder:GetChildren()) do
                 if (ch.ClassName == "RemoteEvent" or ch.ClassName == "UnreliableRemoteEvent") and isHash(ch.Name) and not owner[ch] then
                     local nl = -1
                     if type_(getconnections) == "function" then
                         local okC, cs = pcall_(getconnections, ch.OnClientEvent)
                         if okC and type_(cs) == "table" then nl = #cs end
                     end
-                    cands[#cands + 1] = { r = ch, listeners = nl, plain = plainOf[ch] }
+                    cands[#cands + 1] = { r = ch, listeners = nl, plain = plainOf[ch], idx = idx }
                 end
             end
-            table.sort(cands, function(x, y) return (x.listeners == 0 and 0 or 1) < (y.listeners == 0 and 0 or 1) end)
+            table.sort(cands, function(x, y) return x.idx < y.idx end)
             local quiet = {}
             for _, c in ipairs(cands) do if c.listeners <= 0 then quiet[#quiet + 1] = c end end
             out(("%d hashed RemoteEvents left over, %d with no client listener:"):format(#cands, #quiet))
@@ -1275,7 +1275,7 @@ do
                 local a = NetWatch.added[c.r]
                 local when = NetWatch.at_load[c.r] and "there when the script loaded"
                     or (a and ("appeared %.1fs after load"):format(a.t)) or "appeared before the watcher started"
-                out(("  %s  listeners=%s  plain name=%s  %s%s"):format(c.r.Name, c.listeners < 0 and "?" or tostring_(c.listeners),
+                out(("  #%d  %s  listeners=%s  plain name=%s  %s%s"):format(c.idx, c.r.Name, c.listeners < 0 and "?" or tostring_(c.listeners),
                     c.plain and ('"' .. c.plain .. '"') or "?", when, mark))
             end
             if RP.remote and not owner[RP.remote] then
@@ -1289,7 +1289,12 @@ do
             end
             out(("%d remotes were added to the Net folder after the script loaded:"):format(#newOnes))
             for _, l in ipairs(newOnes) do out(l) end
-            Parry.foundRemote = (#quiet == 1 and quiet[1].r) or nil
+            -- two servers so far: the parry remote was the later-created of the two leftovers (higher GetChildren index)
+            Parry.foundRemote = quiet[#quiet] and quiet[#quiet].r or nil
+            if Parry.foundRemote then
+                out(("pick: %s (the later-created of %d)%s"):format(Parry.foundRemote.Name, #quiet,
+                    RP.remote and (RP.remote == Parry.foundRemote and "   RIGHT: matches the caught parry" or "   WRONG: the parry was caught on " .. RP.remote.Name) or ""))
+            end
             local text = ("==== remote hunt %s, JobId %s\n%s\n"):format(SCRIPT_VERSION, tostring_(game.JobId), table.concat(lines, "\n"))
             pcall_(function()
                 if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
