@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.7"
+local SCRIPT_VERSION = "rewrite-0.8.8"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1004,56 +1004,86 @@ do
         logp(("parry spy: %d calls -> BladeBall/parry_spy.txt (and the clipboard)"):format(#Spy.rows))
         if Parry.onSpyDone then pcall_(Parry.onSpyDone, #Spy.rows) end
     end
-    -- Key hunt: the parry signature is a 64 character digest keyed by something the game holds. This collects every
-    -- string of 16-128 printable characters from the game's tables, upvalues and constants (functions from the
-    -- SwordsController scripts first) into BladeBall/key_hunt.txt, to be tried offline as keys against the packets a
-    -- parry spy recorded. Nothing is sent anywhere.
+    -- Key hunt (0.8.8, no getgc): the parry signature is a 64 character HMAC keyed by something the game holds. This
+    -- starts at require(PRY) and follows its upvalues, constants and the tables/functions they hold (a few hundred
+    -- objects, depth-limited) and writes every string of 8-128 printable characters, every buffer (hex) and every
+    -- number to BladeBall/key_hunt.txt, to be tried offline as keys against the packets a parry spy recorded. It only
+    -- reads: no hooks, no memory scan, nothing is sent anywhere.
     function Parry.keyHunt(done)
-        if Parry.hunting or type_(getgc) ~= "function" then return false end
+        if Parry.hunting then return false end
+        local getups = Util.rGetUps()
+        local pry = Util.findPry()
+        if type_(getups) ~= "function" or not pry then return false end
+        local okR, entry = pcall_(require, pry)
+        if not okR or entry == nil then return false end
         Parry.hunting = true
         task.spawn(function()
-            local seen, out, n = {}, {}, 0
+            local seen, out, nodes = {}, {}, 0
+            local gconst = (debug and debug.getconstants) or getconstants
+            local function hex(b)
+                local ok, s = pcall_(function() return buffer.tostring(b) end)
+                if not ok or type_(s) ~= "string" then return "?" end
+                return (s:sub(1, 256):gsub(".", function(c) return ("%02x"):format(byte_(c)) end)) .. (#s > 256 and ("...(" .. #s .. " bytes)") or "")
+            end
             local function add(v, where)
-                if type_(v) == "string" and #v >= 16 and #v <= 128 and not seen[v] and not v:find("[^%w%p ]") then
-                    seen[v] = true
-                    n = n + 1
-                    if n <= 40000 then out[#out + 1] = where .. "\t" .. v end
+                if #out >= 20000 then return end
+                local t = typeof_(v)
+                if t == "string" then
+                    if #v >= 8 and #v <= 128 and not v:find("[^%w%p ]") and not seen[v] then
+                        seen[v] = true
+                        out[#out + 1] = where .. "\tstring\t" .. v
+                    end
+                elseif t == "buffer" then
+                    if not seen[v] then seen[v] = true; out[#out + 1] = where .. "\tbuffer\t" .. hex(v) end
+                elseif t == "number" then
+                    if v % 1 ~= 0 or math.abs(v) > 1000 then
+                        local key = "n" .. tostring_(v)
+                        if not seen[key] then seen[key] = true; out[#out + 1] = where .. "\tnumber\t" .. tostring_(v) end
+                    end
                 end
             end
-            local okG, list = pcall_(getgc, true)
-            local getups = Util.rGetUps()
-            local gconst = (debug and debug.getconstants) or getconstants
-            if okG and type_(list) == "table" then
-                for i = 1, #list do
-                    local o = list[i]
-                    local t = type_(o)
-                    if t == "table" then
+            local queue = { { entry, 0, "pry" } }
+            local head = 1
+            while head <= #queue and nodes < 600 do
+                local item = queue[head]; head = head + 1
+                local o, depth, path = item[1], item[2], item[3]
+                local t = typeof_(o)
+                if (t == "function" or t == "table") and not seen[o] then
+                    seen[o] = true
+                    nodes = nodes + 1
+                    if t == "function" then
+                        pcall_(function()
+                            for i, v in pairs(getups(o)) do
+                                add(v, path .. ".up" .. tostring_(i))
+                                local tv = typeof_(v)
+                                if (tv == "function" or tv == "table") and depth < 5 then queue[#queue + 1] = { v, depth + 1, path .. ".up" .. tostring_(i) } end
+                            end
+                        end)
+                        if type_(gconst) == "function" then
+                            pcall_(function() for i, v in pairs(gconst(o)) do add(v, path .. ".const" .. tostring_(i)) end end)
+                        end
+                    else
                         pcall_(function()
                             local c = 0
                             for k, v in next, o do
                                 c = c + 1
-                                if c > 400 then break end
-                                add(v, "table"); add(k, "tablekey")
+                                if c > 300 then break end
+                                add(v, path .. "[" .. tostring_(k) .. "]")
+                                local tv = typeof_(v)
+                                if (tv == "function" or tv == "table") and depth < 5 then queue[#queue + 1] = { v, depth + 1, path .. "[" .. tostring_(k) .. "]" } end
                             end
                         end)
-                    elseif t == "function" and type_(getups) == "function" then
-                        local okS, src = pcall_(debug.info, o, "s")
-                        local mine = okS and type_(src) == "string" and (src:find("SwordsController") or src:find("PRY"))
-                        if mine then
-                            pcall_(function() for _, v in pairs(getups(o)) do add(v, "upvalue") end end)
-                            if type_(gconst) == "function" then pcall_(function() for _, v in pairs(gconst(o)) do add(v, "const") end end) end
-                        end
                     end
-                    if i % 400 == 0 then task.wait() end
+                    if nodes % 40 == 0 then task.wait() end
                 end
             end
-            local text = ("==== key hunt %s, %d strings\n%s\n"):format(SCRIPT_VERSION, #out, table.concat(out, "\n"))
+            local text = ("==== key hunt %s, %d items from %d objects (no getgc)\n%s\n"):format(SCRIPT_VERSION, #out, nodes, table.concat(out, "\n"))
             pcall_(function()
                 if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
                 if writefile then writefile("BladeBall/key_hunt.txt", text) end
             end)
             Parry.hunting = false
-            logp(("key hunt: %d strings -> BladeBall/key_hunt.txt"):format(#out))
+            logp(("key hunt: %d items from %d objects -> BladeBall/key_hunt.txt"):format(#out, nodes))
             if done then pcall_(done, #out) end
         end)
         return true
@@ -4727,11 +4757,11 @@ Gui.CAP:AddButton({ Text = "Replay test: fire (same signature)", Tooltip = "Send
         local ok, err = Parry.replayFire()
         Notify("Replay test", ok and "Sent." or ("Not sent: " .. tostring(err)), 3)
     end })
-Gui.CAP:AddButton({ Text = "Key hunt (collect strings)", Tooltip = "Saves every string of 16-128 printable characters it can find in the game's memory to BladeBall/key_hunt.txt (can be a few MB, takes a few seconds). Used offline to test which one keys the parry signature. Run it once in a match, then send the file with a parry spy recording.",
+Gui.CAP:AddButton({ Text = "Key hunt (collect strings)", Tooltip = "Follows the parry function's own upvalues and constants (no memory scan, no hooks) and saves every string, buffer and large number it finds there to BladeBall/key_hunt.txt (a few seconds). Used offline to test which one keys the parry signature. Run it once in a match, then send the file with a parry spy recording.",
     Func = function()
         if Parry.keyHunt(function(n) Notify("Key hunt", ("Done: %d strings saved to BladeBall/key_hunt.txt"):format(n), 6) end) then
             Notify("Key hunt", "Collecting, a few seconds...", 3)
-        else Notify("Key hunt", "Already running, or getgc isn't available.", 3) end
+        else Notify("Key hunt", "Already running, or the parry function / getupvalues is not available.", 3) end
     end })
 Gui.CAP:AddToggle("RescuePress", {
     Text = "Rescue press", Default = true,
