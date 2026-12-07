@@ -1,5 +1,5 @@
 --// DEAD RAILS -----------------------------------------------------------------------------------
--- Game 7018190066 by RCM Games. Built on Ui3.
+-- Game 7018190066 by RCM Games. Built on Vanta (Ui3 repo).
 --
 -- How the game works (from its own client code):
 --   Guns      WeaponController._fireSingleBullet(gun, burst, opts) casts the pellets on the client from an origin
@@ -40,17 +40,28 @@ local function alive()
     return not Unloaded and Genv.__DeadRailsRun == RUN
 end
 
---// Ui3 \\--
+--// Vanta \\--
+-- Loaded from the newest commit of the Ui3 repo (pinned to its sha, so every Vanta file comes from the same commit).
 local Library
 do
     local ref = "main"
     local ok, sha = pcall(function()
         return HttpService:JSONDecode(game:HttpGet("https://api.github.com/repos/iamdookie1/Ui3/commits/main")).sha
     end)
-    if ok and sha then
+    if ok and type(sha) == "string" then
         ref = sha
     end
-    Library = loadstring(game:HttpGet(("https://raw.githubusercontent.com/iamdookie1/Ui3/%s/Ui.lua"):format(ref)))()
+    local base = ("https://raw.githubusercontent.com/iamdookie1/Ui3/%s/Vanta/"):format(ref)
+    local prev = Genv.VantaSource
+    Genv.VantaSource = base .. "src/"
+    local okL, lib = pcall(function()
+        return loadstring(game:HttpGet(base .. "init.lua"))()
+    end)
+    Genv.VantaSource = prev
+    if not okL then
+        error("Couldn't load Vanta: " .. tostring(lib), 0)
+    end
+    Library = lib
 end
 if not alive() then
     return
@@ -88,7 +99,7 @@ local function connect(signal, fn)
     return c
 end
 local function notify(text, seconds)
-    pcall(Library.Notify, Library, { Title = "DEAD RAILS", Description = text, Time = seconds or 3 })
+    pcall(Library.Notify, Library, { Title = "Dead Rails", Content = text, Duration = seconds or 3 })
 end
 local V3 = Vector3.new
 
@@ -1092,29 +1103,36 @@ end)
 
 --// Menu \\--
 local Window = Library:CreateWindow({
-    Title = "DEAD RAILS",
-    Footer = "dookie hub · Ui3",
-    Icon = "train-front",
-    Size = IsTouch and UDim2.fromOffset(520, 340) or UDim2.fromOffset(620, 480),
-    ConfigFolder = "Ui3/DeadRails",
+    Title = "dookie hub",
+    Subtitle = "Dead Rails",
+    Size = IsTouch and Vector2.new(620, 400) or Vector2.new(860, 580),
+    Keybind = Enum.KeyCode.RightControl,
+    Search = true,
 })
+-- Elements use the Settings keys as their flags, so configs save them under the same names.
 local function toggle(box, key, text, tip)
-    return box:AddToggle(key, { Text = text, Default = Settings[key], Tooltip = tip, Callback = function(v)
+    return box:AddToggle(key, { Text = text, Description = tip, Default = Settings[key], Callback = function(v)
+        Settings[key] = v
+    end })
+end
+local function module(tab, key, title, tip, side)
+    return tab:AddModule(key, { Title = title, Description = tip, Side = side, Default = Settings[key], Callback = function(v)
         Settings[key] = v
     end })
 end
 local function slider(box, key, text, min, max, rounding, suffix, tip)
-    return box:AddSlider(key, { Text = text, Default = Settings[key], Min = min, Max = max, Rounding = rounding, Suffix = suffix, Tooltip = tip, Callback = function(v)
+    return box:AddSlider(key, { Text = text, Description = tip, Default = Settings[key], Min = min, Max = max,
+        Increment = 1 / 10 ^ (rounding or 0), Suffix = suffix, Callback = function(v)
         Settings[key] = v
     end })
 end
 local function dropdown(box, key, text, values, tip)
-    return box:AddDropdown(key, { Text = text, Values = values, Default = Settings[key], Tooltip = tip, Callback = function(v)
+    return box:AddDropdown(key, { Text = text, Description = tip, Values = values, Default = Settings[key], Callback = function(v)
         Settings[key] = v
     end })
 end
 local function status(box, fn)
-    local l = box:AddLabel("...", true)
+    local l = box:AddLabel({ Text = "...", Color = "SubText" })
     task.spawn(function()
         while alive() do
             pcall(function()
@@ -1124,42 +1142,40 @@ local function status(box, fn)
         end
     end)
 end
-local function button(box, text, fn, tip)
-    box:AddButton({ Text = text, Func = function()
+local function button(box, text, fn)
+    box:AddButton(text, function()
         local ok, err = pcall(fn)
         if not ok then
             notify(tostring(err), 4)
         end
-    end, Tooltip = tip })
+    end)
 end
 
 do
-    local Tab = Window:AddTab("Combat", "crosshair", "Guns and melee")
-    local G = Tab:AddLeftGroupbox("Guns", "target")
-    toggle(G, "SilentAim", "Silent aim", "Your shots go straight at a part of the target in the circle that the shot can reach")
-    toggle(G, "SilentNoSpread", "No spread on silent shots", "Zeroes the gun's random spread and bloom for those shots so they land where aimed")
-    toggle(G, "Aimbot", "Aimbot (camera)", "Turns your camera onto the target")
-    toggle(G, "AimbotHold", "Only while right mouse is held")
-    slider(G, "AimSmooth", "Aimbot speed", 0.02, 1, 2, "")
-    toggle(G, "Triggerbot", "Triggerbot", "Fires when an enemy is under your crosshair")
-    toggle(G, "AutoReload", "Reload when empty")
-    local O = Tab:AddRightGroupbox("Targets", "users")
+    local Tab = Window:AddTab("Combat", "crosshair")
+    local G = module(Tab, "SilentAim", "Silent aim", "shots go straight at a reachable part of the target in the circle", "Left")
+    toggle(G, "SilentNoSpread", "No spread", "Zeroes the gun's random spread and bloom for those shots")
+    local A = module(Tab, "Aimbot", "Aimbot", "turns your camera onto the target", "Left")
+    toggle(A, "AimbotHold", "Only while right mouse is held")
+    slider(A, "AimSmooth", "Speed", 0.02, 1, 2, "")
+    module(Tab, "Triggerbot", "Triggerbot", "fires when an enemy is under your crosshair", "Left")
+    local O = Tab:AddSection({ Title = "Targets", Description = "Who silent aim and aimbot pick", Side = "Right" })
     slider(O, "AimFov", "Circle size", 30, 600, 0, " px")
     toggle(O, "ShowFov", "Show the circle")
     toggle(O, "VisibleOnly", "Only visible targets")
-    toggle(O, "AimPlayers", "Players too", "Also aim at other players (only matters where PvP is on)")
+    toggle(O, "AimPlayers", "Players too", "Only matters where PvP is on")
     dropdown(O, "AimPart", "Aim at", { "Head", "HumanoidRootPart", "UpperTorso", "Torso" })
     status(O, function()
         return "Target: " .. Aim.status
     end)
-    local M = Tab:AddRightGroupbox("Melee", "sword")
-    toggle(M, "MeleeAura", "Melee aura", "With a melee weapon out, swings by itself whenever an enemy is within that weapon's own reach (the game picks the target)")
+    local M = Tab:AddSection({ Title = "Melee and ammo", Side = "Right" })
+    toggle(M, "MeleeAura", "Melee aura", "Swings by itself when an enemy is within your melee weapon's reach")
+    toggle(M, "AutoReload", "Reload when empty")
 end
 
 do
-    local Tab = Window:AddTab("Items", "package", "Pick up, store, drag")
-    local P = Tab:AddLeftGroupbox("Auto pick up", "hand")
-    toggle(P, "AutoPickup", "Auto pick up", "Picks up items you walk past (within the game's 10 stud reach), with the game's own pickup")
+    local Tab = Window:AddTab("Items", "package")
+    local P = module(Tab, "AutoPickup", "Auto pick up", "picks up items you walk past, with the game's own pickup", "Left")
     toggle(P, "PickupBonds", "Bonds")
     toggle(P, "PickupAmmo", "Ammo")
     toggle(P, "PickupHealing", "Bandages and healing")
@@ -1167,11 +1183,11 @@ do
     status(P, function()
         return Items.status
     end)
-    local S = Tab:AddRightGroupbox("Sack and drag", "shopping-bag")
-    toggle(S, "AutoStore", "Auto store in sack", "With the Sack out, stores storable items you walk past")
-    toggle(S, "LongDrag", "Set drag distance", "Holds what you drag this far in front of the camera")
-    slider(S, "DragDistance", "Drag distance", 4, 40, 0, " studs")
-    button(S, "Drop dragged item in the firebox", function()
+    module(Tab, "AutoStore", "Auto store in sack", "with the Sack out, stores storable items you walk past", "Right")
+    local D = module(Tab, "LongDrag", "Drag distance", "holds what you drag this far in front of the camera", "Right")
+    slider(D, "DragDistance", "Distance", 4, 40, 0, " studs")
+    local F = Tab:AddSection({ Title = "Train", Side = "Left" })
+    button(F, "Drop dragged item in the firebox", function()
         local m = Items.dragged()
         local zone = Train.fuelZone()
         if not m then
@@ -1184,21 +1200,20 @@ do
         end
         m:PivotTo(CFrame.new(zone.Position + V3(0, 1, 0)))
         notify("Moved " .. m.Name .. " into the firebox", 3)
-    end, "The dragged item is simulated by your client, so it can be placed in the train's fuel zone")
+    end)
 end
 
 do
-    local Tab = Window:AddTab("See", "eye", "ESP and warnings")
-    local I = Tab:AddLeftGroupbox("Items", "gem")
-    toggle(I, "EspItems", "Item ESP", "Bonds always show while this is on")
+    local Tab = Window:AddTab("See", "eye")
+    local I = module(Tab, "EspItems", "Item ESP", "names and distance; bonds always show", "Left")
     toggle(I, "EspValuables", "Valuables (gold, silver...)")
     toggle(I, "EspAmmo", "Ammo")
     toggle(I, "EspHealing", "Healing")
     toggle(I, "EspOther", "Everything else")
-    toggle(I, "ShowSellPrice", "Show sell price", "Adds what each item sells for to its label, and shows the price of what you're dragging")
-    toggle(I, "SellPriceAll", "Price every sellable nearby", "Also labels sellable things the item ESP skips (corpses, loot already on the train)")
     slider(I, "EspMaxDistance", "Max distance", 50, 2000, 0, " studs")
-    local E = Tab:AddRightGroupbox("Enemies and players", "skull")
+    local P = module(Tab, "ShowSellPrice", "Sell prices", "what items sell for, and the price of what you're dragging", "Left")
+    toggle(P, "SellPriceAll", "Every sellable nearby", "Also corpses and loot already on the train")
+    local E = Tab:AddSection({ Title = "Enemies and players", Side = "Right" })
     toggle(E, "EspEnemies", "Enemies (health, distance)")
     toggle(E, "EspPlayers", "Players")
     toggle(E, "DangerWarn", "Warn: enemies behind, night")
@@ -1209,84 +1224,93 @@ do
 end
 
 do
-    local Tab = Window:AddTab("Move", "footprints", "On foot and mount tests")
-    local F = Tab:AddLeftGroupbox("On foot", "user")
+    local Tab = Window:AddTab("Move", "footprints")
+    local F = Tab:AddSection({ Title = "On foot", Side = "Left" })
     slider(F, "WalkScale", "Walk speed x", 0.5, 3, 2, "", "Multiplies the walk speed the game itself computes")
     toggle(F, "InfiniteStamina", "Infinite stamina (test)", "Tops up the client's stamina. The server can still correct it")
     status(F, function()
         return "Stamina: " .. Stamina.status
     end)
-    toggle(F, "FootFly", "Fly (test)", "WASD + Space / Ctrl (or Q) to go down")
-    slider(F, "FootFlySpeed", "Fly speed", 10, 150, 0, " studs/s")
-    toggle(F, "FootNoclip", "Noclip (test)")
-    local H = Tab:AddRightGroupbox("Mount tests (ride a horse first)", "rabbit")
-    toggle(H, "MountFly", "Mount fly", "WASD + Space / Ctrl (or Q). Moves the horse's physics directly")
-    slider(H, "MountFlySpeed", "Fly speed", 10, 200, 0, " studs/s")
-    toggle(H, "MountSpeed", "Mount speed", "Sets the horse's ground speed while you steer")
-    slider(H, "MountSpeedValue", "Ground speed", 10, 200, 0, " studs/s")
-    toggle(H, "MountHover", "Hover", "Holds the horse this high above the ground")
-    slider(H, "MountHoverHeight", "Hover height", 3, 100, 0, " studs")
-    toggle(H, "MountNoclip", "Mount noclip", "Turns off the horse's and your collisions (works only while you own its physics)")
-    local T = Tab:AddRightGroupbox("One-off tests and results", "flask-conical")
+    local FF = module(Tab, "FootFly", "Fly (test)", "WASD + Space / Ctrl (or Q) to go down", "Left")
+    slider(FF, "FootFlySpeed", "Speed", 10, 150, 0, " studs/s")
+    module(Tab, "FootNoclip", "Noclip (test)", "walk through walls", "Left")
+    local MF = module(Tab, "MountFly", "Mount fly", "ride a horse first; WASD + Space / Ctrl (or Q)", "Right")
+    slider(MF, "MountFlySpeed", "Speed", 10, 200, 0, " studs/s")
+    local MS = module(Tab, "MountSpeed", "Mount speed", "sets the horse's ground speed while you steer", "Right")
+    slider(MS, "MountSpeedValue", "Ground speed", 10, 200, 0, " studs/s")
+    local MH = module(Tab, "MountHover", "Hover", "holds the horse this high above the ground", "Right")
+    slider(MH, "MountHoverHeight", "Height", 3, 100, 0, " studs")
+    module(Tab, "MountNoclip", "Mount noclip", "no collisions for you and the horse (while you own its physics)", "Right")
+    local T = Tab:AddSection({ Title = "One-off tests", Description = "If the server puts you back, the log says how far", Side = "Left" })
     slider(T, "StepDistance", "Step distance", 2, 100, 0, " studs")
-    button(T, "Step forward", Move.step_forward, "Moves you (or the horse) instantly forward. If the server puts it back, the log says how far")
+    button(T, "Step forward", Move.step_forward)
     slider(T, "JumpPower", "Launch speed", 20, 300, 0, " studs/s")
     button(T, "Launch up", Move.jump)
-    button(T, "Reset results", Probe.reset)
     status(T, function()
         return Move.status .. "\n" .. Probe.status
     end)
     status(T, function()
         return #Probe.log > 0 and table.concat(Probe.log, "\n") or "No put-backs or ownership changes yet"
     end)
-    button(T, "Copy results", function()
-        local text = Probe.status .. "\n" .. table.concat(Probe.log, "\n")
-        if typeof(setclipboard) == "function" then
-            setclipboard(text)
-            notify("Copied", 2)
-        else
-            print(text)
-        end
-    end)
+    T:AddButtonRow({
+        { Text = "Reset results", Callback = Probe.reset },
+        { Text = "Copy results", Callback = function()
+            local text = Probe.status .. "\n" .. table.concat(Probe.log, "\n")
+            if typeof(setclipboard) == "function" then
+                setclipboard(text)
+                notify("Copied", 2)
+            else
+                print(text)
+            end
+        end },
+    })
 end
 
 do
-    local Tab = Window:AddTab("More", "settings", "World and script")
-    local W = Tab:AddLeftGroupbox("World (your screen only)", "sun")
+    local Tab = Window:AddTab("More", "sun")
+    local W = Tab:AddSection({ Title = "World", Description = "Your screen only", Side = "Left" })
     toggle(W, "Fullbright", "Fullbright")
     toggle(W, "NoFog", "No fog")
     toggle(W, "AlwaysDay", "Always day")
-    local S = Tab:AddRightGroupbox("Script", "settings")
+    local S = Tab:AddSection({ Title = "Script", Side = "Right" })
     toggle(S, "AntiAfk", "Anti-AFK")
-    button(S, "Rejoin", function()
-        game:GetService("TeleportService"):Teleport(game.PlaceId, LocalPlayer)
-    end)
-    button(S, "Server hop", function()
-        -- the emptiest public server of this place that isn't this one and has room
-        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(game.PlaceId)
-        local data = HttpService:JSONDecode(game:HttpGet(url))
-        local best
-        for _, s in data.data or {} do
-            if s.id ~= game.JobId and (s.playing or 0) < (s.maxPlayers or 0) and (not best or s.playing < best.playing) then
-                best = s
+    S:AddButtonRow({
+        { Text = "Rejoin", Callback = function()
+            game:GetService("TeleportService"):Teleport(game.PlaceId, LocalPlayer)
+        end },
+        { Text = "Server hop", Callback = function()
+            -- the emptiest public server of this place that isn't this one and has room
+            local ok, err = pcall(function()
+                local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(game.PlaceId)
+                local data = HttpService:JSONDecode(game:HttpGet(url))
+                local best
+                for _, sv in data.data or {} do
+                    if sv.id ~= game.JobId and (sv.playing or 0) < (sv.maxPlayers or 0) and (not best or sv.playing < best.playing) then
+                        best = sv
+                    end
+                end
+                if not best then
+                    notify("No other server with room", 3)
+                    return
+                end
+                notify(("Hopping to a server with %d players"):format(best.playing), 3)
+                game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, best.id, LocalPlayer)
+            end)
+            if not ok then
+                notify(tostring(err), 4)
             end
-        end
-        if not best then
-            notify("No other server with room", 3)
-            return
-        end
-        notify(("Hopping to a server with %d players"):format(best.playing), 3)
-        game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, best.id, LocalPlayer)
-    end, "Joins another public server of this place")
+        end },
+    })
     status(S, function()
         return Game.status .. (Frame.err and ("\nLast error: " .. Frame.err:sub(1, 120)) or "")
     end)
-    S:AddButton({ Text = "Unload", Func = function()
+    S:AddButton({ Text = "Unload", Confirm = true, Callback = function()
         if Genv.__DeadRailsUnload then
             Genv.__DeadRailsUnload()
         end
     end })
 end
+Window:AddSettingsTab({ Title = "Settings", Icon = "settings" })
 
 --// Unload \\--
 local function cleanup()
