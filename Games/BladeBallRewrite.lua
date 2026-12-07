@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.6"
+local SCRIPT_VERSION = "rewrite-0.8.7"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -257,7 +257,7 @@ do
 
     local S = {
         autoparry = false, triggerbot = false, parry_mode = "Remote",
-        one_parry_capture = true, parry_source = "Hook (forge)", rescue_press = true, preparry = false, preparry_range = 30, hp_preparry = true, dot_protect = true,
+        one_parry_capture = true, parry_source = "Game function", rescue_press = true, preparry = false, preparry_range = 30, hp_preparry = true, dot_protect = true,
         fast_follow = false,
         accuracy = 50, accuracy_base = 50, smart_timing = false,
         random_accuracy = false, random_accuracy_amount = 10,
@@ -4687,7 +4687,7 @@ Gui.CAP = Gui.Tabs.Parry:AddLeftGroupbox("Capture", "key-round")
 Gui.CapLabel = Gui.CAP:AddLabel("Capture: off (turn on auto parry or spam)", true)
 Gui.CAP:AddLabel("Parry once yourself: the hook reads that real parry (the real hash only, never the game's decoys) and auto parry takes over. A notification says when it has it.", true)
 Gui.CAP:AddDropdown("ParrySource", {
-    Values = { "Hook (forge)", "Game function", "Game handler only", "Game PRY only" }, Default = "Hook (forge)", Text = "Parry source",
+    Values = { "Hook (forge)", "Game function", "Game handler only", "Game PRY only" }, Default = "Game function", Text = "Parry source",
     Tooltip = "Game function: runs the game's own parry, found by itself: first its key-press handler (exactly what pressing your Parry key runs: animation, timing report and input report included), then PRY. Nothing is captured or forged, so it survives the game changing its packet. The handler uses your camera and cursor for aim; the curve mode still applies. Hook (forge): the old way, reads one real parry and forges the rest. Switching takes effect on the next parry.",
     Callback = function(v)
         S.parry_source = v
