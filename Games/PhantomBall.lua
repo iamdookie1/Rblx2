@@ -35,7 +35,12 @@
 -- and the time it needs to reach your range is worked out the way the server
 -- works out "early" (speed and acceleration). It presses inside the safe part
 -- of the window, so the server never flags it and the cooldown is never spent
--- on a miss.
+-- on a miss. Once the ball is close its flight is timed with the game's own
+-- movement step by step (curves and homing counted), the lead is the one way
+-- latency (half of GetNetworkPing's round trip), and the safety margin grows
+-- with how much your ping wobbles.
+--
+-- The menu is Vanta, from the Ui3 repo.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -69,10 +74,12 @@ local Parry = {
     Safety = 35,          -- ms: the press always goes at least this long (plus a frame) before the ball arrives
     PingComp = true,      -- play the ball forward by your latency
     PingScale = 1,
+    Simulate = true,      -- time the flight with the game's own movement (curves, homing) once it is close
     Clash = true,         -- clash handling (see ClashMode)
     ClashMode = "Smart",  -- Smart: timed presses, including just before the ball comes back / Spam: spam while in a clash
     ClashDistance = 45,   -- how close the other player has to be for a back and forth to count as a clash
-    Spam = false,         -- the spam key
+    Spam = false,         -- the spam switch
+    SpamHeld = false,     -- the spam key, while held
     SpamCps = 26,
     Method = "Game",      -- Game: the game's own Deflect / Direct: the parry packet, with the game's effects played here
 }
@@ -149,16 +156,41 @@ end
 
 --// where the ball really is ------------------------------------------------
 
-local function ping()
+-- GetNetworkPing is the round trip. It is smoothed (spikes don't throw the
+-- timing about) and its jitter kept, so the safety margin can cover a press
+-- that arrives a little later than usual.
+local PingAvg, PingJitter, PingAt = nil, 0, 0
+local function rawPing()
     local ok, value = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
-    return ok and type(value) == "number" and math.clamp(value, 0, 0.5) or 0.05
+    return ok and type(value) == "number" and math.clamp(value, 0, 1) or 0.1
 end
 
--- How long a press takes to reach the server: Roblox's ping, or what the game
--- itself measures from its ball snapshots if that is worse.
+local function samplePing()
+    local now = os.clock()
+    if PingAvg and now - PingAt < 1 / 30 then return end
+    PingAt = now
+    local value = rawPing()
+    if not PingAvg then PingAvg = value return end
+    PingJitter += (math.abs(value - PingAvg) - PingJitter) * 0.1
+    PingAvg += (value - PingAvg) * 0.15
+end
+
+local function ping()
+    samplePing()
+    return PingAvg or 0.1
+end
+
+local function jitter()
+    return math.clamp(PingJitter, 0, 0.06)
+end
+
+-- How long a press takes to reach the server: half the round trip, or the
+-- age the game itself measures on its ball snapshots (one way already) if
+-- that is worse. The old version used the full round trip, which played the
+-- ball half a ping too far and could press early enough to be flagged.
 local function latency()
     local measured = Game.BR and tonumber(Game.BR.smoothedAge) or 0
-    return math.clamp(math.max(ping(), measured), 0, 0.5)
+    return math.clamp(math.max(ping() * 0.5, measured), 0, 0.4)
 end
 
 -- Who the ball is after. Two places say so: the snapshots, and the target
@@ -193,9 +225,11 @@ local function ballState(dt)
     local last = history[#history]
     local root = myRoot()
     local target = ballTarget(last)
+    -- when the press lands the server has your position from the moment it
+    -- was sent (it travels with the same one way delay), so that is now
     local aimAt
     if target == LocalPlayer.UserId and root then
-        aimAt = root.Position - root.AssemblyLinearVelocity * lead
+        aimAt = root.Position
     end
     local pos
     if at >= last.serverTime then
@@ -224,7 +258,7 @@ local function ballState(dt)
     return {
         Pos = pos, Speed = speed, Accel = accel, Target = target,
         Grace = last.grace == true, Locked = last.locked == true, Snap = last, Lead = lead,
-        Me = aimAt or (root and root.Position),
+        Me = aimAt or (root and root.Position), At = at,
     }
 end
 
@@ -234,6 +268,43 @@ local function eta(gap, speed, accel)
     if accel > 1e-4 then return (-speed + math.sqrt(speed * speed + 2 * accel * gap)) / accel end
     if speed > 1e-4 then return gap / speed end
     return math.huge
+end
+
+-- Seconds until the ball is inside `range` of `me`, played forward with the
+-- game's own movement, so curves and homing are counted (a straight line
+-- guess is too early on a curve and too late on a ball that cuts in). Steps
+-- through the flight, then narrows the crossing down. nil if it can't.
+local function flightTime(state, me, range, guess)
+    local br, last = Game.BR, state.Snap
+    if not br or type(br.SimulateFrom) ~= "function" or not last or not state.At then return nil end
+    local base = state.At - last.serverTime
+    if base < 0 then return nil end
+    local function gap(dt)
+        local ok, p = pcall(br.SimulateFrom, br, last, base + dt, me, 1)
+        if not ok or typeof(p) ~= "Vector3" then return nil end
+        return (p - me).Magnitude - range
+    end
+    local g = gap(0)
+    if not g then return nil end
+    if g <= 0 then return 0 end
+    local horizon = math.clamp((guess or 0.5) * 2 + 0.1, 0.15, 1.5)
+    local step = math.clamp(horizon / 24, 1 / 240, 1 / 30)
+    local prev, t = 0, step
+    while t <= horizon + 1e-6 do
+        g = gap(t)
+        if not g then return nil end
+        if g <= 0 then
+            local lo, hi = prev, t
+            for _ = 1, 6 do
+                local mid = (lo + hi) * 0.5
+                local gm = gap(mid)
+                if gm and gm <= 0 then hi = mid else lo = mid end
+            end
+            return hi
+        end
+        prev, t = t, t + step
+    end
+    return nil
 end
 
 -- the server's parry window for this speed
@@ -610,15 +681,22 @@ local function decide(state, root, dt)
     local me = state.Me or root.Position
     local dist = (state.Pos - me).Magnitude
     local t = eta(dist - myRange(), state.Speed, state.Accel)
+    local mine = state.Target == LocalPlayer.UserId
+    -- close enough to matter: the real flight, curve and homing included
+    Stats.Simulated = false
+    if mine and Parry.Simulate and t < w * 2 + 0.25 then
+        local sim = flightTime(state, me, myRange(), t)
+        if sim then t, Stats.Simulated = sim, true end
+    end
     -- the press has to beat the ball by at least a frame and the safety
-    -- margin, and never so early that the window closes before it arrives
-    local floor = math.max(dt, 1 / 240) * 1.5 + Parry.Safety / 1000
+    -- margin (plus how much your ping is wobbling), and never so early that
+    -- the window closes before it arrives
+    local floor = math.max(dt, 1 / 240) * 1.5 + Parry.Safety / 1000 + jitter()
     local limit = math.min(math.max(w * Parry.Timing, floor), w * 0.85)
     if clash and Parry.ClashMode == "Smart" then limit = w * 0.9 end
     Stats.LastEta, Stats.LastWindow, Stats.Clash, Stats.Speed, Stats.Distance, Stats.Limit = t, w, clash, state.Speed, dist, limit
     Stats.Partner = partner
 
-    local mine = state.Target == LocalPlayer.UserId
     if mine then
         if not Parry.Enabled then
             Stats.Status = "ball on you"
@@ -700,7 +778,7 @@ local function frameStep(dt, phase)
         -- spam: the key, the on screen button, or a clash in spam mode; an
         -- exact rate however the frame rate goes
         local clashSpam = Parry.Enabled and Parry.Clash and Parry.ClashMode == "Spam" and Stats.Clash
-        if root and (Parry.Spam or Pad.Held or Pad.Locked or clashSpam) then
+        if root and (Parry.Spam or Parry.SpamHeld or Pad.Held or Pad.Locked or clashSpam) then
             SpamDebt += dt * math.clamp(Parry.SpamCps, 1, 40)
             local sent = 0
             while SpamDebt >= 1 and sent < 4 do
@@ -1087,7 +1165,7 @@ end
 local function unload()
     if Unloaded then return end
     Unloaded = true
-    Parry.Enabled, Parry.Spam, Aim.Enabled = false, false, false
+    Parry.Enabled, Parry.Spam, Parry.SpamHeld, Aim.Enabled = false, false, false, false
     -- the server hears your real camera again
     local cam = Workspace.CurrentCamera
     if cam then pcall(sendCamera, cam.CFrame) end
@@ -1106,17 +1184,32 @@ Genv.__PhantomBallStop = function()
     if Library then pcall(function() Library:Unload() end) end
 end
 
---// ui -------------------------------------------------------------------------------
+--// ui (Vanta, from the Ui3 repo) ---------------------------------------------------
+-- Pinned to the newest commit of Ui3 so every Vanta file comes from the same one.
 
-Library = loadstring(game:HttpGet('https://raw.githubusercontent.com/iamdookie1/Ui3/main/Ui.lua'))()
+do
+    local ref = "main"
+    local ok, sha = pcall(function()
+        return HttpService:JSONDecode(game:HttpGet("https://api.github.com/repos/iamdookie1/Ui3/commits/main")).sha
+    end)
+    if ok and type(sha) == "string" then ref = sha end
+    local base = ("https://raw.githubusercontent.com/iamdookie1/Ui3/%s/Vanta/"):format(ref)
+    local prev = Genv.VantaSource
+    Genv.VantaSource = base .. "src/"
+    local okL, lib = pcall(function() return loadstring(game:HttpGet(base .. "init.lua"))() end)
+    Genv.VantaSource = prev
+    if not okL then
+        unload()
+        error("Phantom Ball: couldn't load Vanta: " .. tostring(lib), 0)
+    end
+    Library = lib
+end
 
 local Window = Library:CreateWindow({
-    Title = 'Phantom Ball',
-    Footer = 'auto parry',
-    Icon = 'swords',
-    ToggleKeybind = Enum.KeyCode.RightShift,
-    Theme = 'Ember',
-    ConfigFolder = 'PhantomBall',
+    Title = "Phantom Ball",
+    Subtitle = "auto parry",
+    Keybind = Enum.KeyCode.RightShift,
+    Size = Vector2.new(860, 600),
 })
 
 Library:OnUnload(unload)
@@ -1130,115 +1223,131 @@ local function every(interval, fn)
     end)
 end
 
-do
-    local Tab = Window:AddTab('Parry', 'shield', 'Auto parry, clash and spam')
+local function playerNames()
+    local list = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then list[#list + 1] = player.Name end
+    end
+    table.sort(list, function(a, b) return a:lower() < b:lower() end)
+    return list
+end
 
-    local overview = Tab:AddBigGroupbox('Overview', 'gauge')
-    local cards = overview:AddStatCards('pb_stats', {
-        Cards = {
-            { Title = 'Parries', Value = '0', Icon = 'shield-check' },
-            { Title = 'Presses', Value = '0', Icon = 'mouse-pointer-click' },
-            { Title = 'Lives lost', Value = '0', Icon = 'heart-crack' },
-            { Title = 'Ball speed', Value = '-', Icon = 'gauge' },
-        },
-    })
-    local status = overview:AddLabel('status: loading', true)
+do
+    local Tab = Window:AddTab("Parry", "shield")
+
+    local overview = Tab:AddSection({ Title = "Overview", Description = "What auto parry is doing", Side = "Left" })
+    local counts = overview:AddParagraph({ Title = "Parries 0   Presses 0   Lives lost 0", Content = "" })
+    local status = overview:AddLabel({ Text = "status: loading", Color = "SubText" })
     every(0.15, function()
-        cards:SetValue('Parries', tostring(Stats.Parries))
-        cards:SetValue('Presses', tostring(Stats.Presses) .. ((Stats.Spam or 0) > 0 and (" +" .. Stats.Spam) or ""))
-        cards:SetValue('Lives lost', tostring(Stats.Misses))
-        cards:SetValue('Ball speed', Stats.Speed and ("%.0f"):format(Stats.Speed) or '-')
-        status:SetText(("status: %s\nping %.0fms   %s"):format(Stats.Status, ping() * 1000,
-            deflect() and "using the game's block" or "block ability not found yet (direct packet)"))
+        local tries = Stats.Parries + Stats.Misses
+        counts:SetTitle(("Parries %d   Presses %d%s   Lives lost %d%s"):format(
+            Stats.Parries, Stats.Presses, (Stats.Spam or 0) > 0 and (" +" .. Stats.Spam) or "", Stats.Misses,
+            tries > 0 and ("   (%.0f%% saved)"):format(Stats.Parries / tries * 100) or ""))
+        counts:SetContent(("ball %s studs/s   ping %.0fms ±%.0f   one way %.0fms   %s%s"):format(
+            Stats.Speed and ("%.0f"):format(Stats.Speed) or "-", ping() * 1000, jitter() * 1000, latency() * 1000,
+            deflect() and "game's block" or "direct packet",
+            Stats.Simulated and "   curve timed" or ""))
+        status:SetText("status: " .. tostring(Stats.Status))
     end)
 
-    local parry = Tab:AddLeftGroupbox('Auto parry', 'shield')
-    parry:AddToggle('pb_parry', {
-        Text = 'Auto parry',
+    local parry = Tab:AddModule("pb_parry", {
+        Title = "Auto parry",
+        Description = "blocks the ball inside the safe part of the server's window",
+        Side = "Left",
         Default = Parry.Enabled,
         Callback = function(v) Parry.Enabled = v end,
-    }):AddKeyPicker('pb_parry_key', { Default = 'None', Mode = 'Toggle', SyncToggleState = true, Text = 'Auto parry' })
-    parry:AddSlider('pb_timing', {
-        Text = 'Press at (share of the window)',
-        Tooltip = 'how far away the ball may be when it presses, as a share of the server\'s parry window. the server flags a press past 30% as early, so 0.15 - 0.28 is the safe range. lower is later',
-        Min = 0.05, Max = 0.6, Default = Parry.Timing, Rounding = 2,
+    })
+    parry:AddKeybind("pb_parry_key", { Text = "Key", Default = "None", Bind = parry })
+    parry:AddSlider("pb_timing", {
+        Text = "Press at (share of the window)",
+        Min = 0.05, Max = 0.6, Default = Parry.Timing, Increment = 0.01,
         Callback = function(v) Parry.Timing = v end,
     })
-    parry:AddSlider('pb_safety', {
-        Text = 'Safety margin',
-        Tooltip = 'the press always goes at least this long, plus a frame, before the ball reaches you, whatever the share above says. this is what keeps a very fast ball from slipping past between two frames',
-        Min = 0, Max = 120, Default = Parry.Safety, Rounding = 0, Suffix = 'ms',
+    parry:AddLabel({ Text = "The server flags a press past 0.30 as early; 0.15 - 0.28 is safe. Lower is later.", Color = "SubText" })
+    parry:AddSlider("pb_safety", {
+        Text = "Safety margin",
+        Min = 0, Max = 120, Default = Parry.Safety, Increment = 1, Suffix = "ms",
         Callback = function(v) Parry.Safety = v end,
     })
-    parry:AddToggle('pb_pingcomp', {
-        Text = 'Ping compensation',
-        Tooltip = 'plays the ball forward by your latency (roblox\'s ping, or what the game measures off its ball updates if worse), to where it is when the server gets the press',
+    local adv = parry:AddGroup({ Title = "Timing", Collapsed = true })
+    adv:AddToggle("pb_sim", {
+        Text = "Curve-aware timing",
+        Description = "times the last stretch with the game's own ball movement",
+        Default = Parry.Simulate,
+        Callback = function(v) Parry.Simulate = v end,
+    })
+    adv:AddToggle("pb_pingcomp", {
+        Text = "Ping compensation",
+        Description = "plays the ball forward by your one way latency",
         Default = Parry.PingComp,
         Callback = function(v) Parry.PingComp = v end,
     })
-    parry:AddSlider('pb_pingscale', {
-        Text = 'Ping scale',
-        Min = 0, Max = 2, Default = Parry.PingScale, Rounding = 2, Suffix = 'x',
+    adv:AddSlider("pb_pingscale", {
+        Text = "Ping scale",
+        Min = 0, Max = 2, Default = Parry.PingScale, Increment = 0.05, Suffix = "x",
         Callback = function(v) Parry.PingScale = v end,
     })
-    parry:AddDropdown('pb_method', {
-        Text = 'Press with',
-        Tooltip = 'game: the game\'s own block. direct: sends the same packet straight to the parry remote, and plays what the game would (block animation, feedback, hit sound and effect, cooldown on the button)',
-        Values = { 'Game', 'Direct' },
+    adv:AddDropdown("pb_method", {
+        Text = "Press with",
+        Values = { "Game", "Direct" },
         Default = Parry.Method,
         Callback = function(v) Parry.Method = v or "Game" end,
     })
 
-    local clash = Tab:AddRightGroupbox('Clash', 'zap')
-    clash:AddToggle('pb_clash', {
-        Text = 'Auto clash',
-        Tooltip = 'a clash is you and one other player sending it back and forth: both parried in the last moment and they are close. told by the game\'s own parry announcements, and the game\'s own clash check',
+    local clash = Tab:AddModule("pb_clash", {
+        Title = "Auto clash",
+        Description = "handles back and forth with one other player",
+        Side = "Right",
         Default = Parry.Clash,
         Callback = function(v) Parry.Clash = v end,
     })
-    clash:AddDropdown('pb_clash_mode', {
-        Text = 'In a clash',
-        Tooltip = 'smart: presses the moment the ball is yours, and presses ahead while it is on your partner so your window is already open when it comes back (only when the server counts it as a clash too). spam: spams the block for as long as the clash lasts',
-        Values = { 'Smart', 'Spam' },
+    clash:AddDropdown("pb_clash_mode", {
+        Text = "In a clash",
+        Values = { "Smart", "Spam" },
         Default = Parry.ClashMode,
         Callback = function(v) Parry.ClashMode = v or "Smart" end,
     })
-    clash:AddSlider('pb_clash_dist', {
-        Text = 'Clash distance',
-        Min = 15, Max = 80, Default = Parry.ClashDistance, Rounding = 0, Suffix = ' studs',
+    clash:AddSlider("pb_clash_dist", {
+        Text = "Clash distance",
+        Min = 15, Max = 80, Default = Parry.ClashDistance, Increment = 1, Suffix = " studs",
         Callback = function(v) Parry.ClashDistance = v end,
     })
-    local clashStatus = clash:AddLabel('clash: -', true)
+    local clashStatus = clash:AddLabel({ Text = "clash: none", Color = "SubText" })
     every(0.2, function()
         clashStatus:SetText(Stats.Clash and Stats.Partner and ("clash: with " .. Stats.Partner.DisplayName) or "clash: none")
     end)
 
-    local spam = Tab:AddRightGroupbox('Spam', 'mouse-pointer-click')
-    spam:AddToggle('pb_spam', {
-        Text = 'Spam',
-        Tooltip = 'presses the block over and over while on (hold the key by default)',
+    local spam = Tab:AddSection({ Title = "Spam", Description = "Presses the block over and over", Side = "Right" })
+    spam:AddToggle("pb_spam", {
+        Text = "Spam",
         Default = false,
         Callback = function(v) Parry.Spam = v end,
-    }):AddKeyPicker('pb_spam_key', { Default = 'None', Mode = 'Hold', SyncToggleState = true, Text = 'Spam' })
-    spam:AddSlider('pb_cps', {
-        Text = 'Clicks a second',
-        Tooltip = 'the game counts 25 a second as real; spam runs a little over, and the game\'s own count is kept under its limit so every packet still counts',
-        Min = 5, Max = 30, Default = Parry.SpamCps, Rounding = 0, Suffix = '/s',
+    })
+    spam:AddKeybind("pb_spam_key", {
+        Text = "Spam while held",
+        Default = "None",
+        Mode = "Hold",
+        Callback = function(state) Parry.SpamHeld = state == true end,
+    })
+    spam:AddSlider("pb_cps", {
+        Text = "Clicks a second",
+        Min = 5, Max = 30, Default = Parry.SpamCps, Increment = 1, Suffix = "/s",
         Callback = function(v)
             Parry.SpamCps = v
             paintPad()
         end,
     })
-    spam:AddToggle('pb_pad', {
-        Text = 'Spam button on screen',
-        Tooltip = 'a small button for touch screens: hold it to spam, drag it by the bar on top, lock keeps it spamming',
-        Default = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled,
+    local touch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+    spam:AddToggle("pb_pad", {
+        Text = "Spam button on screen",
+        Description = "hold to spam, drag by the bar, lock keeps it going",
+        Default = touch,
         Callback = function(v) setPad(v) end,
     })
-    if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then setPad(true) end
-    spam:AddSlider('pb_pad_size', {
-        Text = 'Button size',
-        Min = 44, Max = 140, Default = Pad.Size, Rounding = 0, Suffix = 'px',
+    if touch then setPad(true) end
+    spam:AddSlider("pb_pad_size", {
+        Text = "Button size",
+        Min = 44, Max = 140, Default = Pad.Size, Increment = 1, Suffix = "px",
         Callback = function(v)
             Pad.Size = v
             layoutPad()
@@ -1247,72 +1356,67 @@ do
 end
 
 do
-    local Tab = Window:AddTab('Aim', 'crosshair', 'Choose who gets the ball')
+    local Tab = Window:AddTab("Aim", "crosshair")
 
-    local aim = Tab:AddLeftGroupbox('Ball aim', 'crosshair')
-    aim:AddToggle('pb_aim', {
-        Text = 'Aim the ball',
-        Tooltip = 'the server sends the ball to whoever your camera faces, as it last heard it. this tells it your camera faces the chosen player; your real camera does not move',
+    local aim = Tab:AddModule("pb_aim", {
+        Title = "Aim the ball",
+        Description = "the server sends it where your camera faces; this tells it you face the chosen player",
+        Side = "Left",
         Default = Aim.Enabled,
         Callback = function(v) Aim.Enabled = v end,
-    }):AddKeyPicker('pb_aim_key', { Default = 'None', Mode = 'Toggle', SyncToggleState = true, Text = 'Aim' })
-    aim:AddDropdown('pb_aim_mode', {
-        Text = 'Send it to',
-        Values = { 'Farthest', 'Closest', 'Random', 'Player' },
+    })
+    aim:AddKeybind("pb_aim_key", { Text = "Key", Default = "None", Bind = aim })
+    aim:AddDropdown("pb_aim_mode", {
+        Text = "Send it to",
+        Values = { "Farthest", "Closest", "Random", "Player" },
         Default = Aim.Mode,
         Callback = function(v) Aim.Mode = v or "Farthest" end,
     })
-    local names = {}
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= LocalPlayer then names[#names + 1] = player.Name end
-    end
-    local playerDrop = aim:AddDropdown('pb_aim_player', {
-        Text = 'Player',
-        Values = names,
-        Tooltip = 'for "Player": who gets it (falls back to the farthest if they are out)',
+    local playerDrop = aim:AddDropdown("pb_aim_player", {
+        Text = "Player (for \"Player\")",
+        Values = playerNames(),
+        AllowNone = true,
+        Searchable = true,
         Callback = function(v) Aim.Player = v end,
     })
-    local function refresh()
-        local list = {}
-        for _, player in ipairs(Players:GetPlayers()) do
-            if player ~= LocalPlayer then list[#list + 1] = player.Name end
-        end
-        table.sort(list)
-        pcall(function() playerDrop:SetValues(list) end)
-    end
+    local function refresh() pcall(function() playerDrop:SetValues(playerNames()) end) end
     track(Players.PlayerAdded:Connect(refresh))
     track(Players.PlayerRemoving:Connect(function() task.defer(refresh) end))
-    aim:AddToggle('pb_aim_packet', {
-        Text = 'Aim the parry packet too',
-        Tooltip = 'the parry itself also carries a camera; this turns it the same way (needs hookmetamethod)',
+    aim:AddToggle("pb_aim_packet", {
+        Text = "Aim the parry packet too",
+        Description = "needs hookmetamethod",
         Default = Aim.Packet,
         Callback = function(v) Aim.Packet = v end,
     })
-    local aimStatus = aim:AddLabel('aim: off', true)
+    local aimStatus = aim:AddLabel({ Text = "aim: off", Color = "SubText" })
     every(0.25, function()
         aimStatus:SetText(not Aim.Enabled and "aim: off"
             or (AimTarget and ("aim: sending it to " .. AimTarget.DisplayName .. " (@" .. AimTarget.Name .. ")"))
             or "aim: nobody to send it to")
     end)
-    aim:AddLabel('Teammates, cloaked players and players out of lives are never picked. A Dark Sealed player always gets it, that is the game\'s rule.', true)
+
+    local rules = Tab:AddSection({ Title = "Rules", Side = "Right" })
+    rules:AddLabel("Teammates, cloaked players and players out of lives are never picked. A Dark Sealed player always gets it, that is the game's rule.")
 end
 
 do
-    local Tab = Window:AddTab('Visuals', 'eye', 'Ball, path, target and timing')
+    local Tab = Window:AddTab("Visuals", "eye")
 
-    local look = Tab:AddLeftGroupbox('Ball', 'circle')
-    look:AddToggle('pb_v_ball', { Text = 'Highlight the ball', Default = Visual.Ball, Callback = function(v) Visual.Ball = v end })
-        :AddColorPicker('pb_v_ball_c', { Default = Visual.BallColor, Title = 'Ball', Callback = function(c) Visual.BallColor = c end })
-    look:AddLabel('On you'):AddColorPicker('pb_v_mine_c', { Default = Visual.MineColor, Title = 'On you', Callback = function(c) Visual.MineColor = c end })
-    look:AddToggle('pb_v_path', { Text = 'Predicted path', Tooltip = 'where the ball goes over the next 0.8s, from the game\'s own movement', Default = Visual.Path, Callback = function(v) Visual.Path = v end })
-        :AddColorPicker('pb_v_path_c', { Default = Visual.PathColor, Title = 'Path', Callback = function(c) Visual.PathColor = c end })
-    look:AddToggle('pb_v_tracer', { Text = 'Target tracer', Default = Visual.Tracer, Callback = function(v) Visual.Tracer = v end })
-        :AddColorPicker('pb_v_tracer_c', { Default = Visual.TracerColor, Title = 'Tracer', Callback = function(c) Visual.TracerColor = c end })
+    local look = Tab:AddSection({ Title = "Ball", Description = "The ball, its path and target", Side = "Left" })
+    look:AddToggle("pb_v_ball", { Text = "Highlight the ball", Default = Visual.Ball, Callback = function(v) Visual.Ball = v end })
+    look:AddColorPicker("pb_v_ball_c", { Text = "Ball color", Default = Visual.BallColor, Callback = function(c) Visual.BallColor = c end })
+    look:AddColorPicker("pb_v_mine_c", { Text = "On you", Default = Visual.MineColor, Callback = function(c) Visual.MineColor = c end })
+    look:AddToggle("pb_v_path", { Text = "Predicted path", Description = "the next 0.8s, from the game's own movement", Default = Visual.Path, Callback = function(v) Visual.Path = v end })
+    look:AddColorPicker("pb_v_path_c", { Text = "Path color", Default = Visual.PathColor, Callback = function(c) Visual.PathColor = c end })
+    look:AddToggle("pb_v_tracer", { Text = "Target tracer", Default = Visual.Tracer, Callback = function(v) Visual.Tracer = v end })
+    look:AddColorPicker("pb_v_tracer_c", { Text = "Tracer color", Default = Visual.TracerColor, Callback = function(c) Visual.TracerColor = c end })
 
-    local hud = Tab:AddRightGroupbox('You', 'user')
-    hud:AddToggle('pb_v_hud', { Text = 'Timing bar', Tooltip = 'the ball\'s time to reach you against the parry window; green is where auto parry presses', Default = Visual.Hud, Callback = function(v) Visual.Hud = v end })
-    hud:AddToggle('pb_v_range', { Text = 'My parry range', Default = Visual.Range, Callback = function(v) Visual.Range = v end })
-        :AddColorPicker('pb_v_range_c', { Default = Visual.RangeColor, Title = 'Range', Callback = function(c) Visual.RangeColor = c end })
-    hud:AddToggle('pb_v_ranges', { Text = 'Everyone\'s range', Tooltip = 'parry range over each player; orange is grown by Resilience', Default = Visual.Ranges, Callback = function(v) Visual.Ranges = v end })
-    if not HasDrawing then hud:AddLabel('This executor has no Drawing library: the path, tracer and timing bar can\'t show.', true) end
+    local hud = Tab:AddSection({ Title = "You", Description = "Timing and ranges", Side = "Right" })
+    hud:AddToggle("pb_v_hud", { Text = "Timing bar", Description = "green is where auto parry presses", Default = Visual.Hud, Callback = function(v) Visual.Hud = v end })
+    hud:AddToggle("pb_v_range", { Text = "My parry range", Default = Visual.Range, Callback = function(v) Visual.Range = v end })
+    hud:AddColorPicker("pb_v_range_c", { Text = "Range color", Default = Visual.RangeColor, Callback = function(c) Visual.RangeColor = c end })
+    hud:AddToggle("pb_v_ranges", { Text = "Everyone's range", Description = "orange is grown by Resilience", Default = Visual.Ranges, Callback = function(v) Visual.Ranges = v end })
+    if not HasDrawing then hud:AddLabel({ Text = "This executor has no Drawing library: the path, tracer and timing bar can't show.", Color = "SubText" }) end
 end
+
+Window:AddSettingsTab({ Title = "Settings", Icon = "settings" })
