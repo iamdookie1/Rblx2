@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.6"
+local SCRIPT_VERSION = "rewrite-0.8.7"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -257,7 +257,7 @@ do
 
     local S = {
         autoparry = false, triggerbot = false, parry_mode = "Remote",
-        one_parry_capture = true, parry_source = "Hook (forge)", rescue_press = true, preparry = false, preparry_range = 30, hp_preparry = true, dot_protect = true,
+        one_parry_capture = true, parry_source = "Game function", rescue_press = true, preparry = false, preparry_range = 30, hp_preparry = true, dot_protect = true,
         fast_follow = false,
         accuracy = 50, accuracy_base = 50, smart_timing = false,
         random_accuracy = false, random_accuracy_amount = 10,
@@ -1512,20 +1512,40 @@ do
         end
         return hasCS and hasBase and hasAC
     end
-    -- The game binds its parry to UserInputService.InputBegan: that connection's function holds the handler (the
-    -- same one a key press runs, sword/animation/ParryFuncTiming/BlockPressInput and all) as an upvalue.
+    -- SwordsController binds one parry handler (v190: sword, animation, ParryFuncTiming, PRY and all) to three inputs,
+    -- each connection holding it as an upvalue: every GuiButton tagged "BlockButton" (Activated, or MouseButton1Up on
+    -- mobile), UserInputService.InputBegan (the Block bind) and UserInputService.TouchTapInWorld. The tagged buttons
+    -- come first: their connections are the game's alone, so the first match is the handler.
+    function Util.handlerSignals()
+        local list = {}
+        pcall(function()
+            for _, b in ipairs(CollectionService:GetTagged("BlockButton")) do
+                if b:IsA("GuiButton") then
+                    list[#list + 1] = { "BlockButton " .. b.Name .. ".Activated", b.Activated }
+                    list[#list + 1] = { "BlockButton " .. b.Name .. ".MouseButton1Up", b.MouseButton1Up }
+                end
+            end
+        end)
+        list[#list + 1] = { "InputBegan", UserInputService.InputBegan }
+        list[#list + 1] = { "TouchTapInWorld", UserInputService.TouchTapInWorld }
+        return list
+    end
     function Util.findHandlerConn()
         local getups = Util.rGetUps()
         if type(getconnections) ~= "function" or type(getups) ~= "function" then return nil end
-        local ok, conns = pcall(getconnections, UserInputService.InputBegan)
-        if not ok or type(conns) ~= "table" then return nil end
-        for _, c in pairs(conns) do
-            local okF, f = pcall(function() return c.Function end)
-            if okF and type(f) == "function" and GC.is_lua(f) then
-                local okU, ups = pcall(getups, f)
-                if okU and type(ups) == "table" then
-                    for _, v in pairs(ups) do
-                        if type(v) == "function" and Util.isHandler(v) then return v end
+        for _, sig in ipairs(Util.handlerSignals()) do
+            local ok, conns = pcall(getconnections, sig[2])
+            if ok and type(conns) == "table" then
+                for _, c in pairs(conns) do
+                    local okF, f = pcall(function() return c.Function end)
+                    if okF and type(f) == "function" and GC.is_lua(f) then
+                        if Util.isHandler(f) then Util.handlerFrom = sig[1]; return f end
+                        local okU, ups = pcall(getups, f)
+                        if okU and type(ups) == "table" then
+                            for _, v in pairs(ups) do
+                                if type(v) == "function" and Util.isHandler(v) then Util.handlerFrom = sig[1]; return v end
+                            end
+                        end
                     end
                 end
             end
@@ -1561,7 +1581,7 @@ do
                         if oks and type(src) == "string" then
                             local c = GC.clean(src)
                             if c:find("SwordsController") and not c:find("PRY") and Util.isHandler(o) then
-                                Util.gcScan.handler = o; break
+                                Util.gcScan.handler, Util.handlerFrom = o, "getgc scan"; break
                             end
                         end
                     end
@@ -1639,7 +1659,8 @@ end]], chunk, job, fn, tm, pcall, table.unpack)
         GC.fn, GC.kind, GC.job, GC.dispatcher = fn, kind, job, disp
         Core.cap = { gc = true }
         Core.misses, Core.pending = 0, nil
-        GC.log("getgc: parry acquired (" .. kind .. ") -- calling the game's own parry function (no upvalues, no key, no forge)")
+        GC.log("game function: parry acquired (" .. kind .. (kind == "handler" and (", from " .. tostring(Util.handlerFrom or "?")) or "")
+            .. ") -- the game signs and sends every parry itself (no capture, no forge)")
         return true
     end
     function Util.gcFire(spam)
@@ -4687,7 +4708,7 @@ Gui.CAP = Gui.Tabs.Parry:AddLeftGroupbox("Capture", "key-round")
 Gui.CapLabel = Gui.CAP:AddLabel("Capture: off (turn on auto parry or spam)", true)
 Gui.CAP:AddLabel("Parry once yourself: the hook reads that real parry (the real hash only, never the game's decoys) and auto parry takes over. A notification says when it has it.", true)
 Gui.CAP:AddDropdown("ParrySource", {
-    Values = { "Hook (forge)", "Game function", "Game handler only", "Game PRY only" }, Default = "Hook (forge)", Text = "Parry source",
+    Values = { "Game function", "Game handler only", "Game PRY only", "Hook (forge)" }, Default = "Game function", Text = "Parry source",
     Tooltip = "Game function: runs the game's own parry, found by itself: first its key-press handler (exactly what pressing your Parry key runs: animation, timing report and input report included), then PRY. Nothing is captured or forged, so it survives the game changing its packet. The handler uses your camera and cursor for aim; the curve mode still applies. Hook (forge): the old way, reads one real parry and forges the rest. Switching takes effect on the next parry.",
     Callback = function(v)
         S.parry_source = v

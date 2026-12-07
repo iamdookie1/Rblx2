@@ -52,6 +52,7 @@ Environment switches
   an injected capture.
   `SIM_PRY=2` also removes PRY and offers only a fake key-press handler behind an InputBegan connection, to
   exercise the script's handler discovery.
+  `SIM_PRY=3` the same, but the handler is only behind a GuiButton tagged `BlockButton` (its Activated connection).
 - `SIM_KILL=8` the distance at which the ball kills (default 3.5). Real recordings show slow balls killing at
   about 8-9 studs.
 - `SIM_PINGBIAS=0.5` Data Ping reports half the real round trip; `SIM_BUF=0.22` a long render

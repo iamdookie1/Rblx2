@@ -867,7 +867,18 @@ function World:load_script(chunk, opts)
                 info = function(f, what) if what == "s" then return "ReplicatedStorage.Controllers.SwordsController" end return nil end,
             }, { __index = debug })
             env.debug = dbg
-            env.getconnections = function() return { { Function = conn_fn } } end
+            if opts.handler_mock == "button" then
+                -- only a GuiButton tagged "BlockButton" holds it (its Activated connection), like the mobile/PC button
+                local btn = M.inst("GuiButton", "BlockButton", { Activated = M.signal(), MouseButton1Up = M.signal() })
+                self.tags = self.tags or {}
+                self.tags.BlockButton = { btn }
+                env.getconnections = function(sig)
+                    if sig == btn.Activated then return { { Function = conn_fn } } end
+                    return {}
+                end
+            else
+                env.getconnections = function() return { { Function = conn_fn } } end
+            end
             mods[pry] = nil
         end
     end
