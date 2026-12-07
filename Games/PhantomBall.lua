@@ -1,16 +1,18 @@
 --// Phantom Ball -- auto parry, auto clash + spam, ball aim, visuals.
 --
 -- Built against a script dump of the live game (place 12979690461, game
--- 4538598064, version 6785). What the game's own scripts show:
+-- 4538598064, version 7172: Dumps/PhantomBallDump.txt). What the game's own scripts show:
 --  * The ball is the server's. Clients get snapshots (BallSnapshot) that
 --    ReplicatedStorage.TS.BallReplicator.BallReplicator keeps in .history,
 --    with the server time, position, direction, speed, acceleration (7/s),
 --    max speed (600), curve, grace and the target's UserId, and it replays
 --    them with the server's own movement (SimulateFrom / SampleHistory).
---  * A parry is DeflectAbility:Deflect(): it fires _G.did2 (the per player
---    "pu_<UserId>" remote, renamed to "") with a 25 byte buffer: a byte that
---    says the clicks are under Workspace.CPS_LIMIT (25 a second), then the
---    camera position and look direction.
+--  * A parry is DeflectAbility:Deflect() -> SendPress(): a 35 byte buffer (a
+--    byte that says the clicks are under Workspace.CPS_LIMIT, the camera
+--    position and look direction, a u16 sequence number and the server time)
+--    fired to _G.pbq (the per player "pu_<UserId>" remote, renamed to "")
+--    and repeated on its "u" child. The script always presses through the
+--    game's own SendPress so the layout and the sequence number are right.
 --  * The server then opens a parry window: 850ms at base speed (16) down to
 --    200ms at max speed (600); in a clash at least 220-320ms. The ball is
 --    parried if it comes within your DeflectRange (8.5, up to 16 with
@@ -81,7 +83,7 @@ local Parry = {
     Spam = false,         -- the spam switch
     SpamHeld = false,     -- the spam key, while held
     SpamCps = 26,
-    Method = "Game",      -- Game: the game's own Deflect / Direct: the parry packet, with the game's effects played here
+    Method = "Game",      -- Game: the game's own Deflect / Direct: the game's SendPress, with the block effects played here
 }
 
 -- the on screen spam button, for touch screens
@@ -307,23 +309,58 @@ local function flightTime(state, me, range, guess)
     return nil
 end
 
--- the server's parry window for this speed
+-- the server's parry window for this speed: 850ms at base speed down to
+-- 200ms at max, at least the clash minimum in a clash, then squeezed by the
+-- clash pressure (long clashes shrink it), with the game's own functions
 local function window(speed, clash)
-    local t = math.clamp((speed - 16) / (600 - 16), 0, 1)
+    local gb = Game.GameBall
+    local base, top = 16, 600
+    if gb then
+        local okB, b = pcall(gb.GetBaseSpeed, gb)
+        local okT, t = pcall(gb.GetMaxSpeed, gb)
+        if okB and type(b) == "number" then base = b end
+        if okT and type(t) == "number" and t > base then top = t end
+    end
+    local t = math.clamp((speed - base) / (top - base), 0, 1)
     local w = 0.85 + (0.2 - 0.85) * t
     if clash then
-        w = math.max(w, 0.22 + 0.1 * math.clamp((speed - 16) / 250, 0, 1))
+        local minW = 0.22 + 0.1 * math.clamp((speed - base) / 250, 0, 1)
+        if gb then
+            local ok, m = pcall(gb.GetClashMinWindow, gb, speed)
+            if ok and type(m) == "number" then minW = m end
+        end
+        w = math.max(w, minW)
+        if gb then
+            local ok, squeezed = pcall(gb.ApplyClashPressure, gb, w, LocalPlayer)
+            if ok and type(squeezed) == "number" and squeezed > 0 then w = squeezed end
+        end
     end
     return w
 end
 
-local function clashCooldown(speed)
-    return 0.6 - 0.22 * math.clamp((speed - 16) / 250, 0, 1)
-end
-
+-- Your parry range. A Resilience range is cut back to the base 8.5 in a close
+-- rally (a clash with the other player within the range + 8, at least 20
+-- studs), the same rule the server uses to judge the press.
+local BASE_RANGE = 8.5
 local function myRange()
     local range = LocalPlayer:GetAttribute("DeflectRange")
-    return type(range) == "number" and range or 8.5
+    range = type(range) == "number" and range or BASE_RANGE
+    if range <= BASE_RANGE then return range end
+    local gb = Game.GameBall
+    if not gb then return range end
+    local ok, inClash = pcall(gb.IsInClash, gb, LocalPlayer)
+    if not ok or not inClash then return range end
+    local by = Workspace:GetAttribute("LastParryBy")
+    if by == LocalPlayer.UserId then by = Workspace:GetAttribute("LastParryTarget") end
+    local other = type(by) == "number" and Players:GetPlayerByUserId(by)
+    local root, otherRoot = myRoot(), other and rootOf(other)
+    if not root or not otherRoot then return range end
+    local okK, kill = pcall(gb.GetKillDistance, gb)
+    kill = okK and type(kill) == "number" and kill or 4
+    if (root.Position - otherRoot.Position).Magnitude <= math.max(20, range + kill + 4) then
+        return BASE_RANGE
+    end
+    return range
 end
 
 --// clashes -----------------------------------------------------------------
@@ -387,8 +424,6 @@ end
 local AimTarget = nil -- the player the ball is being sent to (ball aim, below)
 local aimCFrame       -- the camera the server is told about (ball aim, below)
 
-local OwnCooldown = 0 -- when the Deflect ability can't be found
-
 local function deflect()
     local d = Game.Deflect
     if d and os.clock() - (Game.DeflectSeen or 0) < 1 then return d end
@@ -397,17 +432,28 @@ end
 
 local function ready()
     local d = deflect()
-    if d then return (tonumber(d.Cooldown) or 0) <= 0 end
-    return os.clock() >= OwnCooldown
+    if not d then return false end
+    if type(d.IsAvailable) == "function" then
+        local ok, available = pcall(d.IsAvailable, d, true)
+        if ok then return available == true end
+    end
+    return (tonumber(d.Cooldown) or 0) <= 0
 end
 
-local function parryRemote()
+-- The game's parry remotes (version 7172): the packet goes to _G.pbq (the
+-- renamed "pu_<UserId>") and is repeated on its "u" child.
+local function renvG()
     local ok, renv = pcall(function() return getrenv and getrenv() end)
     local g = ok and type(renv) == "table" and rawget(renv, "_G")
-    local remote = type(g) == "table" and rawget(g, "did2")
-    if typeof(remote) == "Instance" then return remote end
+    return type(g) == "table" and g or nil
+end
+
+local function isParryRemote(remote)
+    local g = renvG()
+    if g and (remote == rawget(g, "pbq") or remote == rawget(g, "did2u") or remote == rawget(g, "did2")) then return true end
     local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-    return remotes and (remotes:FindFirstChild("pu_" .. LocalPlayer.UserId) or remotes:FindFirstChild(""))
+    local pu = remotes and remotes:FindFirstChild("pu_" .. LocalPlayer.UserId)
+    return pu ~= nil and (remote == pu or remote.Parent == pu)
 end
 
 local function typing()
@@ -415,9 +461,9 @@ local function typing()
     return focused ~= nil
 end
 
--- The game counts your clicks over the last second and marks the packet as
--- spam past 25; spam here runs a little over that, so the oldest clicks are
--- let go before each press to keep the packet a real one.
+-- The game counts your clicks over the last second and sends the press as
+-- spam once it reaches Workspace.CPS_LIMIT; the oldest clicks are let go
+-- before each press so the packet stays a real one.
 local function trimClicks(d)
     local clicks = type(d) == "table" and rawget(d, "ClickInstances")
     if type(clicks) == "table" and #clicks > 20 then
@@ -428,54 +474,33 @@ local function trimClicks(d)
 end
 
 -- what the game's own block plays on your side: the block animation, the
--- block feedback, the ball hit sound and effect when it is in range, and the
--- cooldown on the button
+-- block feedback and the cooldown on the button
 local function playBlock(d)
-    if d and (tonumber(d.Cooldown) or 0) <= 0 then
-        pcall(function() d:SetCooldown(d:GetBlockCooldown()) end)
-    end
+    pcall(function() d:SetCooldown(d:GetBlockCooldown(), true) end)
     if Game.CAnim then pcall(Game.CAnim.SendStatus, Game.CAnim, "BlockStatus", 1) end
     if Game.Bindables then
-        pcall(function() Game.Bindables:GetEvent("LocalBlockFeedback"):Fire() end)
-    end
-    if Game.BallFeel and type(Game.BallFeel.TryPredictParry) == "function" then
-        pcall(Game.BallFeel.TryPredictParry, myRange())
+        pcall(function() Game.Bindables:GetEvent("LocalBlockFeedback"):Fire(false, true, 0) end)
     end
 end
 
+-- Both ways go through the game's own sender, so the packet always has the
+-- current layout (35 bytes since version 7172: a press byte, the camera, a
+-- sequence number and the server time) and the game's own sequence counter.
+-- Game: the game's Deflect. Direct: straight to SendPress, skipping the
+-- client side checks, with the block effects played here.
 local function press(spam)
     if typing() then return false end
-    if spam then Stats.Spam = (Stats.Spam or 0) + 1 else Stats.Presses += 1 end
     local d = deflect()
-    if Parry.Method == "Game" and d then
-        trimClicks(d)
-        local ok = pcall(d.Deflect, d)
-        if ok then return true end
+    if not d then return false end
+    if spam then Stats.Spam = (Stats.Spam or 0) + 1 else Stats.Presses += 1 end
+    trimClicks(d)
+    if Parry.Method == "Direct" and type(d.SendPress) == "function" then
+        local wasReady = ready()
+        local ok = pcall(d.SendPress, d, 1)
+        if ok and wasReady then playBlock(d) end
+        return ok
     end
-    -- the same packet the game sends
-    local remote = parryRemote()
-    if not remote then return false end
-    local wasReady = ready()
-    local cam = Workspace.CurrentCamera
-    local cf = cam and cam.CFrame or CFrame.identity
-    if Aim.Enabled and Aim.Packet and AimTarget then cf = aimCFrame(cf) end
-    local packet = buffer.create(25)
-    buffer.writeu8(packet, 0, 1)
-    buffer.writef32(packet, 1, cf.Position.X)
-    buffer.writef32(packet, 5, cf.Position.Y)
-    buffer.writef32(packet, 9, cf.Position.Z)
-    buffer.writef32(packet, 13, cf.LookVector.X)
-    buffer.writef32(packet, 17, cf.LookVector.Y)
-    buffer.writef32(packet, 21, cf.LookVector.Z)
-    local ok = pcall(remote.FireServer, remote, packet)
-    if ok and wasReady then
-        playBlock(d)
-        if not d then
-            local speed = Stats.Speed or 16
-            OwnCooldown = os.clock() + (clashPartner() and clashCooldown(speed) or 1.45)
-        end
-    end
-    return ok
+    return (pcall(d.Deflect, d))
 end
 
 --// ball aim ----------------------------------------------------------------
@@ -579,7 +604,7 @@ local function installPacketHook()
         local rewrite = Genv.__PhantomBallPacket
         if rewrite and getnamecallmethod() == "FireServer" then
             local packet = ...
-            if typeof(packet) == "buffer" and buffer.len(packet) == 25 then
+            if typeof(packet) == "buffer" and buffer.len(packet) >= 25 then
                 pcall(rewrite, self, packet)
             end
         end
@@ -591,7 +616,7 @@ end
 
 Genv.__PhantomBallPacket = function(remote, packet)
     if not Aim.Enabled or not Aim.Packet or not AimTarget then return end
-    if remote ~= parryRemote() then return end
+    if not isParryRemote(remote) then return end
     local real = CFrame.new(buffer.readf32(packet, 1), buffer.readf32(packet, 5), buffer.readf32(packet, 9))
     local cf = aimCFrame(real)
     buffer.writef32(packet, 1, cf.Position.X)
@@ -662,6 +687,20 @@ task.spawn(function()
             Stats.Parries += 1
             RandomPick = nil
         end
+    end))
+end)
+
+-- the server tells you when your press was too early to count (the ball
+-- more than 30% of the window away) or was spam; counted so you can see the
+-- timing is landing
+local EARLY_EVENT = 6.900142363970396E+76
+task.spawn(function()
+    local ts = ReplicatedStorage:WaitForChild("TS", 20)
+    local folder = ts and ts:WaitForChild("GeneratedNetworkRemotes", 20)
+    local remote = folder and folder:WaitForChild("RE_" .. tostring(EARLY_EVENT), 20)
+    if not remote or Unloaded then return end
+    track(remote.OnClientEvent:Connect(function()
+        Stats.Early = (Stats.Early or 0) + 1
     end))
 end)
 
@@ -1240,12 +1279,12 @@ do
     local status = overview:AddLabel({ Text = "status: loading", Color = "SubText" })
     every(0.15, function()
         local tries = Stats.Parries + Stats.Misses
-        counts:SetTitle(("Parries %d   Presses %d%s   Lives lost %d%s"):format(
-            Stats.Parries, Stats.Presses, (Stats.Spam or 0) > 0 and (" +" .. Stats.Spam) or "", Stats.Misses,
+        counts:SetTitle(("Parries %d   Presses %d%s   Early %d   Lives lost %d%s"):format(
+            Stats.Parries, Stats.Presses, (Stats.Spam or 0) > 0 and (" +" .. Stats.Spam) or "", Stats.Early or 0, Stats.Misses,
             tries > 0 and ("   (%.0f%% saved)"):format(Stats.Parries / tries * 100) or ""))
         counts:SetContent(("ball %s studs/s   ping %.0fms ±%.0f   one way %.0fms   %s%s"):format(
             Stats.Speed and ("%.0f"):format(Stats.Speed) or "-", ping() * 1000, jitter() * 1000, latency() * 1000,
-            deflect() and "game's block" or "direct packet",
+            deflect() and "block found" or "waiting for the block ability",
             Stats.Simulated and "   curve timed" or ""))
         status:SetText("status: " .. tostring(Stats.Status))
     end)
