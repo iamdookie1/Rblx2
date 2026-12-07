@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.8"
+local SCRIPT_VERSION = "rewrite-0.8.9"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -673,7 +673,7 @@ do
     -- arguments its parry handler gives it (works whatever the packet looks like; the 6461 update rewrote PRY as a
     -- VM and changed what the hook sees). Falls back to the hook if PRY can't be required three times in a row.
     local function capMethod()
-        if S.parry_source == "Game function" and not Core.fn_failed then return "getgc" end
+        if (S.parry_source == "Game function" or Core.signed_remote) and not Core.fn_failed then return "getgc" end
         return S.one_parry_capture and "Both" or "Namecall"
     end
 
@@ -722,7 +722,20 @@ do
     -- The argument order has already changed between servers/builds (sig, counter, time, payload, ... then counter,
     -- token, payload, time, ...), so a parry packet is recognised by what its arguments ARE, not where they are:
     -- the payload text ("d0.500;c...;F;"), a CFrame, a table of Vector3, an {x, y} table, numbers and other strings.
+    -- 0.8.9: the newest build sends 6 args: one string "<counter 8 hex><server time x100, 10 hex><signature, 32 hex as
+    -- 8-4-4-4-12><payload>", then the window, a CFrame, the targets table, the aim table and false. Nothing in it can be
+    -- derived from a capture (the signature is made inside the game's VM), so it is only recognised, never forged.
+    local function parryRolesV2(a)
+        local s = a[1]
+        if type_(s) ~= "string" or #s < 60 or a[7] ~= nil then return nil end
+        if not (s:sub(1, 18):find("^%x+$") and s:sub(19, 54):find("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$")) then return nil end
+        if not (s:find(";c", 1, true) and s:find(";F;", 1, true)) then return nil end
+        if typeof_(a[3]) ~= "CFrame" or type_(a[4]) ~= "table" or type_(a[5]) ~= "table" then return nil end
+        return { v2 = true, tokens = { 1 }, payload = 1, counter = 1, time = 1, window = 2, cf = 3, targets = 4, aim = 5 }
+    end
     local function parryRoles(a)
+        local v2 = parryRolesV2(a)
+        if v2 then return v2 end
         local r, others = { tokens = {} }, 0
         for i = 1, 12 do
             local v = a[i]
@@ -1095,7 +1108,7 @@ do
     local RP = { armed = false, remote = nil, sig = nil, counter = nil, names = nil, window = 0.5, sent = 0, nc = nil, fires = {} }
     local function rpFinish(remote, a, roles)
         RP.remote, RP.args, RP.roles, RP.armed, RP.caught_at = remote, a, roles, false, clock_()
-        RP.counter = a[roles.counter]
+        RP.counter = roles.v2 and tonumber(a[1]:sub(1, 8), 16) or a[roles.counter]
         RP.window = roles.window and a[roles.window] or 0.5
         RP.sig = a[roles.tokens[1] or 0]
         task.defer(function() Parry.spyStop() end)
@@ -1162,6 +1175,7 @@ do
         end
         local payload = ("d%.3f;c%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f;{%s};{d1.000=d%.3f,d2.000=d%.3f,};F;"):format(
             RP.window, pos.X, pos.Y, pos.Z, look.X, look.Y, look.Z, up.X, up.Y, up.Z, table.concat(parts), mouse.X, mouse.Y)
+        if RP.roles.v2 then return false, "this build signs the whole packet inside the game: it can't be replayed, use the Game function parry source" end
         RP.counter = RP.counter + 1
         RP.sent = RP.sent + 1
         local R, args = RP.roles, {}
