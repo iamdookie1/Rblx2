@@ -1,6 +1,6 @@
 task.spawn(function()
 
-local SCRIPT_VERSION = "rewrite-0.8.2"
+local SCRIPT_VERSION = "rewrite-0.8.3"
 
 local genv = (getgenv and getgenv()) or _G
 if type(genv.__BladeBallShutdown) == 'function' then pcall(genv.__BladeBallShutdown) end
@@ -1144,6 +1144,121 @@ do
         args[R.aim] = { mouse.X, mouse.Y }
         RP.remote:FireServer(table.unpack(args, 1, #RP.args))
         logp(("replay test: sent #%d, counter %d, same token(s) %s..."):format(RP.sent, RP.counter, tostring_(RP.sig):sub(1, 8)))
+        return true
+    end
+    -- Remote hunt (no press, no hook). The game's Net package hands out hashed remotes: Net:RemoteEvent("X") returns
+    -- RE/<64 hex>, a per-server name, and the folder also holds a plain-named decoy RE/X for almost every X. The parry
+    -- remote is asked for inside the obfuscated PRY, so its plain name has no decoy. So: resolve every plain name
+    -- through the game's own Net, read Net's own cache through getgc (plain name -> remote, including what PRY asked
+    -- for), and what is left over -- hashed RemoteEvents nobody else owns and nobody on the client listens to -- is
+    -- the parry remote. Writes BladeBall/remote_hunt.txt.
+    function Parry.findRemote(done)
+        if Parry.remoteHunting then return false end
+        Parry.remoteHunting = true
+        task.spawn(function()
+            local lines = {}
+            local function out(l) lines[#lines + 1] = l end
+            local folder
+            pcall_(function() folder = ReplicatedStorage.Packages._Index["sleitnick_net@0.1.0"].net end)
+            if not folder then
+                Parry.remoteHunting = false
+                logp("remote hunt: the Net folder isn't there")
+                if done then pcall_(done, nil, 0) end
+                return
+            end
+            local function isHash(n) return #n >= 60 and n:match("^U?R[EF]/%x+$") ~= nil end
+            local owner, plainOf = {}, {}
+            -- 1. the game's Net, asked for every plain name (local lookups, nothing is sent)
+            local okN, Net = pcall_(require, ReplicatedStorage.Packages.Net)
+            local asked, resolved = 0, 0
+            if okN and type_(Net) == "table" then
+                for _, ch in ipairs(folder:GetChildren()) do
+                    local n = ch.Name
+                    if not isHash(n) then
+                        local kind, plain = n:match("^(U?R[EF])/(.+)$")
+                        local method = (kind == "RE" and "RemoteEvent") or (kind == "RF" and "RemoteFunction") or (kind == "URE" and "UnreliableRemoteEvent")
+                        local okM, fn = pcall_(function() return Net[method] end)
+                        if method and okM and type_(fn) == "function" then
+                            asked = asked + 1
+                            local res
+                            local th = task.spawn(function()
+                                local ok, r = pcall_(fn, Net, plain)
+                                if ok then res = r end
+                            end)
+                            if res == nil then pcall_(task.cancel, th) end
+                            if typeof_(res) == "Instance" and res ~= ch then
+                                resolved = resolved + 1
+                                owner[res] = "Net:" .. method .. "(" .. plain .. ")"
+                            end
+                        end
+                    end
+                    if asked % 100 == 99 then task.wait() end
+                end
+            end
+            out(("Net asked for %d plain names, %d came back as a hashed remote%s"):format(asked, resolved,
+                okN and "" or (" (require(Net) failed: " .. tostring_(Net) .. ")")))
+            -- 2. Net's own cache (and any other table) through getgc: plain name -> hashed remote
+            local cached = 0
+            if type_(getgc) == "function" then
+                local okG, list = pcall_(getgc, true)
+                if okG and type_(list) == "table" then
+                    for i = 1, #list do
+                        local o = list[i]
+                        if type_(o) == "table" then
+                            pcall_(function()
+                                local c = 0
+                                for k, v in next, o do
+                                    c = c + 1
+                                    if c > 3000 then break end
+                                    if type_(k) == "string" and typeof_(v) == "Instance" and v.Parent == folder and isHash(v.Name) then
+                                        if not plainOf[v] then cached = cached + 1 end
+                                        plainOf[v] = k
+                                    end
+                                end
+                            end)
+                        end
+                        if i % 2000 == 0 then task.wait() end
+                    end
+                end
+            end
+            out(("getgc: %d hashed remotes found in tables under a plain name"):format(cached))
+            -- 3. what's left: hashed RemoteEvents no plain name owns, and who listens to each
+            local cands = {}
+            for _, ch in ipairs(folder:GetChildren()) do
+                if (ch.ClassName == "RemoteEvent" or ch.ClassName == "UnreliableRemoteEvent") and isHash(ch.Name) and not owner[ch] then
+                    local nl = -1
+                    if type_(getconnections) == "function" then
+                        local okC, cs = pcall_(getconnections, ch.OnClientEvent)
+                        if okC and type_(cs) == "table" then nl = #cs end
+                    end
+                    cands[#cands + 1] = { r = ch, listeners = nl, plain = plainOf[ch] }
+                end
+            end
+            table.sort(cands, function(x, y) return (x.listeners == 0 and 0 or 1) < (y.listeners == 0 and 0 or 1) end)
+            local quiet = {}
+            for _, c in ipairs(cands) do if c.listeners <= 0 then quiet[#quiet + 1] = c end end
+            out(("%d hashed RemoteEvents left over, %d with no client listener:"):format(#cands, #quiet))
+            for _, c in ipairs(cands) do
+                local mark = (RP.remote and RP.remote == c.r) and "   <== the remote a parry was caught on" or ""
+                out(("  %s  listeners=%s  plain name=%s%s"):format(c.r.Name, c.listeners < 0 and "?" or tostring_(c.listeners),
+                    c.plain and ('"' .. c.plain .. '"') or "?", mark))
+            end
+            if RP.remote and not owner[RP.remote] then
+                out("the caught parry remote IS in the leftovers" .. (plainOf[RP.remote] and (', its plain name is "' .. plainOf[RP.remote] .. '"') or ""))
+            elseif RP.remote then
+                out("the caught parry remote was claimed by " .. tostring_(owner[RP.remote]))
+            end
+            Parry.foundRemote = (#quiet == 1 and quiet[1].r) or nil
+            local text = ("==== remote hunt %s, JobId %s\n%s\n"):format(SCRIPT_VERSION, tostring_(game.JobId), table.concat(lines, "\n"))
+            pcall_(function()
+                if makefolder and isfolder and not isfolder("BladeBall") then makefolder("BladeBall") end
+                if writefile then writefile("BladeBall/remote_hunt.txt", text) end
+            end)
+            pcall_(function() if setclipboard then setclipboard(text) end end)
+            for _, l in ipairs(lines) do logp("remote hunt: " .. l) end
+            Parry.remoteHunting = false
+            if done then pcall_(done, Parry.foundRemote, #quiet) end
+        end)
         return true
     end
     function Parry.hookState()
@@ -4544,6 +4659,14 @@ Gui.CAP:AddButton({ Text = "Spy on the parry packet (10s)", Tooltip = "Press thi
         else Notify("Parry spy", "Already recording.", 2) end
     end })
 Parry.onSpyDone = function(n) Notify("Parry spy", ("Done: %d remote calls saved to BladeBall/parry_spy.txt and copied."):format(n), 6) end
+Gui.CAP:AddButton({ Text = "Find parry remote (no press)", Tooltip = "Asks the game's own Net module for every remote by plain name and reads its cache; the hashed RemoteEvent left over with no listener is the parry remote. Saves BladeBall/remote_hunt.txt and copies it.",
+    Func = function()
+        local started = Parry.findRemote(function(r, n)
+            if r then Notify("Remote hunt", "Parry remote: " .. r.Name:sub(1, 16) .. "... (saved to remote_hunt.txt)", 8)
+            else Notify("Remote hunt", ("%d candidates with no listener -- see BladeBall/remote_hunt.txt"):format(n or 0), 8) end
+        end)
+        Notify("Remote hunt", started and "Looking..." or "Already running.", 3)
+    end })
 Gui.CAP:AddButton({ Text = "Replay test: keep next parry's signature", Tooltip = "Hooks once and keeps the signature of the next parry the game sends (press Parry yourself once), then unhooks.",
     Func = function()
         if Parry.replayArm() then Notify("Replay test", "Armed: parry once yourself now.", 4)
