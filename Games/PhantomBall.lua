@@ -818,14 +818,14 @@ local function frameStep(dt, phase)
         -- exact rate however the frame rate goes
         local clashSpam = Parry.Enabled and Parry.Clash and Parry.ClashMode == "Spam" and Stats.Clash
         if root and (Parry.Spam or Parry.SpamHeld or Pad.Held or Pad.Locked or clashSpam) then
-            SpamDebt += dt * math.clamp(Parry.SpamCps, 1, 40)
+            SpamDebt += dt * math.clamp(Parry.SpamCps, 1, 200)
             local sent = 0
-            while SpamDebt >= 1 and sent < 4 do
+            while SpamDebt >= 1 and sent < 10 do
                 press(true)
                 SpamDebt -= 1
                 sent += 1
             end
-            SpamDebt = math.min(SpamDebt, 2)
+            SpamDebt = math.min(SpamDebt, 3)
         else
             SpamDebt = 1
         end
@@ -1370,7 +1370,7 @@ do
     })
     spam:AddSlider("pb_cps", {
         Text = "Clicks a second",
-        Min = 5, Max = 30, Default = Parry.SpamCps, Increment = 1, Suffix = "/s",
+        Min = 5, Max = 200, Default = Parry.SpamCps, Increment = 1, Suffix = "/s",
         Callback = function(v)
             Parry.SpamCps = v
             paintPad()
