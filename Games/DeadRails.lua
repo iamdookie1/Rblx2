@@ -83,7 +83,7 @@ local Settings = {
     AutoPickup = false, PickupBonds = true, PickupAmmo = true, PickupHealing = true, PickupOther = false,
     AutoStore = false, LongDrag = false, DragDistance = 14,
     -- see
-    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FarmSpeed = 70, FarmHeight = 8, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
+    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FarmSpeed = 250, FarmHeight = 8, FarmDwell = 0.4, FarmLoadSlow = false, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
     EspEnemies = true, EspPlayers = true, DangerWarn = true, ShowTrain = true,
     -- move (on foot)
     WalkScale = 1, FootFly = false, FootFlySpeed = 40, FootNoclip = false,
@@ -876,45 +876,103 @@ function Farm.scanRails()
     end
     Farm.rails = out
 end
--- Points to pass close to: the middle of every building, a grid over big ones (towns), so every room gets seen.
+-- Real buildings only: models from the building folders and the special places (kind "POI.*"), that are tall
+-- enough to walk into, have enough parts, aren't flat, and aren't ore, baseplates, rocks, trees or decor.
+-- A town is split into the buildings in it.
+local JUNK = { "ore", "baseplate", "plate", "ground", "terrain", "rock", "stone", "tree", "bush", "grass", "cactus",
+    "decor", "rail", "track", "fence", "lamp", "sign", "pole", "barrel", "crate", "path", "road", "bridge", "water" }
+local function junkName(m)
+    local n = (m.Name .. " " .. tostring(m:GetAttribute("kind") or "")):lower()
+    for _, j in JUNK do
+        if n:find(j, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+local function partCount(m, cap)
+    local n = 0
+    for _, d in m:GetDescendants() do
+        if d:IsA("BasePart") then
+            n += 1
+            if n >= cap then
+                break
+            end
+        end
+    end
+    return n
+end
+local function isBuilding(m)
+    if not m:IsA("Model") or junkName(m) then
+        return false
+    end
+    local c, size = bbox(m)
+    if not c then
+        return false
+    end
+    local wide = math.max(size.X, size.Z)
+    return size.Y >= 7 and wide >= 8 and wide <= 400 and size.Y < wide * 4 and partCount(m, 6) >= 6, c, size
+end
+-- Buildings under a container (a town): its child models that are buildings, else the container if it is one.
+local function buildingsIn(m, out, depth)
+    if junkName(m) then
+        return
+    end
+    local found = false
+    if depth < 3 then
+        for _, ch in m:GetChildren() do
+            if ch:IsA("Model") and not junkName(ch) then
+                local ok = isBuilding(ch)
+                if ok then
+                    out[#out + 1] = ch
+                    found = true
+                elseif depth < 2 then
+                    local before = #out
+                    buildingsIn(ch, out, depth + 1)
+                    found = found or #out > before
+                end
+            end
+        end
+    end
+    if not found and isBuilding(m) then
+        out[#out + 1] = m
+    end
+end
 function Farm.scanPlaces()
-    local models = {}
+    local roots = {}
     for _, n in PLACE_FOLDERS do
         local f = Workspace:FindFirstChild(n)
         if f then
             for _, m in f:GetChildren() do
                 if m:IsA("Model") then
-                    models[m] = true
+                    roots[#roots + 1] = m
                 end
             end
         end
     end
     for _, m in CollectionService:GetTagged("MapgenPlacement") do
-        if m:IsA("Model") and not railIndex(m) and m.Parent ~= Workspace:FindFirstChild("RailSegments") and m:IsDescendantOf(Workspace) then
-            models[m] = true
+        local kind = m:GetAttribute("kind")
+        if m:IsA("Model") and type(kind) == "string" and kind:find("^POI%.") and m:IsDescendantOf(Workspace) then
+            roots[#roots + 1] = m
         end
     end
     local list = {}
-    for m in models do
+    for _, m in roots do
         local cached = Farm.places[m]
-        if not cached then
-            local c, size = bbox(m)
-            if c then
-                cached = {}
-                local step = 70
-                local nx = math.max(1, math.ceil(size.X / step))
-                local nz = math.max(1, math.ceil(size.Z / step))
-                for ix = 1, nx do
-                    for iz = 1, nz do
-                        local p = c + V3((ix - 0.5) / nx * size.X - size.X / 2, 0, (iz - 0.5) / nz * size.Z - size.Z / 2)
-                        cached[#cached + 1] = { pos = p, model = m, key = ("%s|%d|%d"):format(tostring(m), ix, iz) }
-                    end
-                end
-                Farm.places[m] = cached
+        if not cached or os.clock() - cached.at > 5 then
+            local found = {}
+            buildingsIn(m, found, 0)
+            cached = { at = os.clock(), points = {} }
+            for _, bm in found do
+                local c = bbox(bm)
+                cached.points[#cached.points + 1] = { pos = c, model = bm, key = bm }
             end
+            Farm.places[m] = cached
         end
-        for _, w in cached or {} do
-            list[#list + 1] = w
+        for _, w in cached.points do
+            if w.model.Parent then
+                list[#list + 1] = w
+            end
         end
     end
     Farm.points = list
@@ -954,7 +1012,7 @@ function Farm.collect(m)
 end
 function Farm.start()
     Farm.on, Farm.bonds, Farm.visited, Farm.failed, Farm.attempts = true, 0, {}, {}, {}
-    Farm.places, Farm.scale, Farm.progress, Farm.idleSince, Farm.dwell, Farm.last = {}, 1, 0, nil, nil, nil
+    Farm.places, Farm.progress, Farm.idleSince, Farm.dwell, Farm.last, Farm.checked = {}, 0, nil, nil, nil, 0
     Farm.startedAt = os.clock()
     Farm.status = "Starting"
 end
@@ -1011,21 +1069,15 @@ function Farm.step(dt)
     end
     local pos = mroot.Position
     local ignore = { c, mmodel }
-    -- the server put the horse back: go slower from now on
-    if Farm.last and dt > 0 then
-        local expected = Farm.last.pos + Farm.last.vel * dt
-        if (pos - expected).Magnitude > 10 + Farm.last.vel.Magnitude * dt then
-            Farm.scale = math.max(0.3, Farm.scale * 0.85)
-            plog(("Farm: put back, speed now x%.2f"):format(Farm.scale))
-        end
-    end
     local myOrder = trackOrder(pos)
     Farm.progress = math.max(Farm.progress, myOrder)
-    local speed = Settings.FarmSpeed * Farm.scale
-    if Farm.addRate > 300 then
-        speed *= 0.35
-    elseif Farm.addRate > 80 then
-        speed *= 0.65
+    local speed = Settings.FarmSpeed
+    if Settings.FarmLoadSlow then
+        if Farm.addRate > 300 then
+            speed *= 0.35
+        elseif Farm.addRate > 80 then
+            speed *= 0.65
+        end
     end
     local goal, mode, label
     -- 1. health first: climb out of reach and wait for it to come back
@@ -1076,12 +1128,13 @@ function Farm.step(dt)
             end
         end
         if best then
-            if bestD <= 14 then
+            if bestD <= 3 then
                 -- stay until nothing new has loaded in for a moment
                 Farm.dwell = Farm.dwell and Farm.dwell.key == best.key and Farm.dwell or { key = best.key, at = now }
-                local quiet = now - Farm.lastAdd > 0.8
-                if (quiet and now - Farm.dwell.at > 0.6) or now - Farm.dwell.at > 4 then
+                local quiet = now - Farm.lastAdd > Settings.FarmDwell
+                if (quiet and now - Farm.dwell.at > 0.15) or now - Farm.dwell.at > Settings.FarmDwell + 2 then
                     Farm.visited[best.key] = true
+                    Farm.checked = (Farm.checked or 0) + 1
                     Farm.dwell = nil
                 end
                 goal, mode, label = best.pos, "dwell", ("Checking %s"):format(best.model.Name)
@@ -1120,32 +1173,37 @@ function Farm.step(dt)
             return
         end
     end
-    -- drive the horse
-    local v
+    -- drive the horse: full speed in a straight line, and a dead stop on arrival (no slowing down)
+    local hold
     if mode == "heal" then
         local h = groundBelow(pos, ignore)
-        v = V3(0, math.clamp((60 - (h < 1e6 and h or 60)) * 3, -30, 40), 0)
+        hold = V3(pos.X, pos.Y + ((h < 1e6) and math.max(0, 60 - h) or 0), pos.Z)
     elseif mode == "hold" then
-        local h = groundBelow(pos, ignore)
-        v = V3(0, math.clamp((Settings.FarmHeight - (h < 1e6 and h or Settings.FarmHeight)) * 4, -40, 40), 0)
+        hold = pos
     elseif mode == "bond" then
-        local d = goal - pos
-        local dist = d.Magnitude
-        v = dist > 0.5 and d.Unit * math.min(speed, dist * 4) or Vector3.zero
+        hold = goal
     else
-        local flatD = V3(goal.X - pos.X, 0, goal.Z - pos.Z)
-        local dist = flatD.Magnitude
-        local hv = dist > 0.5 and flatD.Unit * math.min(speed, dist * 3) or Vector3.zero
-        local h = groundBelow(pos, ignore)
-        local vy = math.clamp((Settings.FarmHeight - (h < 1e6 and h or Settings.FarmHeight)) * 4, -40, 40)
-        v = V3(hv.X, vy, hv.Z)
+        local h = groundBelow(V3(goal.X, math.max(goal.Y, pos.Y) + 60, goal.Z), ignore)
+        local gy = h < 1e6 and (math.max(goal.Y, pos.Y) + 60 - h) or pos.Y
+        hold = V3(goal.X, gy + Settings.FarmHeight, goal.Z)
     end
-    mroot.AssemblyLinearVelocity = v
+    local d = hold - pos
+    local dist = d.Magnitude
+    local v = Vector3.zero
+    if dist <= math.max(speed * dt, 0.3) then
+        -- there: snap onto the spot and stand still
+        local cf = mroot.CFrame
+        mroot.CFrame = cf + (hold - cf.Position)
+        mroot.AssemblyLinearVelocity = Vector3.zero
+    else
+        v = d.Unit * speed
+        mroot.AssemblyLinearVelocity = v
+    end
     mroot.AssemblyAngularVelocity = Vector3.zero
     Farm.last = { pos = pos, vel = v }
     Farm.target = goal
-    Farm.status = ("%s | %d bonds | %d left in sight%s"):format(label or "", Farm.bonds, #bonds,
-        Farm.scale < 1 and (" | speed x%.2f"):format(Farm.scale) or "")
+    Farm.status = ("%s | %d bonds | %d left in sight | %d buildings, %d checked"):format(label or "", Farm.bonds, #bonds,
+        #(Farm.points or {}), Farm.checked or 0)
 end
 -- count what loads in (cheap: one increment per new instance), and bonds that disappear near us = collected
 connect(Workspace.DescendantAdded, function()
@@ -1579,7 +1637,9 @@ end
 do
     local Tab = Window:AddTab("Farm", "coins")
     local B = module(Tab, "BondFarm", "Bond farm", "ride a horse first: visits every building, collects every bond, then resets you", "Left")
-    slider(B, "FarmSpeed", "Top speed", 20, 300, 0, " studs/s", "It slows itself down while things are still loading in, and after any put-back")
+    slider(B, "FarmSpeed", "Speed", 20, 2000, 0, " studs/s", "Full speed the whole way, dead stop on arrival")
+    slider(B, "FarmDwell", "Wait at each building", 0, 3, 1, " s", "Leaves once nothing new has loaded in for this long")
+    toggle(B, "FarmLoadSlow", "Slow down while loading", "Drops the speed while lots of the world is still loading in around you")
     slider(B, "FarmHeight", "Ride height", 3, 40, 0, " studs", "Above the ground (or roofs) while riding between places")
     slider(B, "FarmReach", "Building reach", 100, 1500, 0, " studs", "How far off the track it goes to check a building")
     slider(B, "FarmSafeHealth", "Heal below", 10, 90, 0, "%", "Climbs out of reach and waits to heal when your health drops below this")
