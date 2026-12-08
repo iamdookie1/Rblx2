@@ -83,7 +83,7 @@ local Settings = {
     AutoPickup = false, PickupBonds = true, PickupAmmo = true, PickupHealing = true, PickupOther = false,
     AutoStore = false, LongDrag = false, DragDistance = 14,
     -- see
-    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FarmSpeed = 400, FarmDepth = 12, FarmGrabDepth = 2.5, FarmTeleport = 120, FarmHop = 3000, FarmDwell = 0.4, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
+    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FastFarm = false, FastHorseRange = 600, FarmSpeed = 400, FarmDepth = 12, FarmGrabDepth = 2.5, FarmTeleport = 120, FarmHop = 3000, FarmDwell = 0.4, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
     EspEnemies = true, EspPlayers = true, DangerWarn = true, ShowTrain = true,
     -- move (on foot)
     WalkScale = 1, FootFly = false, FootFlySpeed = 40, FootNoclip = false,
@@ -827,6 +827,18 @@ end
 -- game's own Collect action, 10 stud reach), and resets your character once nothing is left. It slows down while
 -- the world around it is still loading in, waits at each building until no more items appear, and climbs out of
 -- reach to heal whenever your health drops, so you don't die with bonds still on the map.
+-- The fastest farm uses its own values for these, whatever the sliders say.
+local FAST = { FarmTeleport = 0, FarmHop = 1e6, FarmSpeed = 3000, FarmDwell = 0.12, FarmEndWait = 5, FarmNoclip = true,
+    FarmReset = false, FarmDepth = 12, FarmGrabDepth = 2.5, FarmReach = 3000, FarmSafeHealth = 50 }
+local function F(k)
+    if Settings.FastFarm and FAST[k] ~= nil then
+        return FAST[k]
+    end
+    return Settings[k]
+end
+local function farmWanted()
+    return Settings.BondFarm or Settings.FastFarm
+end
 Farm = { on = false, status = "Off", bonds = 0, visited = {}, failed = {}, attempts = {}, places = {}, rails = {},
     scanAt = 0, adds = 0, addRate = 0, addsAt = os.clock(), lastAdd = 0, scale = 1, progress = 0, idleSince = nil }
 local PLACE_FOLDERS = { "Towns", "TownBuildings", "RandomBuildings", "SafeZones", "RandomEvents" }
@@ -1073,8 +1085,8 @@ function Farm.finish()
     local n = Farm.bonds
     Farm.stop(("Done: %d bonds in %d s"):format(n, math.floor(os.clock() - (Farm.startedAt or os.clock()))))
     Farm.done = true -- stays done until the switch is turned off and on again
-    notify(Farm.status .. (Settings.FarmReset and ", resetting" or ""), 5)
-    if Settings.FarmReset then
+    notify(Farm.status .. (F("FarmReset") and ", resetting" or ""), 5)
+    if F("FarmReset") then
         local _, _, hum = Game.char()
         if hum then
             hum.Health = 0
@@ -1087,28 +1099,28 @@ local function driveTo(mroot, pos, p, dt)
     local d = p - pos
     local dist = d.Magnitude
     local cf = mroot.CFrame
-    if dist <= math.max(Settings.FarmSpeed * dt, 0.3) then
+    if dist <= math.max(F("FarmSpeed") * dt, 0.3) then
         mroot.CFrame = cf + d
         mroot.AssemblyLinearVelocity = Vector3.zero
         mroot.AssemblyAngularVelocity = Vector3.zero
         return true, false
     end
-    if dist > Settings.FarmTeleport then
-        local hop = math.min(dist, Settings.FarmHop)
+    if dist > F("FarmTeleport") then
+        local hop = math.min(dist, F("FarmHop"))
         mroot.CFrame = cf + d.Unit * hop
         mroot.AssemblyLinearVelocity = Vector3.zero
         mroot.AssemblyAngularVelocity = Vector3.zero
         Farm.teleports += 1
         return hop >= dist - 0.01, true
     end
-    mroot.AssemblyLinearVelocity = d.Unit * Settings.FarmSpeed
+    mroot.AssemblyLinearVelocity = d.Unit * F("FarmSpeed")
     mroot.AssemblyAngularVelocity = Vector3.zero
     return false, false
 end
 function Farm.step(dt)
-    if Settings.BondFarm and not Farm.on and not Farm.done then
+    if farmWanted() and not Farm.on and not Farm.done then
         Farm.start()
-    elseif not Settings.BondFarm then
+    elseif not farmWanted() then
         Farm.done = false
         if Farm.on then
             Farm.stop("Off")
@@ -1149,14 +1161,14 @@ function Farm.step(dt)
         if g then
             Farm.lastGround = g
         else
-            g = Farm.lastGround or (pos.Y + Settings.FarmDepth)
+            g = Farm.lastGround or (pos.Y + F("FarmDepth"))
         end
-        return V3(x, math.max(g - Settings.FarmDepth - (extra or 0), fallY), z)
+        return V3(x, math.max(g - F("FarmDepth") - (extra or 0), fallY), z)
     end
     local spot, label, kind, bond
     -- 1. hurt: deeper down, wait to heal
     local hp = hum.Health / math.max(hum.MaxHealth, 1)
-    if hp < Settings.FarmSafeHealth / 100 or (Farm.healing and hp < 0.9) then
+    if hp < F("FarmSafeHealth") / 100 or (Farm.healing and hp < 0.9) then
         Farm.healing = true
         spot, kind, label = under(pos.X, pos.Z, 20), "heal", ("Healing underground (%d%%)"):format(math.floor(hp * 100))
     else
@@ -1173,7 +1185,7 @@ function Farm.step(dt)
             end
         end
         if bond then
-            spot, kind, label = bond.pos - V3(0, Settings.FarmGrabDepth, 0), "bond", ("Grabbing a bond (%d studs)"):format(math.floor(bestD))
+            spot, kind, label = bond.pos - V3(0, F("FarmGrabDepth"), 0), "bond", ("Grabbing a bond (%d studs)"):format(math.floor(bestD))
         end
     end
     -- 3. the nearest building not checked yet (anywhere along the track)
@@ -1183,7 +1195,7 @@ function Farm.step(dt)
         for _, w in Farm.points or {} do
             if not Farm.visited[w.key] then
                 local _, offTrack = trackOrder(w.pos)
-                if #Farm.rails == 0 or offTrack <= Settings.FarmReach then
+                if #Farm.rails == 0 or offTrack <= F("FarmReach") then
                     local dd = flatDist(w.pos, pos)
                     if not bestD or dd < bestD then
                         building, bestD = w, dd
@@ -1228,7 +1240,7 @@ function Farm.step(dt)
         label = "Collecting a bond"
     elseif kind == "building" and Farm.arrivedAt then
         -- stay until nothing new has loaded in for a moment
-        if (now - Farm.lastAdd > Settings.FarmDwell and settled > 0.1) or settled > Settings.FarmDwell + 2 then
+        if (now - Farm.lastAdd > F("FarmDwell") and settled > 0.1) or settled > F("FarmDwell") + 2 then
             Farm.visited[building.key] = true
             Farm.checked += 1
         end
@@ -1237,8 +1249,8 @@ function Farm.step(dt)
         if Farm.arrivedAt then
             Farm.idleSince = Farm.idleSince or now
             local waited = now - Farm.idleSince
-            label = ("At the end of the built track, waiting for more (%d/%d s)"):format(math.floor(waited), Settings.FarmEndWait)
-            if waited > Settings.FarmEndWait then
+            label = ("At the end of the built track, waiting for more (%d/%d s)"):format(math.floor(waited), F("FarmEndWait"))
+            if waited > F("FarmEndWait") then
                 Farm.finish()
                 return
             end
@@ -1263,6 +1275,174 @@ connect(Workspace.DescendantRemoving, function(inst)
         Farm.attempts[inst] = nil
     end
 end)
+
+--// Fastest auto farm \\--
+-- The whole loop by itself: in the lobby it presses Play (the game's own PlayClient.play), in a run it gets on the
+-- nearest free saddled horse, the bond farm sweeps everything with its fastest values, 0.5 s after the last bond it
+-- resets you (the game's own ResetCharacter) and picks Play again on the end screen (EndDecision). The script is
+-- queued for the next server with this switch on, so it carries on there.
+local Fast = { status = "Off", queued = false, horse = nil, scanAt = 0, mountAt = 0, playAt = -math.huge }
+local SCRIPT_URL = "https://raw.githubusercontent.com/iamdookie1/Rblx2/main/Games/DeadRails.lua"
+local STATS_FILE = "DeadRailsFastFarm.json"
+function Fast.loadStats()
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfile(STATS_FILE))
+    end)
+    Fast.stats = ok and type(data) == "table" and data or { runs = 0, bonds = 0, since = os.time() }
+end
+function Fast.saveStats()
+    pcall(function()
+        writefile(STATS_FILE, HttpService:JSONEncode(Fast.stats))
+    end)
+end
+Fast.loadStats()
+function Fast.queue()
+    local q = (typeof(queue_on_teleport) == "function" and queue_on_teleport)
+        or (typeof(queueonteleport) == "function" and queueonteleport)
+        or (typeof(syn) == "table" and syn.queue_on_teleport)
+        or (typeof(fluxus) == "table" and fluxus.queue_on_teleport)
+    if not q then
+        return false
+    end
+    local ok = pcall(q, ("getgenv().DeadRailsFastFarm = true\nloadstring(game:HttpGet(%q))()"):format(SCRIPT_URL))
+    return ok
+end
+local function placeType()
+    local pt = ReplicatedStorage:FindFirstChild("PlaceType")
+    return pt and pt.Value or "Game"
+end
+-- A free horse: not a player, not an enemy, saddled (it has a seat) with nobody on it and no cart hooked up.
+local function seatOf(m)
+    return m:FindFirstChildWhichIsA("VehicleSeat", true) or m:FindFirstChildWhichIsA("Seat", true)
+end
+function Fast.findHorse(root)
+    local carts = {}
+    for _, m in CollectionService:GetTagged("ModelInstance") do
+        if m.Name:lower():find("cart") then
+            local a = m:FindFirstChild("AttachedHorse", true)
+            if a and a:IsA("ObjectValue") and a.Value then
+                carts[a.Value] = true
+            end
+        end
+    end
+    local best, bestD
+    for _, m in CollectionService:GetTagged("ModelInstance") do
+        if m:IsA("Model") and m:IsDescendantOf(Workspace) and not carts[m] and not Players:GetPlayerFromCharacter(m)
+            and not CollectionService:HasTag(m, "Enemy") then
+            local ce = Game.clientEntity(m)
+            local horse = m.Name:lower():find("horse") ~= nil or (ce and Game.has(ce, "Horse"))
+            local seat = horse and seatOf(m)
+            if seat and seat.Occupant == nil then
+                local d = (seat.Position - root.Position).Magnitude
+                if d <= Settings.FastHorseRange and (not bestD or d < bestD) then
+                    best, bestD = m, d
+                end
+            end
+        end
+    end
+    return best, bestD
+end
+function Fast.mount(c, root, hum, now)
+    if now - Fast.scanAt > 0.5 or not (Fast.horse and Fast.horse.Parent) then
+        Fast.scanAt = now
+        Fast.horse = Fast.findHorse(root)
+    end
+    local m = Fast.horse
+    if not m then
+        Fast.status = ("No free saddled horse within %d studs, waiting"):format(Settings.FastHorseRange)
+        return
+    end
+    local seat = seatOf(m)
+    if not seat or seat.Occupant then
+        Fast.horse = nil
+        return
+    end
+    if now - Fast.mountAt > 0.4 then
+        Fast.mountAt = now
+        -- stand on the saddle (the server seats you on touch), and ask to sit as well
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.CFrame = seat.CFrame + V3(0, 2, 0)
+        pcall(seat.Sit, seat, hum)
+        if typeof(firetouchinterest) == "function" then
+            pcall(firetouchinterest, root, seat, 0)
+            pcall(firetouchinterest, root, seat, 1)
+        end
+    end
+    Fast.status = "Getting on " .. m.Name
+end
+function Fast.step()
+    if not Settings.FastFarm then
+        Fast.status = "Off"
+        Fast.doneAt, Fast.resetSent = nil, nil
+        Genv.DeadRailsFastFarm = nil
+        return
+    end
+    if not Fast.queued then
+        Fast.queued = Fast.queue()
+    end
+    local now = os.clock()
+    if placeType() == "Lobby" then
+        if now - Fast.playAt > 3 then
+            Fast.playAt = now
+            local pc = req("Client.Lobby.Play.PlayClient")
+            if pc and type(pc.play) == "function" then
+                pcall(pc.play)
+            end
+        end
+        Fast.status = "In the lobby: starting a run"
+        return
+    end
+    if Farm.done then
+        -- every bond is in: reset 0.5 s later, then Play again until the teleport happens
+        if not Fast.doneAt then
+            Fast.doneAt = now
+            Fast.stats.runs += 1
+            Fast.stats.bonds += Farm.bonds
+            Fast.saveStats()
+        end
+        if not Fast.resetSent and now - Fast.doneAt >= 0.5 then
+            Fast.resetSent = now
+            local r = Game.remote("ResetCharacter")
+            if r then
+                r:FireServer()
+            end
+        end
+        if Fast.resetSent then
+            local _, _, hum = Game.char()
+            if hum and now - Fast.resetSent > 1.5 then
+                hum.Health = 0
+            end
+            if now - (Fast.againAt or 0) > 1 then
+                Fast.againAt = now
+                local e = Game.remote("EndDecision")
+                if e then
+                    e:FireServer(false)
+                end
+            end
+        end
+        Fast.status = ("Run done (%d bonds): reset, playing again"):format(Farm.bonds)
+        return
+    end
+    local c, root, hum = Game.char()
+    if not c then
+        Fast.status = "Waiting for your character"
+        return
+    end
+    if not mountRoot(hum) then
+        Fast.mount(c, root, hum, now)
+        return
+    end
+    Fast.status = "Farming: " .. Farm.status
+end
+function Fast.summary()
+    local st = Fast.stats
+    local mins = math.max((os.time() - (st.since or os.time())) / 60, 1 / 60)
+    return ("%d runs, %d bonds since you started it (%.0f per 10 min)"):format(st.runs, st.bonds, st.bonds / mins * 10)
+end
+-- a queued load from the last server starts it straight away
+if Genv.DeadRailsFastFarm then
+    Settings.FastFarm = true
+end
 
 --// World \\--
 local World = { saved = nil }
@@ -1521,6 +1701,7 @@ connect(RunService.Heartbeat, function(dt)
     step("items", Items.step)
     step("train", Train.step)
     step("move", Move.step, dt)
+    step("fast", Fast.step)
     step("farm", Farm.step, dt)
     step("stamina", Stamina.step)
     step("world", World.step)
@@ -1536,7 +1717,7 @@ connect(RunService.Stepped, function()
         return
     end
     local _, mmodel = mountRoot(hum)
-    local farmClip = Farm.on and Settings.FarmNoclip and mmodel ~= nil
+    local farmClip = Farm.on and (Settings.FarmNoclip or Settings.FastFarm) and mmodel ~= nil
     if Settings.FootNoclip or (mmodel and Settings.MountNoclip) or farmClip then
         setNoclip(c, true)
     end
@@ -1683,6 +1864,15 @@ end
 
 do
     local Tab = Window:AddTab("Farm", "coins")
+    local FF = module(Tab, "FastFarm", "Fastest auto farm", "gets on a free horse, takes every bond, resets 0.5 s after, plays again, and carries on in the next server", "Left")
+    slider(FF, "FastHorseRange", "Horse search range", 50, 5000, 0, " studs", "Waits until a free saddled horse is this close")
+    FF:AddButton("Reset the run count", function()
+        Fast.stats = { runs = 0, bonds = 0, since = os.time() }
+        Fast.saveStats()
+    end)
+    status(FF, function()
+        return Fast.status .. "\n" .. Fast.summary()
+    end)
     local B = module(Tab, "BondFarm", "Bond farm", "ride a horse first: checks every building, grabs every bond, then resets you", "Left")
     slider(B, "FarmSpeed", "Speed up close", 50, 3000, 0, " studs/s", "Flying speed for short moves; anything farther is a jump")
     slider(B, "FarmTeleport", "Jump past", 20, 1000, 0, " studs", "Targets farther than this are jumped to instead of flown to")
@@ -1788,6 +1978,12 @@ do
     end })
 end
 Window:AddSettingsTab({ Title = "Settings", Icon = "settings" })
+if Genv.DeadRailsFastFarm then
+    Settings.FastFarm = true
+    pcall(function()
+        Library.Flags.FastFarm:SetValue(true)
+    end)
+end
 
 --// Unload \\--
 local function cleanup()
