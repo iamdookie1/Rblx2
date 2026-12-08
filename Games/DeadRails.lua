@@ -83,7 +83,7 @@ local Settings = {
     AutoPickup = false, PickupBonds = true, PickupAmmo = true, PickupHealing = true, PickupOther = false,
     AutoStore = false, LongDrag = false, DragDistance = 14,
     -- see
-    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FarmSpeed = 250, FarmHeight = 8, FarmDwell = 0.4, FarmLoadSlow = false, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
+    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FarmSpeed = 400, FarmDepth = 12, FarmGrabDepth = 2.5, FarmTeleport = 120, FarmHop = 3000, FarmDwell = 0.4, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
     EspEnemies = true, EspPlayers = true, DangerWarn = true, ShowTrain = true,
     -- move (on foot)
     WalkScale = 1, FootFly = false, FootFlySpeed = 40, FootNoclip = false,
@@ -1003,17 +1003,65 @@ end
 local function flatDist(a, b)
     return V3(a.X - b.X, 0, a.Z - b.Z).Magnitude
 end
-function Farm.collect(m)
+-- Collect: the server checks you're within reach of the bond (maxInteractDistance 10) where IT sees you, and
+-- takes at most 10 of these a second. So it fires once your new spot has had time to reach the server (your
+-- ping plus a frame), then retries quickly, and never goes over 9 a second.
+Farm.sent = {}
+local function canSend(now)
+    local keep = {}
+    for _, t in Farm.sent do
+        if now - t < 1 then
+            keep[#keep + 1] = t
+        end
+    end
+    Farm.sent = keep
+    return #keep < 9
+end
+function Farm.collect(m, now)
     local se = Game.serverEntity(m)
     local r = Game.remote("Actionable")
-    if se and r then
+    if se and r and canSend(now) then
+        Farm.sent[#Farm.sent + 1] = now
         r:FireServer(se)
+        return true
     end
+    return false
+end
+local function ping()
+    local ok, p = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
+    return ok and type(p) == "number" and p or 0.1
+end
+-- The ground (baseplates and terrain, not roofs) under x, z.
+local function groundY(x, z, refY, ignore)
+    local params = RaycastParams.new()
+    local inc = {}
+    for _, n in { "Baseplates", "StartingBaseplate" } do
+        local f = Workspace:FindFirstChild(n)
+        if f then
+            inc[#inc + 1] = f
+        end
+    end
+    if Workspace:FindFirstChildOfClass("Terrain") then
+        inc[#inc + 1] = Workspace.Terrain
+    end
+    local from = V3(x, refY + 400, z)
+    if #inc > 0 then
+        params.FilterType = Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances = inc
+        local hit = Workspace:Raycast(from, V3(0, -1500, 0), params)
+        if hit then
+            return hit.Position.Y
+        end
+    end
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignore
+    local hit = Workspace:Raycast(from, V3(0, -1500, 0), params)
+    return hit and hit.Position.Y or nil
 end
 function Farm.start()
     Farm.on, Farm.bonds, Farm.visited, Farm.failed, Farm.attempts = true, 0, {}, {}, {}
     Farm.places, Farm.progress, Farm.idleSince, Farm.dwell, Farm.last, Farm.checked = {}, 0, nil, nil, nil, 0
-    Farm.startedAt = os.clock()
+    Farm.startedAt, Farm.teleports, Farm.arrivedAt, Farm.spot, Farm.lastGround = os.clock(), 0, nil, nil, nil
     Farm.status = "Starting"
 end
 function Farm.stop(why)
@@ -1032,6 +1080,30 @@ function Farm.finish()
             hum.Health = 0
         end
     end
+end
+-- Put the horse at p: hops of up to FarmHop studs a frame when it's far (a teleport), flying at FarmSpeed when
+-- it's close, and a dead stop on the spot. Returns true once it's there.
+local function driveTo(mroot, pos, p, dt)
+    local d = p - pos
+    local dist = d.Magnitude
+    local cf = mroot.CFrame
+    if dist <= math.max(Settings.FarmSpeed * dt, 0.3) then
+        mroot.CFrame = cf + d
+        mroot.AssemblyLinearVelocity = Vector3.zero
+        mroot.AssemblyAngularVelocity = Vector3.zero
+        return true, false
+    end
+    if dist > Settings.FarmTeleport then
+        local hop = math.min(dist, Settings.FarmHop)
+        mroot.CFrame = cf + d.Unit * hop
+        mroot.AssemblyLinearVelocity = Vector3.zero
+        mroot.AssemblyAngularVelocity = Vector3.zero
+        Farm.teleports += 1
+        return hop >= dist - 0.01, true
+    end
+    mroot.AssemblyLinearVelocity = d.Unit * Settings.FarmSpeed
+    mroot.AssemblyAngularVelocity = Vector3.zero
+    return false, false
 end
 function Farm.step(dt)
     if Settings.BondFarm and not Farm.on and not Farm.done then
@@ -1053,157 +1125,132 @@ function Farm.step(dt)
     local mroot, mmodel = mountRoot(hum)
     if not mroot then
         Farm.status = "Get on a horse first"
-        Farm.last = nil
         return
     end
     local now = os.clock()
-    -- how fast the world is still loading in around us
     if now - Farm.addsAt >= 0.5 then
         Farm.addRate = Farm.adds / (now - Farm.addsAt)
         Farm.adds, Farm.addsAt = 0, now
     end
-    if now - Farm.scanAt > 0.5 then
+    if now - Farm.scanAt > 0.4 then
         Farm.scanAt = now
         Farm.scanRails()
         Farm.scanPlaces()
     end
     local pos = mroot.Position
-    local ignore = { c, mmodel }
+    local ignore = { c, mmodel, Workspace:FindFirstChild("RuntimeItems") }
     local myOrder = trackOrder(pos)
     Farm.progress = math.max(Farm.progress, myOrder)
-    local speed = Settings.FarmSpeed
-    if Settings.FarmLoadSlow then
-        if Farm.addRate > 300 then
-            speed *= 0.35
-        elseif Farm.addRate > 80 then
-            speed *= 0.65
+    local fallY = (Workspace.FallenPartsDestroyHeight or -500) + 60
+    -- underground under x, z: nothing above ground can reach you there
+    -- (no ground found there, e.g. over a gap: keep the last ground height seen, never sink further each frame)
+    local function under(x, z, extra)
+        local g = groundY(x, z, Farm.lastGround or pos.Y, ignore)
+        if g then
+            Farm.lastGround = g
+        else
+            g = Farm.lastGround or (pos.Y + Settings.FarmDepth)
         end
+        return V3(x, math.max(g - Settings.FarmDepth - (extra or 0), fallY), z)
     end
-    local goal, mode, label
-    -- 1. health first: climb out of reach and wait for it to come back
+    local spot, label, kind, bond
+    -- 1. hurt: deeper down, wait to heal
     local hp = hum.Health / math.max(hum.MaxHealth, 1)
     if hp < Settings.FarmSafeHealth / 100 or (Farm.healing and hp < 0.9) then
         Farm.healing = true
-        goal, mode, label = V3(pos.X, pos.Y, pos.Z), "heal", ("Healing (%d%%)"):format(math.floor(hp * 100))
+        spot, kind, label = under(pos.X, pos.Z, 20), "heal", ("Healing underground (%d%%)"):format(math.floor(hp * 100))
     else
         Farm.healing = false
     end
-    -- 2. the nearest bond
+    -- 2. the nearest bond: come up right under it, grab, go back down
     local bonds = Farm.bondList()
-    if not goal then
-        local best, bestD
+    if not spot then
+        local bestD
         for _, b in bonds do
-            local d = (b.pos - pos).Magnitude
-            if not bestD or d < bestD then
-                best, bestD = b, d
+            local dd = (b.pos - pos).Magnitude
+            if not bestD or dd < bestD then
+                bond, bestD = b, dd
             end
         end
-        if best then
-            goal, mode, label = best.pos + V3(0, 2.5, 0), "bond", ("Going for a bond (%d studs)"):format(math.floor(bestD))
-            if bestD <= 8 then
-                local a = Farm.attempts[best.model] or { n = 0, at = 0 }
-                Farm.attempts[best.model] = a
-                if now - a.at > 0.5 then
-                    a.n += 1
-                    a.at = now
-                    Farm.collect(best.model)
-                    if a.n > 8 then
-                        Farm.failed[best.model] = true
-                        plog("Farm: a bond wouldn't collect, skipped it")
-                    end
-                end
-                label = "Collecting a bond"
-            end
+        if bond then
+            spot, kind, label = bond.pos - V3(0, Settings.FarmGrabDepth, 0), "bond", ("Grabbing a bond (%d studs)"):format(math.floor(bestD))
         end
     end
-    -- 3. the nearest building not seen up close yet (behind us on the track first, then ahead)
-    if not goal then
-        local best, bestD
+    -- 3. the nearest building not checked yet (anywhere along the track)
+    local building
+    if not spot then
+        local bestD
         for _, w in Farm.points or {} do
             if not Farm.visited[w.key] then
-                local d = flatDist(w.pos, pos)
-                if d <= Settings.FarmReach and (not bestD or d < bestD) then
-                    best, bestD = w, d
+                local _, offTrack = trackOrder(w.pos)
+                if #Farm.rails == 0 or offTrack <= Settings.FarmReach then
+                    local dd = flatDist(w.pos, pos)
+                    if not bestD or dd < bestD then
+                        building, bestD = w, dd
+                    end
                 end
             end
         end
-        if best then
-            if bestD <= 3 then
-                -- stay until nothing new has loaded in for a moment
-                Farm.dwell = Farm.dwell and Farm.dwell.key == best.key and Farm.dwell or { key = best.key, at = now }
-                local quiet = now - Farm.lastAdd > Settings.FarmDwell
-                if (quiet and now - Farm.dwell.at > 0.15) or now - Farm.dwell.at > Settings.FarmDwell + 2 then
-                    Farm.visited[best.key] = true
-                    Farm.checked = (Farm.checked or 0) + 1
-                    Farm.dwell = nil
-                end
-                goal, mode, label = best.pos, "dwell", ("Checking %s"):format(best.model.Name)
-            else
-                goal, mode, label = best.pos, "cruise", ("To %s (%d studs)"):format(best.model.Name, math.floor(bestD))
-            end
+        if building then
+            spot, kind, label = under(building.pos.X, building.pos.Z), "building", ("Checking %s (%d studs)"):format(building.model.Name, math.floor(bestD))
         end
     end
-    -- 4. on along the rails
-    if not goal then
-        local ahead
-        for _, r in Farm.rails do
-            if r.order > Farm.progress + 1 then
-                ahead = r
-                break
-            end
-        end
-        if not ahead and #Farm.rails > 0 and Farm.rails[#Farm.rails].order > myOrder then
-            ahead = Farm.rails[#Farm.rails]
-        end
-        if ahead then
-            goal, mode, label = ahead.pos, "cruise", ("Riding the rails (%d/%d)"):format(myOrder, #Farm.rails)
-            Farm.idleSince = nil
+    -- 4. nothing left in range: straight to the end of what's built, and wait there for more
+    if not spot then
+        local last = Farm.rails[#Farm.rails]
+        local far = last and last.pos
+        if far then
+            spot, kind = under(far.X, far.Z), "frontier"
+        else
+            spot, kind = under(pos.X, pos.Z), "frontier"
         end
     end
-    if goal then
+    -- go
+    local arrived, jumped = driveTo(mroot, pos, spot, dt)
+    if jumped or not arrived then
+        Farm.arrivedAt, Farm.spot = nil, nil
+    elseif not Farm.spot or (Farm.spot - spot).Magnitude > 1 then
+        Farm.arrivedAt, Farm.spot = now, spot
+    end
+    local settled = Farm.arrivedAt and now - Farm.arrivedAt or 0
+    if kind == "bond" and Farm.arrivedAt then
+        -- the server has to see us here first: ping + a frame, then fire and keep retrying
+        local a = Farm.attempts[bond.model] or { n = 0, at = -math.huge }
+        Farm.attempts[bond.model] = a
+        if settled >= ping() + 1 / 30 and now - a.at >= 0.12 and Farm.collect(bond.model, now) then
+            a.n += 1
+            a.at = now
+            if a.n > 12 then
+                Farm.failed[bond.model] = true
+                plog("Farm: a bond wouldn't collect, skipped it")
+            end
+        end
+        label = "Collecting a bond"
+    elseif kind == "building" and Farm.arrivedAt then
+        -- stay until nothing new has loaded in for a moment
+        if (now - Farm.lastAdd > Settings.FarmDwell and settled > 0.1) or settled > Settings.FarmDwell + 2 then
+            Farm.visited[building.key] = true
+            Farm.checked += 1
+        end
+    end
+    if kind == "frontier" then
+        if Farm.arrivedAt then
+            Farm.idleSince = Farm.idleSince or now
+            local waited = now - Farm.idleSince
+            label = ("At the end of the built track, waiting for more (%d/%d s)"):format(math.floor(waited), Settings.FarmEndWait)
+            if waited > Settings.FarmEndWait then
+                Farm.finish()
+                return
+            end
+        else
+            label = "Nothing left in range: jumping to the end of the track"
+        end
+    else
         Farm.idleSince = nil
-    else
-        -- the end of what the server has built: wait for more, then call it done
-        Farm.idleSince = Farm.idleSince or now
-        local waited = now - Farm.idleSince
-        label = ("End of the built track, waiting for more (%d/%d s)"):format(math.floor(waited), Settings.FarmEndWait)
-        mode = "hold"
-        if waited > Settings.FarmEndWait then
-            Farm.finish()
-            return
-        end
     end
-    -- drive the horse: full speed in a straight line, and a dead stop on arrival (no slowing down)
-    local hold
-    if mode == "heal" then
-        local h = groundBelow(pos, ignore)
-        hold = V3(pos.X, pos.Y + ((h < 1e6) and math.max(0, 60 - h) or 0), pos.Z)
-    elseif mode == "hold" then
-        hold = pos
-    elseif mode == "bond" then
-        hold = goal
-    else
-        local h = groundBelow(V3(goal.X, math.max(goal.Y, pos.Y) + 60, goal.Z), ignore)
-        local gy = h < 1e6 and (math.max(goal.Y, pos.Y) + 60 - h) or pos.Y
-        hold = V3(goal.X, gy + Settings.FarmHeight, goal.Z)
-    end
-    local d = hold - pos
-    local dist = d.Magnitude
-    local v = Vector3.zero
-    if dist <= math.max(speed * dt, 0.3) then
-        -- there: snap onto the spot and stand still
-        local cf = mroot.CFrame
-        mroot.CFrame = cf + (hold - cf.Position)
-        mroot.AssemblyLinearVelocity = Vector3.zero
-    else
-        v = d.Unit * speed
-        mroot.AssemblyLinearVelocity = v
-    end
-    mroot.AssemblyAngularVelocity = Vector3.zero
-    Farm.last = { pos = pos, vel = v }
-    Farm.target = goal
-    Farm.status = ("%s | %d bonds | %d left in sight | %d buildings, %d checked"):format(label or "", Farm.bonds, #bonds,
-        #(Farm.points or {}), Farm.checked or 0)
+    Farm.target = spot
+    Farm.status = ("%s | %d bonds | %d in sight | %d/%d buildings | %d jumps"):format(label or "", Farm.bonds, #bonds,
+        Farm.checked, #(Farm.points or {}), Farm.teleports)
 end
 -- count what loads in (cheap: one increment per new instance), and bonds that disappear near us = collected
 connect(Workspace.DescendantAdded, function()
@@ -1636,15 +1683,17 @@ end
 
 do
     local Tab = Window:AddTab("Farm", "coins")
-    local B = module(Tab, "BondFarm", "Bond farm", "ride a horse first: visits every building, collects every bond, then resets you", "Left")
-    slider(B, "FarmSpeed", "Speed", 20, 2000, 0, " studs/s", "Full speed the whole way, dead stop on arrival")
+    local B = module(Tab, "BondFarm", "Bond farm", "ride a horse first: checks every building, grabs every bond, then resets you", "Left")
+    slider(B, "FarmSpeed", "Speed up close", 50, 3000, 0, " studs/s", "Flying speed for short moves; anything farther is a jump")
+    slider(B, "FarmTeleport", "Jump past", 20, 1000, 0, " studs", "Targets farther than this are jumped to instead of flown to")
+    slider(B, "FarmHop", "Jump size", 200, 20000, 0, " studs", "The longest jump in one frame")
+    slider(B, "FarmDepth", "Depth underground", 4, 60, 0, " studs", "Rides this far under the ground, out of reach of everything")
+    slider(B, "FarmGrabDepth", "Grab from below", 0, 7, 1, " studs", "How far under a bond the horse comes up to collect it (the reach is 10)")
     slider(B, "FarmDwell", "Wait at each building", 0, 3, 1, " s", "Leaves once nothing new has loaded in for this long")
-    toggle(B, "FarmLoadSlow", "Slow down while loading", "Drops the speed while lots of the world is still loading in around you")
-    slider(B, "FarmHeight", "Ride height", 3, 40, 0, " studs", "Above the ground (or roofs) while riding between places")
-    slider(B, "FarmReach", "Building reach", 100, 1500, 0, " studs", "How far off the track it goes to check a building")
-    slider(B, "FarmSafeHealth", "Heal below", 10, 90, 0, "%", "Climbs out of reach and waits to heal when your health drops below this")
-    slider(B, "FarmEndWait", "Wait at the end", 5, 120, 0, " s", "At the end of the built track, how long it waits for more to load before it's done")
-    toggle(B, "FarmNoclip", "Noclip while farming", "Rides through walls, so it can reach bonds inside buildings")
+    slider(B, "FarmReach", "Off-track reach", 100, 3000, 0, " studs", "How far from the rails a building can be")
+    slider(B, "FarmSafeHealth", "Heal below", 10, 90, 0, "%", "Goes deeper and waits to heal when your health drops below this")
+    slider(B, "FarmEndWait", "Wait at the end", 5, 120, 0, " s", "At the end of the built track, how long it waits for more before it's done")
+    toggle(B, "FarmNoclip", "Noclip while farming", "Needed to ride underground")
     toggle(B, "FarmReset", "Reset when done", "Resets your character once every bond is collected")
     status(B, function()
         return Farm.status
