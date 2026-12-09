@@ -182,6 +182,8 @@ local GameIds = {
     [7018190066] = { Name = 'Dead Rails', Script = 'Games/DeadRails.lua' },
     -- Capture the Flag (game 10774343912): lobby and matches are one place.
     [10774343912] = { Name = 'Capture the Flag', Script = 'Games/CaptureTheFlag.lua' },
+    -- Breaking Point 2 (game 2499076778, place 6648893133).
+    [2499076778] = { Name = 'Breaking Point 2', Script = 'Games/BreakingPoint2.lua' },
     -- Abandoned mall survival (game 10775216853).
     [10775216853] = { Name = 'Abandoned Mall', Script = 'Games/AbandonedMall.lua' },
     [911750776] = { Name = 'Broken Bones IV', Script = 'Games/BrokenBones.lua' },
