@@ -83,7 +83,7 @@ local Settings = {
     AutoPickup = false, PickupBonds = true, PickupAmmo = true, PickupHealing = true, PickupOther = false,
     AutoStore = false, LongDrag = false, DragDistance = 14,
     -- see
-    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FastFarm = false, FastHorseRange = 600, FastNext = "Leave to the lobby", FarmSpeed = 400, FarmDepth = 12, FarmGrabDepth = 2.5, FarmTeleport = 120, FarmHop = 3000, FarmDwell = 0.4, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
+    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FastFarm = false, FastHorseRange = 600, FastNext = "Leave to the lobby", FarmVisitAll = false, FarmSpeed = 400, FarmDepth = 12, FarmGrabDepth = 2.5, FarmTeleport = 120, FarmHop = 3000, FarmDwell = 0.4, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
     EspEnemies = true, EspPlayers = true, DangerWarn = true, ShowTrain = true,
     -- move (on foot)
     WalkScale = 1, FootFly = false, FootFlySpeed = 40, FootNoclip = false,
@@ -1089,6 +1089,7 @@ function Farm.start()
     Farm.places, Farm.progress, Farm.idleSince, Farm.dwell, Farm.last, Farm.checked = {}, 0, nil, nil, nil, 0
     Farm.startedAt, Farm.teleports, Farm.arrivedAt, Farm.spot, Farm.lastGround = os.clock(), 0, nil, nil, nil
     Farm.ghosts, Farm.frontierN, Farm.mapLength = {}, 0, mapLength()
+    Farm.streamed, Farm.streamFail, Farm.streamSpots, Farm.streamPending = {}, 0, {}, {}
     Farm.status = "Starting"
 end
 function Farm.stop(why)
@@ -1131,6 +1132,79 @@ local function driveTo(mroot, pos, p, dt)
     mroot.AssemblyLinearVelocity = d.Unit * F("FarmSpeed")
     mroot.AssemblyAngularVelocity = Vector3.zero
     return false, false
+end
+-- Ask the server to send what's around a spot without going there (the game streams the map in). A building whose
+-- surroundings came back counts as checked: its items are loaded, so any bond in it shows up in the list.
+-- Without streaming everything is sent anyway. Falls back to going there when the request doesn't work.
+Farm.streamed, Farm.streamBusy, Farm.streamFail, Farm.streamSpots, Farm.streamPending = {}, 0, 0, {}, {}
+local function streamingOn()
+    local ok, on = pcall(function()
+        return Workspace.StreamingEnabled
+    end)
+    return not ok or on ~= false
+end
+function Farm.streamAt(p, key)
+    if Settings.FarmVisitAll or Farm.streamFail >= 3 or Farm.streamBusy >= 6 then
+        return false
+    end
+    local cell = key or V3(math.floor(p.X / 150), 0, math.floor(p.Z / 150))
+    local t = Farm.streamSpots[cell]
+    if t and os.clock() - t < 4 then
+        return false
+    end
+    Farm.streamSpots[cell] = os.clock()
+    Farm.streamBusy += 1
+    if key then
+        Farm.streamPending[key] = true
+    end
+    task.spawn(function()
+        local ok = pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, p, 3)
+        Farm.streamBusy -= 1
+        if key then
+            Farm.streamPending[key] = nil
+        end
+        if ok then
+            Farm.streamFail = 0
+            if key then
+                Farm.streamed[key] = true
+                Farm.checked += 1
+            end
+        else
+            Farm.streamFail += 1
+        end
+    end)
+    return true
+end
+function Farm.streamPoints(pos)
+    if Settings.FarmVisitAll then
+        return
+    end
+    if not streamingOn() then
+        -- nothing to load: every building's items are here already
+        for _, w in Farm.points or {} do
+            if not Farm.streamed[w.key] and not Farm.visited[w.key] then
+                Farm.streamed[w.key] = true
+                Farm.checked += 1
+            end
+        end
+        return
+    end
+    -- nearest first, a few at a time
+    local list = {}
+    for _, w in Farm.points or {} do
+        if not Farm.streamed[w.key] and not Farm.visited[w.key] then
+            list[#list + 1] = w
+        end
+    end
+    table.sort(list, function(a, b)
+        return flatDist(a.pos, pos) < flatDist(b.pos, pos)
+    end)
+    for _, w in list do
+        if Farm.streamBusy >= 6 then
+            break
+        end
+        Farm.streamAt(w.pos, w.key)
+    end
 end
 function Farm.step(dt)
     if farmWanted() and not Farm.on and not Farm.done then
@@ -1193,10 +1267,15 @@ function Farm.step(dt)
     local bonds = Farm.bondList()
     if not spot then
         local bestD
+        local flight = math.max(0.25, 2 * ping() + 0.1)
         for _, b in bonds do
-            local dd = (b.pos - pos).Magnitude
-            if not bestD or dd < bestD then
-                bond, bestD = b, dd
+            local a = Farm.attempts[b.model]
+            -- asked for already and the answer isn't back yet: on to the next one meanwhile
+            if not (a and a.n > 0 and now - a.at < flight) then
+                local dd = (b.pos - pos).Magnitude
+                if not bestD or dd < bestD then
+                    bond, bestD = b, dd
+                end
             end
         end
         if bond then
@@ -1221,8 +1300,13 @@ function Farm.step(dt)
     local building
     if not spot then
         local bestD
+        Farm.streamPoints(pos)
+        local remote = not Settings.FarmVisitAll and Farm.streamFail < 3
+        local loading = 0
         for _, w in Farm.points or {} do
-            if not Farm.visited[w.key] then
+            if remote and not Farm.visited[w.key] and not Farm.streamed[w.key] then
+                loading += 1
+            elseif not Farm.visited[w.key] and not Farm.streamed[w.key] and not Farm.streamPending[w.key] then
                 local _, offTrack = trackOrder(w.pos)
                 if #Farm.rails == 0 or offTrack <= F("FarmReach") then
                     local dd = flatDist(w.pos, pos)
@@ -1234,6 +1318,9 @@ function Farm.step(dt)
         end
         if building then
             spot, kind, label = under(building.pos.X, building.pos.Z), "building", ("Checking %s (%d studs)"):format(building.model.Name, math.floor(bestD))
+        elseif loading > 0 then
+            -- the server is sending the rest: wait right here, safe underground
+            spot, kind, label = under(pos.X, pos.Z), "loading", ("Loading %d buildings from a distance"):format(loading)
         end
     end
     -- 4. nothing left in range: straight to the end of what's built, and wait there for more
@@ -1248,6 +1335,7 @@ function Farm.step(dt)
             end
         end
         if far then
+            Farm.streamAt(far)
             spot, kind = under(far.X, far.Z), "frontier"
         else
             spot, kind = under(pos.X, pos.Z), "frontier"
@@ -1262,16 +1350,31 @@ function Farm.step(dt)
     end
     local settled = Farm.arrivedAt and now - Farm.arrivedAt or 0
     if kind == "bond" and Farm.arrivedAt then
-        -- the server has to see us here first: ping + a frame, then fire and keep retrying
-        local a = Farm.attempts[bond.model] or { n = 0, at = -math.huge }
-        Farm.attempts[bond.model] = a
-        if settled >= ping() + 1 / 30 and now - a.at >= 0.12 and Farm.collect(bond.model, now) then
-            a.n += 1
-            a.at = now
-            if a.n > 12 then
-                Farm.failed[bond.model] = true
-                plog("Farm: a bond wouldn't collect, skipped it")
+        -- Your new spot goes to the server with the next physics send, before a remote fired after it, so 3 frames
+        -- here is enough: fire for every bond in reach, stay 2 more frames so it's sent from here, then move on
+        -- while the answer comes back (a bond still there after that gets asked again).
+        if settled >= 3 / 60 then
+            local here = spot + V3(0, F("FarmGrabDepth"), 0)
+            local flight = math.max(0.25, 2 * ping() + 0.1)
+            for _, b in bonds do
+                if (b.pos - here).Magnitude <= 8 then
+                    local a = Farm.attempts[b.model] or { n = 0, at = -math.huge }
+                    Farm.attempts[b.model] = a
+                    if now - a.at >= flight and Farm.collect(b.model, now) then
+                        a.n += 1
+                        a.at = now
+                        if a.n > 10 then
+                            Farm.failed[b.model] = true
+                            plog("Farm: a bond wouldn't collect, skipped it")
+                        end
+                    end
+                end
             end
+        end
+        local a = Farm.attempts[bond.model]
+        if a and a.n > 0 and a.at >= (Farm.arrivedAt or math.huge) and now - a.at >= 2 / 60 then
+            -- sent: it drops out of the choice above until the answer is due
+            Farm.arrivedAt, Farm.spot = nil, nil
         end
         label = "Collecting a bond"
     elseif kind == "building" and Farm.arrivedAt then
@@ -1973,6 +2076,7 @@ do
         return Fast.status .. "\n" .. Fast.summary()
     end)
     local B = module(Tab, "BondFarm", "Bond farm", "ride a horse first: checks every building, grabs every bond, then resets you", "Left")
+    toggle(B, "FarmVisitAll", "Go to every building", "Off: asks the server to load buildings from a distance (much faster). Also used by the fastest farm")
     slider(B, "FarmSpeed", "Speed up close", 50, 3000, 0, " studs/s", "Flying speed for short moves; anything farther is a jump")
     slider(B, "FarmTeleport", "Jump past", 20, 1000, 0, " studs", "Targets farther than this are jumped to instead of flown to")
     slider(B, "FarmHop", "Jump size", 200, 20000, 0, " studs", "The longest jump in one frame")
