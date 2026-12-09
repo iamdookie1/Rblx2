@@ -1176,14 +1176,6 @@ end
 -- where you're going; your equipped dodge is aimed that way. If it isn't ready and a lunge is coming, you're
 -- steered out of its line instead.
 local Dodge = { at = -99, steerUntil = 0, steerDir = nil, status = "Watching" }
-local CATCH_W = 4.6 -- how close a lunge's line has to pass to catch you (its box plus yours)
-local function segDist(q, a, b)
-    local ab = b - a
-    local len2 = ab.X * ab.X + ab.Z * ab.Z
-    local t = len2 > 0 and math.clamp(((q.X - a.X) * ab.X + (q.Z - a.Z) * ab.Z) / len2, 0, 1) or 0
-    local dx, dz = q.X - (a.X + ab.X * t), q.Z - (a.Z + ab.Z * t)
-    return math.sqrt(dx * dx + dz * dz)
-end
 function Dodge.goal(root, my, enemy)
     if Bot.active and Bot.aimDir then
         return Bot.aimDir
@@ -1195,34 +1187,52 @@ function Dodge.goal(root, my, enemy)
     local v = flat(root.AssemblyLinearVelocity)
     return v.Magnitude > 2 and v.Unit or nil
 end
--- the best way out, given the dangers (lunge lines and defenders) and how far the move takes you
-function Dodge.escape(p, dangers, dist, goal, enemy)
+-- The best way out. Each direction is played forward: where the dash puts you at each moment (and a little
+-- running after), against each defender at that moment. A lunge already going is committed, so it's where its
+-- slide is then; anyone else can run anywhere, so it's how far beyond their reach you are. The direction that
+-- keeps the most room the whole way wins; ending somewhere safe (their zone, your half) and where you were
+-- going count a little. So it never dashes past or into anyone.
+function Dodge.escape(p, threats, dist, dur, goal, enemy)
     local best, bestScore
     for k = 0, 23 do
         local a = k * math.pi / 12
         local E = V3(math.cos(a), 0, math.sin(a))
-        local q = p + E * dist
-        local mid = p + E * (dist * 0.5)
-        local score = 0
-        if math.abs(q.Z) > HW - 2 or math.abs(q.X) > HL - 1 then
-            score -= 40
-        end
-        local near = 25
-        for _, d in dangers do
-            local m
-            if d.a then
-                m = math.min(segDist(q, d.a, d.b), segDist(mid, d.a, d.b))
+        local room = 30
+        local out = false
+        for i = 1, 6 do
+            local t, q
+            if i <= 4 then
+                t = dur * i / 4
+                q = p + E * (dist * i / 4)
             else
-                m = math.min(flat(q - d.pos).Magnitude, flat(mid - d.pos).Magnitude)
+                t = dur + (i - 4) * 0.2
+                q = p + E * (dist + SPRINT * (i - 4) * 0.2)
             end
-            near = math.min(near, m)
+            if math.abs(q.Z) > HW - 2 or math.abs(q.X) > HL - 1 then
+                out = true
+            end
+            for _, th in threats do
+                local r
+                if th.slide then
+                    r = flat(q - th.slide(t)).Magnitude - 5
+                else
+                    -- running, or lunging if theirs is ready (aimed wherever you go)
+                    local go = SPRINT * t
+                    if th.lunge then
+                        go = math.max(go, Lunge.distAt(t - 0.1) * th.lunge)
+                    end
+                    r = flat(q - th.pos).Magnitude - (th.reach + go)
+                end
+                room = math.min(room, r)
+            end
         end
-        score += near
-        if Game.halfOf(q.X) ~= enemy or Game.inZone(enemy, q) then
-            score += 12
+        local endQ = p + E * dist
+        local score = room + (out and -30 or 0)
+        if Game.halfOf(endQ.X) ~= enemy or Game.inZone(enemy, endQ) then
+            score += 6
         end
         if goal then
-            score += 4 * E:Dot(goal)
+            score += 2 * E:Dot(goal)
         end
         if not bestScore or score > bestScore then
             best, bestScore = E, score
@@ -1230,6 +1240,10 @@ function Dodge.escape(p, dangers, dist, goal, enemy)
     end
     return best
 end
+Moves.time = {
+    backdash = 0.425, sidestep = 0.22, skidstop = 0.32, roll = 0.45, zigdash = 0.39, feint = 0.45, spin = 0.45,
+    burst = 0.7, boost = 0.7, lunge = 0.42, tackle = 0.8, powerslide = 0.8, shortslide = 0.35, slide = 0.8,
+}
 function Dodge.check(root, why)
     if not (Settings.AutoDodge or Bot.active) then
         return
@@ -1250,8 +1264,8 @@ function Dodge.check(root, why)
     end
     local lag = Lunge.lag()
     local myVel = flat(root.AssemblyLinearVelocity)
-    local cosCone = math.cos(math.rad(Lunge.angle + 10))
-    local dangers, hit, cause, lunging, close = {}, nil, nil, false, false
+    local cosCone = math.cos(math.rad(Lunge.angle))
+    local threats, hit, cause, lunging = {}, nil, nil, false
     for _, e in People.list do
         local er = e.root
         if not e.ally and e.team and not e.frozen and er.Parent and e.stumble <= 0 then
@@ -1259,32 +1273,24 @@ function Dodge.check(root, why)
             if Game.halfOf(ep.X) == enemy then
                 local mul = e.lungeMul or 1
                 local look = flat(er.CFrame.LookVector)
-                local dir = e.vel.Magnitude > 8 and e.vel.Unit or (look.Magnitude > 0.01 and look.Unit or V3(1, 0, 0))
-                -- not lunging: judged from where they really are by now (their latest position), not where
-                -- they're drawn
-                local from = (Settings.LeadLag and e.slideLeft <= 0) and e.real or ep
-                local rel = flat(p - from)
-                local d = rel.Magnitude
-                local toMe = d > 0.01 and rel.Unit or dir
+                look = look.Magnitude > 0.01 and look.Unit or V3(1, 0, 0)
                 local left = (e.char:GetAttribute("SlideUntil") or 0) - nowS
+                -- a person's tag is judged on their screen with slack; a bot's by touch, right here
+                local catchR = e.isBot and 4.5 or 6.5
                 if left > 0 and left <= Lunge.burst + 0.3 then
-                    -- A lunge on its way. What's drawn here is ~lag behind, so it's further along than it looks:
-                    -- trace it from here for the rest of its run plus the lag, with room to spare.
-                    -- the game turns them to face the lunge; their measured velocity only once it's clearly the lunge
-                    dir = look.Magnitude > 0.01 and look.Unit or dir
-                    if e.vel.Magnitude > 40 then
-                        dir = e.vel.Unit
-                    end
+                    -- A lunge on its way, drawn ~lag behind: traced from here, further along than it looks.
+                    local dir = e.vel.Magnitude > 40 and e.vel.Unit or look
                     local elapsed = math.max(0, Lunge.burst - left)
                     local drawnAt = math.max(0, elapsed - lag)
                     local base = Lunge.distAt(drawnAt) * mul
-                    local rest = Lunge.dist * mul - base
-                    dangers[#dangers + 1] = { a = ep, b = ep + dir * rest }
+                    local function slideAt(t)
+                        return ep + dir * (Lunge.distAt(drawnAt + t) * mul - base)
+                    end
+                    threats[#threats + 1] = { slide = slideAt }
                     local span = left + (elapsed - drawnAt)
                     for t = 0, span, 0.03 do
-                        local them = ep + dir * (Lunge.distAt(drawnAt + t) * mul - base)
-                        local me = p + myVel * t
-                        if flat(them - me).Magnitude < 6 or flat(them - p).Magnitude < 5 then
+                        -- only if it gets to where you'll actually be
+                        if flat(slideAt(t) - (p + myVel * t)).Magnitude < catchR then
                             if not hit or t < hit then
                                 hit, cause, lunging = t, e.char.Name .. "'s lunge", true
                             end
@@ -1292,31 +1298,39 @@ function Dodge.check(root, why)
                         end
                     end
                 else
-                    dangers[#dangers + 1] = { pos = ep + e.vel * (0.25 + lag) }
-                    if Settings.DodgeEarly and e.lungeMul and e.lungeReady then
-                        -- About to lunge: it starts from LungeRange inside a narrow cone, the way the game's bots
-                        -- decide (and its own bots dodge: DashTrigger / DashTTC). Seen ~lag late, so judged
-                        -- from where they really are by now.
-                        local closing = math.max(0, (e.vel - myVel):Dot(toMe))
-                        local dNow = d - closing * (lag + 0.1)
-                        local facing = dir:Dot(toMe) >= cosCone
-                        if facing and dNow <= Lunge.range * math.max(1, mul) + 2 then
-                            dangers[#dangers + 1] = { a = ep, b = ep + toMe * (Lunge.range * mul + 12) }
-                            local t = math.max(0, dNow - 3) / math.max(closing, 20)
+                    -- where they really are by now (their latest position), not where they're drawn
+                    local from = Settings.LeadLag and e.real or ep
+                    local ev = e.vel
+                    threats[#threats + 1] = { pos = from, reach = catchR, lunge = e.lungeReady and e.lungeMul or nil }
+                    if Settings.DodgeEarly then
+                        local rel = flat(p - from)
+                        local d = rel.Magnitude
+                        local toMe = d > 0.01 and rel.Unit or look
+                        local closing = (ev - myVel):Dot(toMe)
+                        -- Coming at you: closest you two get in the next 0.4 s (both keep going as you are),
+                        -- and only if they're actually closing in.
+                        if closing > 3 then
+                            local relV = ev - myVel
+                            local relP = flat(from - p)
+                            local vv = relV:Dot(relV)
+                            local tc = vv > 0 and math.clamp(-relP:Dot(relV) / vv, 0, 0.4) or 0
+                            local closest = flat(relP + relV * tc).Magnitude
+                            if closest < catchR then
+                                if not hit or tc < hit then
+                                    hit, cause = tc, e.char.Name .. " coming to tag you"
+                                end
+                            end
+                        end
+                        -- About to lunge, the way the game's bots decide: lunge ready, in LungeRange, facing you
+                        -- and running at you.
+                        local runAt = ev:Dot(toMe)
+                        local facing = (ev.Magnitude > 8 and ev.Unit or look):Dot(toMe) >= cosCone
+                        if e.lungeMul and e.lungeReady and facing and runAt > 10 and closing > 6
+                            and d - closing * 0.15 <= Lunge.range * math.max(1, mul) + 1.5 then
+                            local t = math.max(0, d - catchR) / math.max(closing, 20)
                             if not hit or t < hit then
                                 hit, cause = t, e.char.Name .. " lining up a lunge"
                             end
-                        end
-                    end
-                    -- Walking or running up to tag you. A bot's touch is checked here against what you see; a
-                    -- person's tag is checked on their screen (where you're ~lag behind) and the server gives them
-                    -- up to ~9 studs of slack (CTF_Config.Hitbox.ClaimThemSlack), so people need more room.
-                    local closing = (e.vel - myVel):Dot(toMe)
-                    local room = (e.isBot and 6 or 9.5) + math.max(0, closing) * (lag + 0.1)
-                    if Settings.DodgeEarly and d < room and closing > -3 then
-                        local t = math.max(0, d - 4) / math.max(closing, 8)
-                        if not hit or t < hit then
-                            hit, cause, close = t, e.char.Name .. " walking up on you", true
                         end
                     end
                 end
@@ -1328,12 +1342,14 @@ function Dodge.check(root, why)
     end
     local name = Moves.equipped("Enemy")
     local kind = Moves.kind[name]
-    local dist = Moves.dist[name] or 10
-    local E = Dodge.escape(p, dangers, kind and dist or 10, Dodge.goal(root, my, enemy), enemy)
+    local moving = kind == "back" or kind == "side" or kind == "zig" or kind == "fwd"
+    local dist = moving and (Moves.dist[name] or 10) or SPRINT * 0.3
+    local dur = moving and (Moves.time[name] or 0.4) or 0.3
+    local E = Dodge.escape(p, threats, dist, dur, Dodge.goal(root, my, enemy), enemy)
     local fired = false
     if kind and Moves.ready(name, "Enemy") then
         local speed = math.max(myVel.Magnitude, 16)
-        if kind == "back" or kind == "side" or kind == "zig" or kind == "fwd" then
+        if moving then
             fired = Moves.fire(root, name, Moves.aimFor(kind, E, speed))
         elseif kind == "jump" or kind == "still" then
             -- a hop or a smaller box only helps while the lunge is actually coming
@@ -1345,15 +1361,13 @@ function Dodge.check(root, why)
     if fired then
         Dodge.at = now
         Dodge.status = ("Dodged %s with %s"):format(cause, name)
-    elseif (lunging or close) and (Settings.DodgeSteer or Bot.active) then
-        -- nothing ready: get out of the lunge's line / away from them by running
-        Dodge.steerDir = E
-        Dodge.steerUntil = now + 0.3
+    elseif Settings.DodgeSteer or Bot.active then
+        -- nothing ready: get away by running
         Dodge.status = ("Juked %s (%s)"):format(cause, name ~= "" and name .. " not ready" or "no dodge equipped")
     end
-    if fired and (Settings.DodgeSteer or Bot.active) then
+    if Settings.DodgeSteer or Bot.active then
         Dodge.steerDir = E
-        Dodge.steerUntil = now + 0.4
+        Dodge.steerUntil = now + (fired and 0.4 or 0.3)
     end
 end
 People.onSlide = function()
