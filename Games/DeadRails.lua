@@ -839,7 +839,7 @@ end
 local function farmWanted()
     return Settings.BondFarm or Settings.FastFarm
 end
-Farm = { on = false, status = "Off", bonds = 0, visited = {}, failed = {}, attempts = {}, places = {}, rails = {}, ghosts = {}, gridKeys = setmetatable({}, { __mode = "k" }),
+Farm = { on = false, status = "Off", bonds = 0, visited = {}, failed = {}, attempts = {}, places = {}, rails = {}, ghosts = {},
     scanAt = 0, adds = 0, addRate = 0, addsAt = os.clock(), lastAdd = 0, scale = 1, progress = 0, idleSince = nil }
 local PLACE_FOLDERS = { "Towns", "TownBuildings", "RandomBuildings", "SafeZones", "RandomEvents" }
 local function bbox(model)
@@ -926,20 +926,28 @@ local function junkName(m)
     end
     return false
 end
+-- Counts parts without building the whole descendant list (stops at cap).
 local function partCount(m, cap)
     local n = 0
-    for _, d in m:GetDescendants() do
-        if d:IsA("BasePart") then
-            n += 1
+    local function walk(x)
+        for _, d in x:GetChildren() do
             if n >= cap then
-                break
+                return
             end
+            if d:IsA("BasePart") then
+                n += 1
+            end
+            walk(d)
         end
     end
+    walk(m)
     return n
 end
+local function isEntity(m)
+    return CollectionService:HasTag(m, "ModelInstance") or m:FindFirstChildOfClass("Humanoid") ~= nil
+end
 local function isBuilding(m)
-    if not m:IsA("Model") or junkName(m) then
+    if not m:IsA("Model") or junkName(m) or isEntity(m) then
         return false
     end
     local c, size = bbox(m)
@@ -949,24 +957,29 @@ local function isBuilding(m)
     local wide = math.max(size.X, size.Z)
     return size.Y >= 7 and wide >= 8 and wide <= 400 and size.Y < wide * 4 and partCount(m, 6) >= 6, c, size
 end
--- Buildings under a container (a town): its child models that are buildings, else the container if it is one.
+-- The buildings in a place. Towns and POIs keep theirs in a "Buildings" folder (Gunsmith, TradingPost, ...), next to
+-- lamp posts, trusses, NPCs and the like: when that folder is there, only what's in it counts.
 local function buildingsIn(m, out, depth)
-    if junkName(m) then
+    if junkName(m) or isEntity(m) then
+        return
+    end
+    local folder = m:FindFirstChild("Buildings")
+    if folder and folder:IsA("Folder") then
+        for _, ch in folder:GetChildren() do
+            if ch:IsA("Model") and not isEntity(ch) then
+                out[#out + 1] = ch
+            end
+        end
         return
     end
     local found = false
-    if depth < 4 then
+    if depth < 3 then
         for _, ch in m:GetChildren() do
-            if ch:IsA("Folder") and not junkName(ch) then
-                local before = #out
-                buildingsIn(ch, out, depth + 1)
-                found = found or #out > before
-            elseif ch:IsA("Model") and not junkName(ch) then
-                local ok = isBuilding(ch)
-                if ok then
+            if (ch:IsA("Folder") or ch:IsA("Model")) and not junkName(ch) and not isEntity(ch) then
+                if ch:IsA("Model") and isBuilding(ch) and not ch:FindFirstChild("Buildings") then
                     out[#out + 1] = ch
                     found = true
-                elseif depth < 3 then
+                else
                     local before = #out
                     buildingsIn(ch, out, depth + 1)
                     found = found or #out > before
@@ -977,6 +990,12 @@ local function buildingsIn(m, out, depth)
     if not found and isBuilding(m) then
         out[#out + 1] = m
     end
+end
+-- Each place is looked through again only when what's in it changed (it streams in bit by bit), a few per pass,
+-- so there's no stutter from walking every building over and over.
+local function placeSig(m)
+    local f = m:FindFirstChild("Buildings")
+    return #m:GetChildren() * 1000 + (f and #f:GetChildren() or 0)
 end
 function Farm.scanPlaces()
     local roots = {}
@@ -996,46 +1015,28 @@ function Farm.scanPlaces()
             roots[#roots + 1] = m
         end
     end
-    local list = {}
+    local list, budget = {}, 4
     for _, m in roots do
         local cached = Farm.places[m]
-        if not cached or os.clock() - cached.at > 5 then
+        local sig = placeSig(m)
+        if budget > 0 and (not cached or (cached.sig ~= sig and os.clock() - cached.at > 1)) then
+            budget -= 1
             local found = {}
             buildingsIn(m, found, 0)
-            cached = { at = os.clock(), points = {} }
+            cached = { at = os.clock(), sig = sig, points = {} }
             for _, bm in found do
                 local c = bbox(bm)
-                cached.points[#cached.points + 1] = { pos = c, model = bm, key = bm }
-            end
-            -- a place with nothing recognised as a building in it: cover the whole of it instead
-            local kids = 0
-            for _, ch in m:GetChildren() do
-                if ch:IsA("Model") or ch:IsA("Folder") then
-                    kids += 1
-                end
-            end
-            if #found == 0 and kids >= 2 and not junkName(m) then
-                local c, size = bbox(m)
-                Farm.gridKeys[m] = Farm.gridKeys[m] or {}
-                if c and math.max(size.X, size.Z) > 120 and size.X * size.Z < 1200 * 1200 then
-                    local step = 90
-                    local nx, nz = math.max(1, math.ceil(size.X / step)), math.max(1, math.ceil(size.Z / step))
-                    for ix = 1, nx do
-                        for iz = 1, nz do
-                            local p = c + V3((ix - 0.5) / nx * size.X - size.X / 2, 0, (iz - 0.5) / nz * size.Z - size.Z / 2)
-                            local id = ix .. "," .. iz
-                            local key = Farm.gridKeys[m][id] or {}
-                            Farm.gridKeys[m][id] = key
-                            cached.points[#cached.points + 1] = { pos = p, model = m, key = key }
-                        end
-                    end
+                if c then
+                    cached.points[#cached.points + 1] = { pos = c, model = bm, key = bm }
                 end
             end
             Farm.places[m] = cached
         end
-        for _, w in cached.points do
-            if w.model.Parent then
-                list[#list + 1] = w
+        if cached then
+            for _, w in cached.points do
+                if w.model.Parent then
+                    list[#list + 1] = w
+                end
             end
         end
     end
@@ -1312,8 +1313,10 @@ function Farm.step(dt)
         local bestD
         for _, w in Farm.points or {} do
             if not Farm.visited[w.key] then
-                local _, offTrack = trackOrder(w.pos)
-                if #Farm.rails == 0 or offTrack <= F("FarmReach") then
+                if not w.offTrack and #Farm.rails > 0 then
+                    w.offTrack = select(2, trackOrder(w.pos))
+                end
+                if not w.offTrack or w.offTrack <= F("FarmReach") then
                     local dd = flatDist(w.pos, pos)
                     if not bestD or dd < bestD then
                         building, bestD = w, dd
@@ -1353,18 +1356,16 @@ function Farm.step(dt)
         return
     end
     -- never stuck on one target: give up on it after a few seconds
-    local tkey = (building and building.key) or (ghost and ghost) or (bond and bond.model) or kind
+    local tkey = (building and building.key) or ghost or kind
     if tkey ~= Farm.tkey then
         Farm.tkey, Farm.tsince = tkey, now
         Farm.progressAt = now
-    elseif kind ~= "frontier" and now - Farm.tsince > 4 then
+    elseif (building or ghost) and now - Farm.tsince > 4 then
         if building then
             Farm.visited[building.key] = true
             Farm.checked += 1
         elseif ghost then
             table.remove(Farm.ghosts, table.find(Farm.ghosts, ghost) or #Farm.ghosts + 1)
-        elseif bond then
-            Farm.failed[bond.model] = true
         end
         Farm.tkey = nil
         plog("Farm: gave up on a target after 4 s")
@@ -1409,7 +1410,11 @@ function Farm.step(dt)
         -- stay until nothing new has loaded in for a moment
         -- (the server has to see you here and send what's inside back: two pings at least)
         local least = 2 * ping() + 0.1
-        if (now - Farm.lastAdd > F("FarmDwell") and settled > least) or settled > least + F("FarmDwell") + 2 then
+        if Farm.dwellModel ~= building.model then
+            Farm.dwellModel, Farm.dwellChangedAt = building.model, now
+        end
+        local quiet = now - math.max(Farm.itemAddAt or 0, Farm.dwellChangedAt or 0, Farm.arrivedAt)
+        if (quiet > F("FarmDwell") and settled > least) or settled > least + 1.5 then
             -- one stop covers everything right around it
             for _, w in Farm.points or {} do
                 if not Farm.visited[w.key] and flatDist(w.pos, building.pos) <= 30 then
@@ -1453,9 +1458,20 @@ function Farm.step(dt)
         Farm.checked, #(Farm.points or {}), Farm.teleports)
 end
 -- count what loads in (cheap: one increment per new instance), and bonds that disappear near us = collected
-connect(Workspace.DescendantAdded, function()
+connect(Workspace.DescendantAdded, function(inst)
     Farm.adds += 1
-    Farm.lastAdd = os.clock()
+    local now = os.clock()
+    Farm.lastAdd = now
+    if not Farm.on then
+        return
+    end
+    -- what matters for "is this building loaded": items arriving, and the building itself still filling in
+    local par = inst.Parent
+    if par and (par.Name == "RuntimeItems" or par.Name == "ObjectModels") and par.Parent == Workspace then
+        Farm.itemAddAt = now
+    elseif Farm.dwellModel and inst:IsDescendantOf(Farm.dwellModel) then
+        Farm.dwellChangedAt = now
+    end
 end)
 connect(Workspace.DescendantRemoving, function(inst)
     if not Farm.on or category(inst.Name) ~= "bond" or not inst:IsA("Model") then
