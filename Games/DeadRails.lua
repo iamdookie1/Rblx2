@@ -83,7 +83,7 @@ local Settings = {
     AutoPickup = false, PickupBonds = true, PickupAmmo = true, PickupHealing = true, PickupOther = false,
     AutoStore = false, LongDrag = false, DragDistance = 14,
     -- see
-    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FastFarm = false, FastHorseRange = 600, FarmSpeed = 400, FarmDepth = 12, FarmGrabDepth = 2.5, FarmTeleport = 120, FarmHop = 3000, FarmDwell = 0.4, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
+    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FastFarm = false, FastHorseRange = 600, FastNext = "Leave to the lobby", FarmSpeed = 400, FarmDepth = 12, FarmGrabDepth = 2.5, FarmTeleport = 120, FarmHop = 3000, FarmDwell = 0.4, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
     EspEnemies = true, EspPlayers = true, DangerWarn = true, ShowTrain = true,
     -- move (on foot)
     WalkScale = 1, FootFly = false, FootFlySpeed = 40, FootNoclip = false,
@@ -828,7 +828,7 @@ end
 -- the world around it is still loading in, waits at each building until no more items appear, and climbs out of
 -- reach to heal whenever your health drops, so you don't die with bonds still on the map.
 -- The fastest farm uses its own values for these, whatever the sliders say.
-local FAST = { FarmTeleport = 0, FarmHop = 1e6, FarmSpeed = 3000, FarmDwell = 0.12, FarmEndWait = 5, FarmNoclip = true,
+local FAST = { FarmTeleport = 0, FarmHop = 1e6, FarmSpeed = 3000, FarmDwell = 0.15, FarmEndWait = 8, FarmNoclip = true,
     FarmReset = false, FarmDepth = 12, FarmGrabDepth = 2.5, FarmReach = 3000, FarmSafeHealth = 50 }
 local function F(k)
     if Settings.FastFarm and FAST[k] ~= nil then
@@ -839,7 +839,7 @@ end
 local function farmWanted()
     return Settings.BondFarm or Settings.FastFarm
 end
-Farm = { on = false, status = "Off", bonds = 0, visited = {}, failed = {}, attempts = {}, places = {}, rails = {},
+Farm = { on = false, status = "Off", bonds = 0, visited = {}, failed = {}, attempts = {}, places = {}, rails = {}, ghosts = {},
     scanAt = 0, adds = 0, addRate = 0, addsAt = os.clock(), lastAdd = 0, scale = 1, progress = 0, idleSince = nil }
 local PLACE_FOLDERS = { "Towns", "TownBuildings", "RandomBuildings", "SafeZones", "RandomEvents" }
 local function bbox(model)
@@ -886,7 +886,19 @@ function Farm.scanRails()
     for i, r in out do
         r.order = i
     end
-    Farm.rails = out
+    Farm.rails, Farm.origin = out, o
+end
+-- How long this mode's track is (the game's own GameModes values; 80 km when the mode doesn't say).
+local function mapLength()
+    local modes = req("Shared.Universe.GameMode.GameModes")
+    local id = ReplicatedStorage:GetAttribute("GameModeId")
+    local m = modes and id and modes[id]
+    local v = m and m.values and m.values.MapLength
+    if type(v) ~= "number" then
+        local d = req("Shared.Universe.GameMode.GameModeDefaults")
+        v = d and d.values and d.values.MapLength
+    end
+    return type(v) == "number" and v or 80000
 end
 -- Real buildings only: models from the building folders and the special places (kind "POI.*"), that are tall
 -- enough to walk into, have enough parts, aren't flat, and aren't ore, baseplates, rocks, trees or decor.
@@ -991,11 +1003,13 @@ function Farm.scanPlaces()
 end
 function Farm.bondList()
     local out = {}
-    for _, m in Items.list() do
-        if category(m.Name) == "bond" and m.Parent and not Farm.failed[m] then
-            local ok, piv = pcall(m.GetPivot, m)
-            if ok then
-                out[#out + 1] = { model = m, pos = piv.Position }
+    for _, f in itemFolders() do
+        for _, m in f:GetChildren() do
+            if m:IsA("Model") and category(m.Name) == "bond" and not Farm.failed[m] and Game.serverEntity(m) then
+                local ok, piv = pcall(m.GetPivot, m)
+                if ok then
+                    out[#out + 1] = { model = m, pos = piv.Position }
+                end
             end
         end
     end
@@ -1074,6 +1088,7 @@ function Farm.start()
     Farm.on, Farm.bonds, Farm.visited, Farm.failed, Farm.attempts = true, 0, {}, {}, {}
     Farm.places, Farm.progress, Farm.idleSince, Farm.dwell, Farm.last, Farm.checked = {}, 0, nil, nil, nil, 0
     Farm.startedAt, Farm.teleports, Farm.arrivedAt, Farm.spot, Farm.lastGround = os.clock(), 0, nil, nil, nil
+    Farm.ghosts, Farm.frontierN, Farm.mapLength = {}, 0, mapLength()
     Farm.status = "Starting"
 end
 function Farm.stop(why)
@@ -1188,6 +1203,20 @@ function Farm.step(dt)
             spot, kind, label = bond.pos - V3(0, F("FarmGrabDepth"), 0), "bond", ("Grabbing a bond (%d studs)"):format(math.floor(bestD))
         end
     end
+    -- 2b. a bond that unloaded before it was picked up (you moved away): back to where it was, wait for it to load
+    local ghost
+    if not spot then
+        local bestD
+        for _, g in Farm.ghosts do
+            local dd = flatDist(g.pos, pos)
+            if not bestD or dd < bestD then
+                ghost, bestD = g, dd
+            end
+        end
+        if ghost then
+            spot, kind, label = ghost.pos - V3(0, F("FarmGrabDepth"), 0), "ghost", ("Going back for a bond that unloaded (%d studs)"):format(math.floor(bestD))
+        end
+    end
     -- 3. the nearest building not checked yet (anywhere along the track)
     local building
     if not spot then
@@ -1210,7 +1239,14 @@ function Farm.step(dt)
     -- 4. nothing left in range: straight to the end of what's built, and wait there for more
     if not spot then
         local last = Farm.rails[#Farm.rails]
+        local prev = Farm.rails[#Farm.rails - 1]
         local far = last and last.pos
+        if far and prev then
+            local dir = V3(far.X - prev.pos.X, 0, far.Z - prev.pos.Z)
+            if dir.Magnitude > 1 then
+                far += dir.Unit * 250
+            end
+        end
         if far then
             spot, kind = under(far.X, far.Z), "frontier"
         else
@@ -1240,17 +1276,32 @@ function Farm.step(dt)
         label = "Collecting a bond"
     elseif kind == "building" and Farm.arrivedAt then
         -- stay until nothing new has loaded in for a moment
-        if (now - Farm.lastAdd > F("FarmDwell") and settled > 0.1) or settled > F("FarmDwell") + 2 then
+        -- (the server has to see you here and send what's inside back: two pings at least)
+        local least = 2 * ping() + 0.1
+        if (now - Farm.lastAdd > F("FarmDwell") and settled > least) or settled > least + F("FarmDwell") + 2 then
             Farm.visited[building.key] = true
             Farm.checked += 1
         end
     end
+    if kind == "ghost" and Farm.arrivedAt and settled > 2 * ping() + 0.4 then
+        -- it would have loaded by now: gone (someone else took it)
+        table.remove(Farm.ghosts, table.find(Farm.ghosts, ghost))
+    end
     if kind == "frontier" then
+        -- more track loaded in: not the end yet, start the wait over
+        local last = Farm.rails[#Farm.rails]
+        if last and last.idx > Farm.frontierN + 1e-6 then
+            Farm.frontierN, Farm.idleSince = last.idx, nil
+        end
+        -- the end of the map itself (the mode's track length) needs no long wait
+        local atEnd = last and Farm.origin and flatDist(last.pos, Farm.origin) >= Farm.mapLength * 0.97
+        local need = atEnd and 1.5 or F("FarmEndWait")
         if Farm.arrivedAt then
             Farm.idleSince = Farm.idleSince or now
             local waited = now - Farm.idleSince
-            label = ("At the end of the built track, waiting for more (%d/%d s)"):format(math.floor(waited), F("FarmEndWait"))
-            if waited > F("FarmEndWait") then
+            label = atEnd and "At the end of the map, last look around"
+                or ("At the end of the loaded track, waiting for more (%d/%d s)"):format(math.floor(waited), need)
+            if waited > need then
                 Farm.finish()
                 return
             end
@@ -1270,9 +1321,24 @@ connect(Workspace.DescendantAdded, function()
     Farm.lastAdd = os.clock()
 end)
 connect(Workspace.DescendantRemoving, function(inst)
-    if Farm.on and Farm.attempts[inst] and category(inst.Name) == "bond" then
+    if not Farm.on or category(inst.Name) ~= "bond" or not inst:IsA("Model") then
+        return
+    end
+    if Farm.attempts[inst] then
         Farm.bonds += 1
         Farm.attempts[inst] = nil
+        return
+    end
+    -- gone while we were far from it: it unloaded, so remember where it was and come back for it
+    local ok, piv = pcall(inst.GetPivot, inst)
+    local _, root = Game.char()
+    if ok and root and flatDist(piv.Position, root.Position) > 60 then
+        for _, g in Farm.ghosts do
+            if (g.pos - piv.Position).Magnitude < 4 then
+                return
+            end
+        end
+        table.insert(Farm.ghosts, { pos = piv.Position })
     end
 end)
 
@@ -1373,7 +1439,7 @@ end
 function Fast.step()
     if not Settings.FastFarm then
         Fast.status = "Off"
-        Fast.doneAt, Fast.resetSent = nil, nil
+        Fast.doneAt, Fast.resetSent, Fast.leaveAt = nil, nil, nil
         Genv.DeadRailsFastFarm = nil
         return
     end
@@ -1382,14 +1448,22 @@ function Fast.step()
     end
     local now = os.clock()
     if placeType() == "Lobby" then
-        if now - Fast.playAt > 3 then
+        -- Solo starts straight away (no matchmaking wait); press it every 2 s until the teleport
+        if now - Fast.playAt > 2 then
             Fast.playAt = now
             local pc = req("Client.Lobby.Play.PlayClient")
-            if pc and type(pc.play) == "function" then
-                pcall(pc.play)
+            if pc then
+                if type(pc.choose) == "function" then
+                    pcall(pc.choose, { queue = "Solo" })
+                end
+                if type(pc.play) == "function" then
+                    task.delay(0.3, function()
+                        pcall(pc.play)
+                    end)
+                end
             end
         end
-        Fast.status = "In the lobby: starting a run"
+        Fast.status = "In the lobby: starting a Solo run"
         return
     end
     if Farm.done then
@@ -1400,7 +1474,30 @@ function Fast.step()
             Fast.stats.bonds += Farm.bonds
             Fast.saveStats()
         end
-        if not Fast.resetSent and now - Fast.doneAt >= 0.5 then
+        -- fastest: leave for the lobby yourself (skips the 15 s self revive, the end screen and its countdown)
+        local leave = Settings.FastNext == "Leave to the lobby"
+        if leave and not Fast.resetSent and now - Fast.doneAt >= 0.5 and now - Fast.doneAt < 20 then
+            if now - (Fast.leaveAt or -math.huge) > 6 then
+                Fast.leaveAt = now
+                local lobby
+                local pu = req("Shared.Universe.Place.PlaceUtil")
+                if pu and type(pu.counterpartPlaceId) == "function" then
+                    local ok, id = pcall(pu.counterpartPlaceId)
+                    lobby = ok and id or nil
+                end
+                if not lobby then
+                    local ids = req("Shared.Universe.Place.PlaceIds")
+                    lobby = ids and ids.RELEASE_LOBBY or 116495829188952
+                end
+                pcall(function()
+                    game:GetService("TeleportService"):Teleport(lobby, LocalPlayer)
+                end)
+            end
+            Fast.status = ("Run done (%d bonds): leaving for the lobby"):format(Farm.bonds)
+            return
+        end
+        -- otherwise (or if leaving didn't work in 20 s): reset and pick Play again on the end screen
+        if not Fast.resetSent and now - Fast.doneAt >= (leave and 20 or 0.5) then
             Fast.resetSent = now
             local r = Game.remote("ResetCharacter")
             if r then
@@ -1864,7 +1961,9 @@ end
 
 do
     local Tab = Window:AddTab("Farm", "coins")
-    local FF = module(Tab, "FastFarm", "Fastest auto farm", "gets on a free horse, takes every bond, resets 0.5 s after, plays again, and carries on in the next server", "Left")
+    local FF = module(Tab, "FastFarm", "Fastest auto farm", "gets on a free horse, takes every bond, 0.5 s later goes straight to the next run, and carries on in the next server", "Left")
+    dropdown(FF, "FastNext", "After a run", { "Leave to the lobby", "Die and play again" },
+        "Leaving starts the next run about 30 s sooner: no self revive, end screen or countdown")
     slider(FF, "FastHorseRange", "Horse search range", 50, 5000, 0, " studs", "Waits until a free saddled horse is this close")
     FF:AddButton("Reset the run count", function()
         Fast.stats = { runs = 0, bonds = 0, since = os.time() }
