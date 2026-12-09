@@ -397,22 +397,42 @@ function Knife.lead(plr, start)
     end
     return p
 end
--- can a blade from start reach plr (nothing but them in the way)?
-function Knife.clear(plr, start, point)
+-- What the game's blade passes through: its own ignore list (functions.getknifeignore: you, the ignore folder,
+-- everything tagged "ignorelist", tools' handles). Glass and invisible walls are in there.
+function Knife.ignoreList()
+    local L = Game.lib
+    local list
+    if L and L.functions and L.functions.getknifeignore then
+        local ok, r = pcall(L.functions.getknifeignore, true)
+        if ok and type(r) == "table" then
+            list = table.clone(r)
+        end
+    end
+    list = list or { LocalPlayer.Character, L and L.ignore }
+    return list
+end
+-- can a blade from start reach plr (nothing but them in the way)? Parts you can't see don't count.
+function Knife.clear(plr, start, point, ignore)
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
-    local ignore = { LocalPlayer.Character }
-    local L = Game.lib
-    if L and L.ignore then
-        ignore[#ignore + 1] = L.ignore
-    end
-    params.FilterDescendantsInstances = ignore
+    local list = table.clone(ignore or Knife.ignoreList())
     local dir = point - start
-    local hit = Workspace:Raycast(start, dir.Unit * (dir.Magnitude + 2), params)
-    if not hit then
-        return true
+    for _ = 1, 4 do
+        params.FilterDescendantsInstances = list
+        local hit = Workspace:Raycast(start, dir.Unit * (dir.Magnitude + 2), params)
+        if not hit then
+            return true
+        end
+        local inst = hit.Instance
+        if inst:IsDescendantOf(plr.Character) then
+            return true
+        end
+        if (inst.Transparency or 0) < 0.9 then
+            return false
+        end
+        list[#list + 1] = inst
     end
-    return hit.Instance:IsDescendantOf(plr.Character)
+    return false
 end
 function Knife.start()
     local c = LocalPlayer.Character
@@ -420,38 +440,50 @@ function Knife.start()
     local head = c and c:FindFirstChild("Head")
     return (arm and arm.Position) or (head and head.Position)
 end
--- who to throw at: alive, not seated (they can't be hit), no forcefield, in range, in the fov when aiming
-function Knife.pick(start)
+-- Who to throw at: anyone the blade can hurt (the game's checkhit: no ForceField, not "seated"), in range,
+-- inside the FOV when aiming by crosshair, with a clear line. loose: if nobody is clear, the best one anyway.
+function Knife.pick(start, loose)
     start = start or Knife.start()
     if not start then
         return nil
     end
-    local best, bestV = nil, math.huge
-    local seated = Game.seatedNames()
+    local ignore = Knife.ignoreList()
+    local best, bestV, any, anyV = nil, math.huge, nil, math.huge
+    local why = { range = 0, fov = 0, wall = 0, safe = 0 }
     for _, plr in Players:GetPlayers() do
-        if plr ~= LocalPlayer and not skipped(plr) and not seated[plr.Name] then
+        if plr ~= LocalPlayer then
             local c, root = Game.char(plr)
-            if c and not c:FindFirstChildOfClass("ForceField") and not c:GetAttribute("seated") then
-                local d = (root.Position - start).Magnitude
-                if d <= Settings.KnifeRange then
-                    local v
-                    if Settings.KnifeMode == "Nearest" then
-                        v = d
+            if c then
+                if skipped(plr) or c:FindFirstChildOfClass("ForceField") or c:GetAttribute("seated") then
+                    why.safe += 1
+                else
+                    local d = (root.Position - start).Magnitude
+                    local sd = screenDist(root.Position)
+                    local v = Settings.KnifeMode == "Nearest" and d or sd
+                    if d > Settings.KnifeRange then
+                        why.range += 1
                     else
-                        v = screenDist(root.Position)
-                        if v > Settings.KnifeFov then
-                            v = math.huge
+                        if v < anyV then
+                            any, anyV = plr, v
                         end
-                    end
-                    if v < bestV then
-                        local p = Knife.lead(plr, start)
-                        if p and (Settings.KnifeWalls or Knife.clear(plr, start, p)) then
-                            best, bestV = plr, v
+                        if Settings.KnifeMode ~= "Nearest" and sd > Settings.KnifeFov then
+                            why.fov += 1
+                        elseif v < bestV then
+                            local p = Knife.lead(plr, start)
+                            if p and (Settings.KnifeWalls or Knife.clear(plr, start, p, ignore)) then
+                                best, bestV = plr, v
+                            else
+                                why.wall += 1
+                            end
                         end
                     end
                 end
             end
         end
+    end
+    Knife.why = ("%d out of range, %d outside fov, %d behind walls, %d can't be hit"):format(why.range, why.fov, why.wall, why.safe)
+    if not best and loose then
+        return any
     end
     return best
 end
@@ -747,19 +779,25 @@ function Knife.init()
             if type(a) == "table" and a.player == LocalPlayer and not a.isReplicated then
                 Knife.lastThrow = os.clock()
                 Knife.thrown += 1
+                local result = "silent aim off"
                 if Settings.SilentKnife and typeof(a.start) == "Vector3" then
-                    local plr = Knife.target or Knife.pick(a.start)
+                    local plr = Knife.target or Knife.pick(a.start, true)
                     local p = plr and Knife.lead(plr, a.start)
                     if p then
+                        -- the point the blade's own remote was just told, if it went first; same target either way
+                        if Knife.sentAt and os.clock() - Knife.sentAt < 0.35 and Knife.sentTo then
+                            p = Knife.sentTo
+                        end
                         Knife.orig, Knife.new, Knife.rewriteAt = a.target, p, os.clock()
                         a.target = p
-                        Knife.status = "Thrown at " .. plr.Name
+                        result = "-> " .. plr.Name
                     else
-                        Knife.status = "Thrown (nobody to aim at)"
+                        result = "nobody: " .. tostring(Knife.why)
                     end
+                    Knife.status = "Last throw " .. result
                 end
                 if Settings.LogKnife then
-                    Knife.note("signal new knife")
+                    Knife.note("signal new knife " .. result)
                 end
             end
         end
@@ -830,6 +868,8 @@ function Knife.init()
         end
     end)
 
+    Knife.hookRemotes()
+
     -- their throws: step out of the line
     Net.on("throw knife", function(a)
         if type(a) ~= "table" or a.player == LocalPlayer or not Settings.KnifeDodge then
@@ -837,6 +877,107 @@ function Knife.init()
         end
         Knife.dodge(a.start, a.target)
     end)
+end
+
+-- The Blade talks to the server through its own remote, not the game's network module: every FireServer /
+-- InvokeServer on a remote inside your Blade, or on any other remote right as you throw, is logged, and the
+-- aim it carries (a far point, or a CFrame from your hand) moved onto the target.
+function Knife.rewriteArgs(args, n)
+    local to = (Knife.rewriteAt and os.clock() - Knife.rewriteAt < 0.35 and Knife.new) or Knife.current
+    local start = Knife.start()
+    if not to or not start then
+        return false
+    end
+    local changed = false
+    for i = 1, n do
+        local v = args[i]
+        local t = typeof(v)
+        if t == "Vector3" then
+            if (Knife.orig and (v - Knife.orig).Magnitude < 0.05) or (v - start).Magnitude > 6 then
+                args[i], changed = to, true
+            end
+        elseif t == "CFrame" then
+            if (v.Position - start).Magnitude <= 6 then
+                args[i], changed = CFrame.lookAt(v.Position, to), true
+            else
+                args[i], changed = CFrame.new(to) * v.Rotation, true
+            end
+        end
+    end
+    if changed then
+        Knife.sentTo, Knife.sentAt = to, os.clock()
+    end
+    return changed
+end
+function Knife.hookRemotes()
+    if Knife.remoteHooked or typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function" then
+        return
+    end
+    local cc = typeof(checkcaller) == "function" and checkcaller or function()
+        return false
+    end
+    local wrap = typeof(newcclosure) == "function" and newcclosure or function(f)
+        return f
+    end
+    -- the game's network module's own remotes (already handled by the send wrapper)
+    local skip = {}
+    local folder = ReplicatedStorage:FindFirstChild("network")
+    if folder then
+        for _, r in folder:GetChildren() do
+            skip[r] = true
+        end
+    end
+    local old
+    old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+        if Unloaded or Knife.busy then
+            return old(self, ...)
+        end
+        local m = getnamecallmethod()
+        if (m == "FireServer" or m == "InvokeServer") and not skip[self] and not cc() then
+            local blade = Knife.equipped
+            local now = os.clock()
+            local mine = blade and Knife.remotes[self]
+            local throwing = blade and (now - Knife.inputAt < 0.35 or now - (Knife.rewriteAt or 0) < 0.35)
+            if mine or throwing then
+                Knife.busy = true
+                local n = select("#", ...)
+                local args = table.pack(...)
+                local ok, changed = pcall(function()
+                    return Settings.SilentKnife and Settings.RewriteSends and Knife.rewriteArgs(args, n)
+                end)
+                if Settings.LogKnife then
+                    pcall(function()
+                        local types = {}
+                        for i = 1, n do
+                            types[i] = typeof(args[i]) == "string" and ('"' .. tostring(args[i]):sub(1, 16) .. '"') or typeof(args[i])
+                        end
+                        Knife.note(("remote %s:%s(%s)%s"):format(self.Name, m, table.concat(types, ", "), ok and changed and " aimed" or ""))
+                    end)
+                end
+                Knife.busy = false
+                return old(self, table.unpack(args, 1, n))
+            end
+        end
+        return old(self, ...)
+    end))
+    Knife.remoteHooked = true
+end
+-- the remotes inside your Blade, refreshed when it's equipped
+Knife.remotes = {}
+function Knife.watch()
+    local blade = Game.blade(nil, true)
+    if blade == Knife.equipped then
+        return
+    end
+    Knife.equipped = blade
+    Knife.remotes = {}
+    if blade then
+        for _, d in blade:GetDescendants() do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
+                Knife.remotes[d] = true
+            end
+        end
+    end
 end
 
 --// Moving (the PlayerModule's move) \\--
@@ -1315,6 +1456,7 @@ RunService:BindToRenderStep("__bp2", Enum.RenderPriority.Input.Value, function()
         if Gun.armed and os.clock() - Gun.armedAt > 40 then
             Gun.armed = false
         end
+        Knife.watch()
         Aim.update()
         Juke.step()
         Knife.autoThrow()
@@ -1452,7 +1594,7 @@ do
     toggle(K, "AutoThrow", "Auto throw", "Equips the blade and throws when someone is clear to hit")
     slider(K, "ThrowCooldown", "Throw every", 0.3, 3, 1, " s")
     status(K, function()
-        local t = Knife.target and ("Target: " .. Knife.target.Name) or "No target"
+        local t = Knife.target and ("Target: " .. Knife.target.Name) or ("No target" .. (Knife.why and (" (" .. Knife.why .. ")") or ""))
         return t .. (Knife.status ~= "" and ("\n" .. Knife.status) or "") .. ("\nYour throws seen: %d"):format(Knife.thrown)
     end)
     local D = Tab:AddSection({ Title = "Dodging", Side = "Right" })
