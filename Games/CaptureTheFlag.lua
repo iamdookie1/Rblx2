@@ -1187,58 +1187,138 @@ function Dodge.goal(root, my, enemy)
     local v = flat(root.AssemblyLinearVelocity)
     return v.Magnitude > 2 and v.Unit or nil
 end
--- The best way out. Each direction is played forward: where the dash puts you at each moment (and a little
--- running after), against each defender at that moment. A lunge already going is committed, so it's where its
--- slide is then; anyone else can run anywhere, so it's how far beyond their reach you are. The direction that
--- keeps the most room the whole way wins; ending somewhere safe (their zone, your half) and where you were
--- going count a little. So it never dashes past or into anyone.
-function Dodge.escape(p, threats, dist, dur, goal, enemy)
-    local best, bestScore
-    for k = 0, 23 do
-        local a = k * math.pi / 12
-        local E = V3(math.cos(a), 0, math.sin(a))
+-- The best way out, out of 72 directions. Each one is played forward: where the dash puts you at each moment
+-- (and a little running after), against each defender at that moment. A lunge already going is committed, so
+-- it's where its slide is then. Anyone else is committed too, for as long as it takes them to react to your dash
+-- (about a quarter second): they keep running the way they were, and their lunge only goes inside the cone in
+-- front of them (35 degrees, the game's LungeAngle). After that they can turn and run or lunge anywhere. So
+-- straight back from someone running at you stays in their lane and gets caught; sideways leaves the cone and
+-- they go past. The direction that keeps the most room the whole way wins; ending somewhere safe (their zone,
+-- your half) and where you were going count a little. It never dashes past or into anyone.
+local CONE_COS, CONE_SIN = math.cos(math.rad(Lunge.angle)), math.sin(math.rad(Lunge.angle))
+local function dirAt(deg)
+    local a = math.rad(deg)
+    return V3(math.cos(a), 0, math.sin(a))
+end
+-- how far q is from being in reach of a defender th at time t (below 0: caught)
+function Dodge.room(th, q, t, committedOnly)
+    if th.slide then
+        return flat(q - th.slide(t)).Magnitude - 5
+    end
+    local tr = committedOnly and math.huge or (th.tr or 0.25)
+    local committed = math.min(t, tr)
+    local loose = math.max(0, t - tr)
+    -- running: along their velocity until they react, then anywhere
+    local c = th.pos + (th.vel or Vector3.zero) * committed
+    local r = flat(q - c).Magnitude - (th.reach + SPRINT * loose)
+    if th.lunge then
+        -- lunging now: only inside the cone ahead of them, as far as the slide has gone by t
+        local rel = flat(q - th.pos)
+        local d = rel.Magnitude
+        local L = Lunge.distAt(t - 0.1) * th.lunge
+        local gap = 0
+        if d > 0.01 and th.head then
+            -- outside the cone: how far off its edge (d * sin(angle - cone), without the trig)
+            local cosA = rel:Dot(th.head) / d
+            if cosA < CONE_COS then
+                local sinA = math.sqrt(math.max(0, 1 - cosA * cosA))
+                local sinOff = sinA * CONE_COS - cosA * CONE_SIN
+                gap = sinOff >= 1 and d or (cosA * CONE_COS + sinA * CONE_SIN < 0 and d or d * sinOff)
+            end
+        end
+        r = math.min(r, math.max(gap - th.reach, d - th.reach - L))
+        -- or turning first, then lunging anywhere
+        if loose > 0 then
+            r = math.min(r, flat(q - c).Magnitude - (th.reach + Lunge.distAt(loose - 0.1) * th.lunge))
+        end
+    end
+    return r
+end
+-- Scored on what a dodge can beat: their run and lunge while they're still going the way they were (until
+-- the dash is over and a bit after), plus how far clear of them you end up, minus ending in their lane.
+local TAN_CONE = math.tan(math.rad(Lunge.angle))
+function Dodge.score(E, p, threats, dist, dur, goal, enemy)
+        local after = goal
+        local tanCone = TAN_CONE
         local room = 30
         local out = false
-        for i = 1, 6 do
+        local endQ = p + E * dist
+        local carry = after or E
+        for i = 1, 14 do
             local t, q
-            if i <= 4 then
-                t = dur * i / 4
-                q = p + E * (dist * i / 4)
+            if i <= 10 then
+                t = dur * i / 10
+                q = p + E * (dist * i / 10)
             else
-                t = dur + (i - 4) * 0.2
-                q = p + E * (dist + SPRINT * (i - 4) * 0.2)
+                t = dur + (i - 10) * 0.1
+                q = endQ + carry * (SPRINT * (i - 10) * 0.1)
             end
             if math.abs(q.Z) > HW - 2 or math.abs(q.X) > HL - 1 then
                 out = true
             end
             for _, th in threats do
-                local r
-                if th.slide then
-                    r = flat(q - th.slide(t)).Magnitude - 5
-                else
-                    -- running, or lunging if theirs is ready (aimed wherever you go)
-                    local go = SPRINT * t
-                    if th.lunge then
-                        go = math.max(go, Lunge.distAt(t - 0.1) * th.lunge)
-                    end
-                    r = flat(q - th.pos).Magnitude - (th.reach + go)
+                local r = Dodge.room(th, q, t, true)
+                if r < room then
+                    room = r
                 end
-                room = math.min(room, r)
             end
         end
-        local endQ = p + E * dist
         local score = room + (out and -30 or 0)
+        for _, th in threats do
+            if th.pos then
+                local c = th.pos + (th.vel or Vector3.zero) * (th.tr or 0.25)
+                -- clear of them once they can turn
+                score += 0.25 * math.min(flat(endQ - c).Magnitude - th.reach, 30)
+                -- still in the lane of someone running at you: they're already going there
+                if th.head then
+                    local rel = flat(endQ - th.pos)
+                    local along = rel:Dot(th.head)
+                    if along > 0 then
+                        local lateral = (rel - th.head * along).Magnitude
+                        local lane = th.reach + along * tanCone
+                        if lateral < lane then
+                            score -= 8 * (1 - lateral / lane)
+                        end
+                    end
+                end
+            end
+        end
         if Game.halfOf(endQ.X) ~= enemy or Game.inZone(enemy, endQ) then
             score += 6
         end
         if goal then
             score += 2 * E:Dot(goal)
         end
-        if not bestScore or score > bestScore then
-            best, bestScore = E, score
+        return score
+end
+-- Every 10 degrees, then every 5 around the best three: 72 directions' worth for about half the work.
+function Dodge.escape(p, threats, dist, dur, goal, enemy)
+    local near = {}
+    for _, th in threats do
+        local at = th.pos or (th.slide and th.slide(0))
+        if not at or flat(at - p).Magnitude < 70 then
+            near[#near + 1] = th
         end
     end
-    return best
+    local scored = {}
+    for k = 0, 35 do
+        local deg = k * 10
+        scored[#scored + 1] = { deg, Dodge.score(dirAt(deg), p, near, dist, dur, goal, enemy) }
+    end
+    table.sort(scored, function(a, b)
+        return a[2] > b[2]
+    end)
+    local bestDeg, bestScore = scored[1][1], scored[1][2]
+    for i = 1, 3 do
+        for _, off in { -5, 5 } do
+            local deg = scored[i][1] + off
+            local sc = Dodge.score(dirAt(deg), p, near, dist, dur, goal, enemy)
+            if sc > bestScore then
+                bestDeg, bestScore = deg, sc
+            end
+        end
+    end
+    return dirAt(bestDeg)
 end
 Moves.time = {
     backdash = 0.425, sidestep = 0.22, skidstop = 0.32, roll = 0.45, zigdash = 0.39, feint = 0.45, spin = 0.45,
@@ -1301,7 +1381,9 @@ function Dodge.check(root, why)
                     -- where they really are by now (their latest position), not where they're drawn
                     local from = Settings.LeadLag and e.real or ep
                     local ev = e.vel
-                    threats[#threats + 1] = { pos = from, reach = catchR, lunge = e.lungeReady and e.lungeMul or nil }
+                    local head = e.vel.Magnitude > 8 and flat(e.vel).Unit or look
+                    threats[#threats + 1] = { pos = from, vel = flat(e.vel), head = head, reach = catchR,
+                        lunge = e.lungeReady and e.lungeMul or nil, tr = e.isBot and 0.35 or 0.25 }
                     if Settings.DodgeEarly then
                         local rel = flat(p - from)
                         local d = rel.Magnitude
