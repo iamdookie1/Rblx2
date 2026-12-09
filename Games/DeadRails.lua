@@ -83,7 +83,7 @@ local Settings = {
     AutoPickup = false, PickupBonds = true, PickupAmmo = true, PickupHealing = true, PickupOther = false,
     AutoStore = false, LongDrag = false, DragDistance = 14,
     -- see
-    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FastFarm = false, FastHorseRange = 600, FastNext = "Leave to the lobby", FarmVisitAll = false, FarmSpeed = 400, FarmDepth = 12, FarmGrabDepth = 2.5, FarmTeleport = 120, FarmHop = 3000, FarmDwell = 0.4, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
+    EspItems = true, EspValuables = true, EspAmmo = false, EspHealing = false, EspOther = false, EspMaxDistance = 400, BondFarm = false, FastFarm = false, FastHorseRange = 600, FastNext = "Leave to the lobby", FarmSpeed = 400, FarmDepth = 12, FarmGrabDepth = 2.5, FarmTeleport = 120, FarmHop = 3000, FarmDwell = 0.4, FarmReach = 450, FarmSafeHealth = 45, FarmReset = true, FarmNoclip = true, FarmEndWait = 30, ShowSellPrice = false, SellPriceAll = true,
     EspEnemies = true, EspPlayers = true, DangerWarn = true, ShowTrain = true,
     -- move (on foot)
     WalkScale = 1, FootFly = false, FootFlySpeed = 40, FootNoclip = false,
@@ -839,7 +839,7 @@ end
 local function farmWanted()
     return Settings.BondFarm or Settings.FastFarm
 end
-Farm = { on = false, status = "Off", bonds = 0, visited = {}, failed = {}, attempts = {}, places = {}, rails = {}, ghosts = {},
+Farm = { on = false, status = "Off", bonds = 0, visited = {}, failed = {}, attempts = {}, places = {}, rails = {}, ghosts = {}, gridKeys = setmetatable({}, { __mode = "k" }),
     scanAt = 0, adds = 0, addRate = 0, addsAt = os.clock(), lastAdd = 0, scale = 1, progress = 0, idleSince = nil }
 local PLACE_FOLDERS = { "Towns", "TownBuildings", "RandomBuildings", "SafeZones", "RandomEvents" }
 local function bbox(model)
@@ -903,12 +903,24 @@ end
 -- Real buildings only: models from the building folders and the special places (kind "POI.*"), that are tall
 -- enough to walk into, have enough parts, aren't flat, and aren't ore, baseplates, rocks, trees or decor.
 -- A town is split into the buildings in it.
-local JUNK = { "ore", "baseplate", "plate", "ground", "terrain", "rock", "stone", "tree", "bush", "grass", "cactus",
-    "decor", "rail", "track", "fence", "lamp", "sign", "pole", "barrel", "crate", "path", "road", "bridge", "water" }
+-- Whole words only ("IronOre" is ore, "GeneralStore" is not; "Tree" is junk, "Street" is not).
+local JUNK = {}
+for _, j in { "ore", "ores", "baseplate", "baseplates", "plate", "ground", "terrain", "rock", "rocks", "boulder", "tree", "trees",
+    "bush", "bushes", "grass", "cactus", "decor", "rail", "rails", "railsegment", "track", "fence", "lamp", "sign", "pole",
+    "barrel", "crate", "path", "road", "bridge", "water", "formation", "stone", "stones" } do
+    JUNK[j] = true
+end
+local function words(str)
+    local out = {}
+    str = str:gsub("(%l)(%u)", "%1 %2"):gsub("(%u)(%u%l)", "%1 %2")
+    for w in str:lower():gmatch("%a+") do
+        out[#out + 1] = w
+    end
+    return out
+end
 local function junkName(m)
-    local n = (m.Name .. " " .. tostring(m:GetAttribute("kind") or "")):lower()
-    for _, j in JUNK do
-        if n:find(j, 1, true) then
+    for _, w in words(m.Name .. " " .. tostring(m:GetAttribute("kind") or "")) do
+        if JUNK[w] then
             return true
         end
     end
@@ -943,14 +955,18 @@ local function buildingsIn(m, out, depth)
         return
     end
     local found = false
-    if depth < 3 then
+    if depth < 4 then
         for _, ch in m:GetChildren() do
-            if ch:IsA("Model") and not junkName(ch) then
+            if ch:IsA("Folder") and not junkName(ch) then
+                local before = #out
+                buildingsIn(ch, out, depth + 1)
+                found = found or #out > before
+            elseif ch:IsA("Model") and not junkName(ch) then
                 local ok = isBuilding(ch)
                 if ok then
                     out[#out + 1] = ch
                     found = true
-                elseif depth < 2 then
+                elseif depth < 3 then
                     local before = #out
                     buildingsIn(ch, out, depth + 1)
                     found = found or #out > before
@@ -990,6 +1006,30 @@ function Farm.scanPlaces()
             for _, bm in found do
                 local c = bbox(bm)
                 cached.points[#cached.points + 1] = { pos = c, model = bm, key = bm }
+            end
+            -- a place with nothing recognised as a building in it: cover the whole of it instead
+            local kids = 0
+            for _, ch in m:GetChildren() do
+                if ch:IsA("Model") or ch:IsA("Folder") then
+                    kids += 1
+                end
+            end
+            if #found == 0 and kids >= 2 and not junkName(m) then
+                local c, size = bbox(m)
+                Farm.gridKeys[m] = Farm.gridKeys[m] or {}
+                if c and math.max(size.X, size.Z) > 120 and size.X * size.Z < 1200 * 1200 then
+                    local step = 90
+                    local nx, nz = math.max(1, math.ceil(size.X / step)), math.max(1, math.ceil(size.Z / step))
+                    for ix = 1, nx do
+                        for iz = 1, nz do
+                            local p = c + V3((ix - 0.5) / nx * size.X - size.X / 2, 0, (iz - 0.5) / nz * size.Z - size.Z / 2)
+                            local id = ix .. "," .. iz
+                            local key = Farm.gridKeys[m][id] or {}
+                            Farm.gridKeys[m][id] = key
+                            cached.points[#cached.points + 1] = { pos = p, model = m, key = key }
+                        end
+                    end
+                end
             end
             Farm.places[m] = cached
         end
@@ -1090,6 +1130,7 @@ function Farm.start()
     Farm.startedAt, Farm.teleports, Farm.arrivedAt, Farm.spot, Farm.lastGround = os.clock(), 0, nil, nil, nil
     Farm.ghosts, Farm.frontierN, Farm.mapLength = {}, 0, mapLength()
     Farm.streamed, Farm.streamFail, Farm.streamSpots, Farm.streamPending = {}, 0, {}, {}
+    Farm.gainSig, Farm.gainAt, Farm.tkey = nil, nil, nil
     Farm.status = "Starting"
 end
 function Farm.stop(why)
@@ -1144,7 +1185,7 @@ local function streamingOn()
     return not ok or on ~= false
 end
 function Farm.streamAt(p, key)
-    if Settings.FarmVisitAll or Farm.streamFail >= 3 or Farm.streamBusy >= 6 then
+    if Farm.streamFail >= 3 or Farm.streamBusy >= 6 then
         return false
     end
     local cell = key or V3(math.floor(p.X / 150), 0, math.floor(p.Z / 150))
@@ -1174,37 +1215,6 @@ function Farm.streamAt(p, key)
         end
     end)
     return true
-end
-function Farm.streamPoints(pos)
-    if Settings.FarmVisitAll then
-        return
-    end
-    if not streamingOn() then
-        -- nothing to load: every building's items are here already
-        for _, w in Farm.points or {} do
-            if not Farm.streamed[w.key] and not Farm.visited[w.key] then
-                Farm.streamed[w.key] = true
-                Farm.checked += 1
-            end
-        end
-        return
-    end
-    -- nearest first, a few at a time
-    local list = {}
-    for _, w in Farm.points or {} do
-        if not Farm.streamed[w.key] and not Farm.visited[w.key] then
-            list[#list + 1] = w
-        end
-    end
-    table.sort(list, function(a, b)
-        return flatDist(a.pos, pos) < flatDist(b.pos, pos)
-    end)
-    for _, w in list do
-        if Farm.streamBusy >= 6 then
-            break
-        end
-        Farm.streamAt(w.pos, w.key)
-    end
 end
 function Farm.step(dt)
     if farmWanted() and not Farm.on and not Farm.done then
@@ -1300,13 +1310,8 @@ function Farm.step(dt)
     local building
     if not spot then
         local bestD
-        Farm.streamPoints(pos)
-        local remote = not Settings.FarmVisitAll and Farm.streamFail < 3
-        local loading = 0
         for _, w in Farm.points or {} do
-            if remote and not Farm.visited[w.key] and not Farm.streamed[w.key] then
-                loading += 1
-            elseif not Farm.visited[w.key] and not Farm.streamed[w.key] and not Farm.streamPending[w.key] then
+            if not Farm.visited[w.key] then
                 local _, offTrack = trackOrder(w.pos)
                 if #Farm.rails == 0 or offTrack <= F("FarmReach") then
                     local dd = flatDist(w.pos, pos)
@@ -1318,9 +1323,6 @@ function Farm.step(dt)
         end
         if building then
             spot, kind, label = under(building.pos.X, building.pos.Z), "building", ("Checking %s (%d studs)"):format(building.model.Name, math.floor(bestD))
-        elseif loading > 0 then
-            -- the server is sending the rest: wait right here, safe underground
-            spot, kind, label = under(pos.X, pos.Z), "loading", ("Loading %d buildings from a distance"):format(loading)
         end
     end
     -- 4. nothing left in range: straight to the end of what's built, and wait there for more
@@ -1340,6 +1342,32 @@ function Farm.step(dt)
         else
             spot, kind = under(pos.X, pos.Z), "frontier"
         end
+    end
+    -- nothing new (bonds, buildings, track) for 45 s: call the run done whatever else is going on
+    local sig = Farm.bonds .. ":" .. Farm.checked .. ":" .. Farm.frontierN
+    if sig ~= Farm.gainSig then
+        Farm.gainSig, Farm.gainAt = sig, now
+    elseif now - (Farm.gainAt or now) > 45 then
+        plog("Farm: nothing new for 45 s, finishing the run")
+        Farm.finish()
+        return
+    end
+    -- never stuck on one target: give up on it after a few seconds
+    local tkey = (building and building.key) or (ghost and ghost) or (bond and bond.model) or kind
+    if tkey ~= Farm.tkey then
+        Farm.tkey, Farm.tsince = tkey, now
+        Farm.progressAt = now
+    elseif kind ~= "frontier" and now - Farm.tsince > 4 then
+        if building then
+            Farm.visited[building.key] = true
+            Farm.checked += 1
+        elseif ghost then
+            table.remove(Farm.ghosts, table.find(Farm.ghosts, ghost) or #Farm.ghosts + 1)
+        elseif bond then
+            Farm.failed[bond.model] = true
+        end
+        Farm.tkey = nil
+        plog("Farm: gave up on a target after 4 s")
     end
     -- go
     local arrived, jumped = driveTo(mroot, pos, spot, dt)
@@ -1382,8 +1410,14 @@ function Farm.step(dt)
         -- (the server has to see you here and send what's inside back: two pings at least)
         local least = 2 * ping() + 0.1
         if (now - Farm.lastAdd > F("FarmDwell") and settled > least) or settled > least + F("FarmDwell") + 2 then
+            -- one stop covers everything right around it
+            for _, w in Farm.points or {} do
+                if not Farm.visited[w.key] and flatDist(w.pos, building.pos) <= 30 then
+                    Farm.visited[w.key] = true
+                    Farm.checked += 1
+                end
+            end
             Farm.visited[building.key] = true
-            Farm.checked += 1
         end
     end
     if kind == "ghost" and Farm.arrivedAt and settled > 2 * ping() + 0.4 then
@@ -1578,8 +1612,8 @@ function Fast.step()
             Fast.saveStats()
         end
         -- fastest: leave for the lobby yourself (skips the 15 s self revive, the end screen and its countdown)
-        local leave = Settings.FastNext == "Leave to the lobby"
-        if leave and not Fast.resetSent and now - Fast.doneAt >= 0.5 and now - Fast.doneAt < 20 then
+        local leave = Settings.FastNext == "Leave to the lobby" and not Fast.leaveFailed
+        if leave and not Fast.resetSent and now - Fast.doneAt >= 0.5 and now - Fast.doneAt < 12 then
             if now - (Fast.leaveAt or -math.huge) > 6 then
                 Fast.leaveAt = now
                 local lobby
@@ -1592,15 +1626,19 @@ function Fast.step()
                     local ids = req("Shared.Universe.Place.PlaceIds")
                     lobby = ids and ids.RELEASE_LOBBY or 116495829188952
                 end
-                pcall(function()
+                local ok, err = pcall(function()
                     game:GetService("TeleportService"):Teleport(lobby, LocalPlayer)
                 end)
+                if not ok then
+                    Fast.leaveFailed = true
+                    plog("Fast farm: couldn't leave for the lobby (" .. tostring(err) .. "), resetting instead")
+                end
             end
             Fast.status = ("Run done (%d bonds): leaving for the lobby"):format(Farm.bonds)
             return
         end
         -- otherwise (or if leaving didn't work in 20 s): reset and pick Play again on the end screen
-        if not Fast.resetSent and now - Fast.doneAt >= (leave and 20 or 0.5) then
+        if not Fast.resetSent and now - Fast.doneAt >= (leave and 12 or 0.5) then
             Fast.resetSent = now
             local r = Game.remote("ResetCharacter")
             if r then
@@ -1639,6 +1677,15 @@ function Fast.summary()
     local mins = math.max((os.time() - (st.since or os.time())) / 60, 1 / 60)
     return ("%d runs, %d bonds since you started it (%.0f per 10 min)"):format(st.runs, st.bonds, st.bonds / mins * 10)
 end
+-- a teleport the game refuses: go the reset way at once
+pcall(function()
+    connect(game:GetService("TeleportService").TeleportInitFailed, function(plr, result, msg)
+        if plr == LocalPlayer and Settings.FastFarm and Fast.doneAt then
+            Fast.leaveFailed = true
+            plog("Fast farm: the lobby teleport failed (" .. tostring(msg) .. "), resetting instead")
+        end
+    end)
+end)
 -- a queued load from the last server starts it straight away
 if Genv.DeadRailsFastFarm then
     Settings.FastFarm = true
@@ -2076,7 +2123,6 @@ do
         return Fast.status .. "\n" .. Fast.summary()
     end)
     local B = module(Tab, "BondFarm", "Bond farm", "ride a horse first: checks every building, grabs every bond, then resets you", "Left")
-    toggle(B, "FarmVisitAll", "Go to every building", "Off: asks the server to load buildings from a distance (much faster). Also used by the fastest farm")
     slider(B, "FarmSpeed", "Speed up close", 50, 3000, 0, " studs/s", "Flying speed for short moves; anything farther is a jump")
     slider(B, "FarmTeleport", "Jump past", 20, 1000, 0, " studs", "Targets farther than this are jumped to instead of flown to")
     slider(B, "FarmHop", "Jump size", 200, 20000, 0, " studs", "The longest jump in one frame")
