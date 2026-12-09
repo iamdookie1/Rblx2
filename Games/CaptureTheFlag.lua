@@ -67,9 +67,10 @@ local IsTouch = UserInputService.TouchEnabled and not UserInputService.MouseEnab
 --// Settings \\--
 local Settings = {
     -- bot
-    Bot = false, BotMode = "Auto", Caution = 0.35, ThreatReach = 12,
+    Bot = false, BotMode = "Auto", Caution = 0.35, ThreatReach = 2,
     -- helpers while you play yourself
-    AutoLunge = true, AutoDodge = true, SteerAssist = true,
+    AutoLunge = true, LungeAim = true, LungeCommit = 0.3, AutoDodge = true, DodgeEarly = true, DodgeSteer = true,
+    SteerAssist = true,
     -- movement
     InfStamina = true, AlwaysSprint = false, SpeedBoost = false, SpeedMult = 1.2,
     -- view
@@ -217,13 +218,82 @@ function Game.now()
     return Workspace:GetServerTimeNow()
 end
 
--- Everyone on the field, with a velocity measured from how they move (their parts are moved by the sync, so
--- their own velocity isn't always set).
-local People = { list = {}, last = {} }
+-- The game's lunge: a burst that starts at full slide speed and slows down (CTF_Shared.PackSlideSpeed). DT[k]
+-- is how far it has gone after k/40 of the burst. Catch moves reach this times their factor.
+local CATCH_MUL = { slide = 1, lunge = 0.6, tackle = 1.5, powerslide = 2 }
+local Lunge = { burst = 0.8, dist = 38.8, DT = {} }
+do
+    pcall(function()
+        Lunge.burst = Config.Catch.Burst or Lunge.burst
+    end)
+    local speedAt = Shared and Shared.PackSlideSpeed
+    local acc, steps = 0, 400
+    local h = Lunge.burst / steps
+    Lunge.DT[0] = 0
+    for i = 1, steps do
+        local s = (i - 0.5) * h
+        local v = 80
+        if speedAt then
+            local ok, r = pcall(speedAt, s)
+            v = ok and r or v
+        else
+            v = s < 0.1 and 80 or 80 - (80 - 80 / 3.65) * (1 - (1 - math.clamp((s - 0.1) / Lunge.burst, 0, 1)) ^ 2)
+        end
+        acc += v * h
+        if i % 10 == 0 then
+            Lunge.DT[i // 10] = acc
+        end
+    end
+    Lunge.dist = acc
+end
+-- how far a plain lunge has gone after s seconds
+function Lunge.distAt(s)
+    if s <= 0 then
+        return 0
+    end
+    local f = math.clamp(s / Lunge.burst, 0, 1) * 40
+    local k = math.floor(f)
+    if k >= 40 then
+        return Lunge.dist
+    end
+    return Lunge.DT[k] + (Lunge.DT[k + 1] - Lunge.DT[k]) * (f - k)
+end
+-- how long a plain lunge takes to cover d studs
+function Lunge.timeFor(d)
+    if d >= Lunge.dist then
+        return Lunge.burst
+    end
+    for k = 1, 40 do
+        if Lunge.DT[k] >= d then
+            local a, b = Lunge.DT[k - 1], Lunge.DT[k]
+            return (k - 1 + (d - a) / math.max(1e-6, b - a)) / 40 * Lunge.burst
+        end
+    end
+    return Lunge.burst
+end
+-- seconds before a defender d studs away can catch you: run, then lunge (or just run, without a catch move)
+function Lunge.arrive(d, mul)
+    d = math.max(0, d - 3 - Settings.ThreatReach)
+    if not mul then
+        return d / SPRINT
+    end
+    local L = Lunge.dist * mul
+    if d <= L then
+        return Lunge.timeFor(d / mul)
+    end
+    return (d - L) / SPRINT + Lunge.burst
+end
+
+-- Everyone on the field. Velocity is the part's own when it has one, else measured from how it moves (other
+-- players are moved by the sync, so their parts' velocity isn't always set). A lunge starting on anyone fires
+-- the dodge straight away, without waiting for the next frame.
+local People = { list = {}, last = {}, watch = {} }
+People.onSlide = nil
 function People.update(dt)
     local me = LocalPlayer.Character
     local my = Game.myTeam()
     local now = Game.now()
+    local clock = os.clock()
     local list = {}
     local seen = {}
     for _, c in Game.characters() do
@@ -231,22 +301,49 @@ function People.update(dt)
         if root then
             local p = root.Position
             local prev = People.last[c]
-            local vel = prev and prev.vel or Vector3.zero
-            if prev and dt > 0 then
-                local inst = flat(p - prev.pos) / dt
-                if inst.Magnitude < 150 then
-                    vel = vel:Lerp(inst, math.min(1, dt * 12))
+            local rec = prev or { pos = p, at = clock, vel = Vector3.zero, raw = Vector3.zero, dodgeAt = -99 }
+            if prev and (p - prev.pos).Magnitude > 0.01 then
+                local gap = clock - prev.at
+                if gap > 0 then
+                    local inst = flat(p - prev.pos) / gap
+                    if inst.Magnitude < 150 then
+                        rec.raw = inst
+                        rec.vel = rec.vel:Lerp(inst, math.min(1, gap * 12))
+                    end
                 end
+                rec.pos, rec.at = p, clock
+            elseif prev and clock - prev.at > 0.3 then
+                rec.raw, rec.vel = Vector3.zero, Vector3.zero
             end
-            People.last[c] = { pos = p, vel = vel }
+            local av = flat(root.AssemblyLinearVelocity)
+            local raw = av.Magnitude > 1 and av or rec.raw
+            local sliding = (c:GetAttribute("SlideUntil") or 0) > now
+            -- a dash (backdash, sidestep...) is a burst faster than anyone runs, that isn't a lunge
+            if raw.Magnitude > 45 and not sliding then
+                rec.dodgeAt = clock
+            end
+            People.last[c] = rec
             seen[c] = true
+            if not People.watch[c] then
+                People.watch[c] = c:GetAttributeChangedSignal("SlideUntil"):Connect(function()
+                    if People.onSlide and alive() then
+                        People.onSlide(c)
+                    end
+                end)
+            end
             local team = Game.teamOf(c)
+            local own = c:GetAttribute("Own")
+            if own == nil then
+                own = "slide"
+            end
             list[#list + 1] = {
-                char = c, root = root, pos = p, vel = vel, team = team, ally = team ~= nil and team == my,
+                char = c, root = root, pos = p, vel = raw.Magnitude > 0 and raw or rec.vel, smooth = rec.vel,
+                team = team, ally = team ~= nil and team == my,
                 frozen = c:GetAttribute("Frozen") == true, carrying = c:GetAttribute("Carrying") == true,
                 stumble = math.max(0, (c:GetAttribute("StumbleUntil") or 0) - now),
                 frozenLeft = math.max(0, (c:GetAttribute("FrozenUntil") or 0) - now),
-                sliding = (c:GetAttribute("SlideUntil") or 0) > now,
+                locked = (c:GetAttribute("LockedUntil") or 0) > now,
+                sliding = sliding, lungeMul = CATCH_MUL[own], dodgeAt = rec.dodgeAt,
             }
         end
     end
@@ -255,8 +352,19 @@ function People.update(dt)
             People.last[c] = nil
         end
     end
+    for c, conn in People.watch do
+        if not seen[c] then
+            conn:Disconnect()
+            People.watch[c] = nil
+        end
+    end
     People.list = list
 end
+table.insert(Cleanups, function()
+    for _, conn in People.watch do
+        pcall(conn.Disconnect, conn)
+    end
+end)
 
 -- Flags you can take: standing (anchored) in the enemy zone. Yours that they took stand there too.
 function Game.flags()
@@ -306,8 +414,7 @@ local function cellPos(i)
 end
 -- when enemy e could be on p (seconds from now): run there, minus how far a lunge reaches
 local function threatTime(e, p)
-    local d = flat(p - e.pos).Magnitude - Settings.ThreatReach
-    return math.max(0, d) / SPRINT + 0.2 + e.stumble
+    return Lunge.arrive(flat(p - e.pos).Magnitude, e.lungeMul) + 0.15 + e.stumble
 end
 function Plan.threats()
     local out = {}
@@ -328,9 +435,9 @@ function Plan.field()
     end
     Plan.fieldAt, Plan.fieldTeam = now, enemy
     local threats = Plan.threats()
-    local reach, sx, sz, add = Settings.ThreatReach, {}, {}, {}
+    local sx, sz, add, mul = {}, {}, {}, {}
     for k, e in threats do
-        sx[k], sz[k], add[k] = e.pos.X, e.pos.Z, 0.2 + e.stumble
+        sx[k], sz[k], add[k], mul[k] = e.pos.X, e.pos.Z, 0.15 + e.stumble, e.lungeMul
     end
     local sign = Game.sign(enemy or "Red")
     local n = #threats
@@ -340,7 +447,7 @@ function Plan.field()
             local best = math.huge
             for k = 1, n do
                 local dx, dz = x - sx[k], z - sz[k]
-                local t = math.max(0, math.sqrt(dx * dx + dz * dz) - reach) / SPRINT + add[k]
+                local t = Lunge.arrive(math.sqrt(dx * dx + dz * dz), mul[k]) + add[k]
                 if t < best then
                     best = t
                 end
@@ -355,7 +462,7 @@ end
 -- seconds of danger for being on p at time t (0 where you can't be caught)
 function Plan.dangerAt(p, t)
     local late = t + Settings.Caution - ARR[cellOf(p)]
-    return late > 0 and math.min(late, 3) * 6 or 0
+    return late > 0 and math.min(late, 8) * 6 or 0
 end
 local DX = { 1, -1, 0, 0, 1, 1, -1, -1 }
 local DZ = { 0, 0, 1, -1, 1, -1, 1, -1 }
@@ -411,7 +518,7 @@ function Plan.search(start, t0, speed, goal)
                         local late = t + caution - ARR[j]
                         local c = ci + step
                         if late > 0 then
-                            c += (late < 3 and late or 3) * 6 * step
+                            c += (late < 8 and late or 8) * 6 * step
                         end
                         if c < cost[j] then
                             cost[j], time[j], parent[j] = c, t, i
@@ -572,8 +679,18 @@ function Steer.hook()
     end)
     return true
 end
--- no PlayerModule hook: give the humanoid the direction right after the controls do
+-- Every frame, before the game moves you (its CTF_Move runs right after input): dodge and lunge checks on live
+-- positions, so a dash lands this frame, not the next. Without the PlayerModule hook, the direction goes to
+-- the humanoid here too.
+Steer.base = nil
 RunService:BindToRenderStep("__ctf_steer", Enum.RenderPriority.Input.Value, function()
+    if not alive() or not Steer.react then
+        return
+    end
+    local ok, err = pcall(Steer.react)
+    if not ok then
+        Steer.reactErr = tostring(err)
+    end
     if Steer.dir and not Steer.controls then
         local _, _, hum = Game.char()
         if hum then
@@ -819,61 +936,364 @@ function Bot.step(dt)
     if d.Magnitude < 1.5 and g.kind == "wait" then
         return Vector3.zero
     end
-    return d.Magnitude > 0.05 and d.Unit or nil
+    Bot.aimDir = d.Magnitude > 0.05 and d.Unit or nil
+    return Bot.aimDir
 end
 
---// Helpers while you play \\--
-local Assist = { lungeAt = 0, dodgeAt = 0 }
--- lunge at an enemy you can catch who's right in front of where you're running
-function Assist.lunge(root, my)
-    if Game.cooldown("Catch") > 0 or os.clock() - Assist.lungeAt < 0.3 then
-        return
+--// Your moves, aimed \\--
+-- Whatever you have equipped, fired through the game's own action (tryAction -> your slot's ability, or the
+-- plain lunge / backdash), with its own animation, sound and server call. Every ability takes its direction
+-- from the game's moveDir / inputWish (and the lunge and backdash from your velocity), so for the one call
+-- those answer with the direction picked here.
+local Loadout
+pcall(function()
+    Loadout = require(CTF:WaitForChild("CTF_Loadout", 5))
+end)
+local Moves = { used = {} }
+-- how each move moves you: "back" goes opposite your run, "side" sideways, "zig" two diagonals forward,
+-- "fwd" forward, "jump"/"still" don't move you (a hop over lunges, a smaller box)
+Moves.kind = {
+    backdash = "back", sidestep = "side", skidstop = "side", roll = "side", zigdash = "zig",
+    feint = "fwd", spin = "fwd", burst = "fwd", boost = "fwd", lunge = "fwd", tackle = "fwd", powerslide = "fwd",
+    shortslide = "fwd", slide = "fwd", highjump = "jump", shadowstep = "still",
+}
+Moves.dist = {
+    backdash = 25, sidestep = 12.5, skidstop = 11, roll = 18, zigdash = 17, feint = 10, spin = 12, burst = 14,
+    boost = 14, lunge = 14, tackle = 20, powerslide = 20, shortslide = 14, slide = 14,
+}
+function Moves.equipped(slot)
+    local c = LocalPlayer.Character
+    local v = c and c:GetAttribute(slot)
+    if v == nil then
+        v = slot == "Own" and "slide" or "backdash"
+        pcall(function()
+            v = Config.Loadout.Defaults[slot] or v
+        end)
     end
-    if Game.halfOf(root.Position.X) ~= my then
-        return
+    -- the plain lunge doesn't fit their half: the game backdashes instead
+    if slot == "Enemy" and v == "slide" then
+        v = "backdash"
     end
-    local vel = flat(root.AssemblyLinearVelocity)
-    local speed = vel.Magnitude
-    if speed < 6 then
-        return
+    return v
+end
+function Moves.ready(name, slot)
+    local ctx = Game.ctx
+    if not ctx or name == "" then
+        return false
     end
-    local reach = (Shared and Shared.SlideDistance and Shared.SlideDistance(speed) or 14) * 0.85 + 2
-    for _, e in People.list do
-        if not e.ally and e.team and not e.frozen and Game.halfOf(e.pos.X) == my and not Game.inZone(my, e.pos) then
-            local to = flat(e.pos + e.vel * 0.15 - root.Position)
-            if to.Magnitude <= reach and to.Magnitude > 2.5 and vel.Unit:Dot(to.Unit) > 0.95 then
-                Assist.lungeAt = os.clock()
-                Game.action()
-                return
-            end
+    local now = os.clock()
+    if now < (ctx.slotUntil or 0) then
+        return false
+    end
+    local cd = {}
+    if ctx.cooldowns then
+        local ok, r = pcall(ctx.cooldowns)
+        cd = ok and type(r) == "table" and r or cd
+    end
+    if name == "backdash" then
+        return (cd.Dash or 0) <= 0
+    elseif name == "slide" and slot == "Own" then
+        return (cd.Catch or 0) <= 0
+    end
+    local need = 2
+    if Loadout and Loadout.cooldown then
+        local ok, r = pcall(Loadout.cooldown, name)
+        need = ok and type(r) == "number" and r or need
+    end
+    return now - (Moves.used[name] or -99) >= need
+end
+-- Fire your action with moveDir = aim, inputWish = wish and (optionally) your velocity along vel. True if the
+-- game took it.
+function Moves.fire(root, name, aim, wish, vel)
+    local ctx = Game.ctx
+    if not ctx or not ctx.tryAction then
+        return Game.action()
+    end
+    local oldMove, oldWish = rawget(ctx, "moveDir"), rawget(ctx, "inputWish")
+    local before, evade = ctx.slotUntil or 0, ctx.lastEvade
+    local oldVel = root.AssemblyLinearVelocity
+    if aim then
+        ctx.moveDir = function()
+            return aim
         end
     end
+    if wish then
+        ctx.inputWish = function()
+            return wish
+        end
+    end
+    if vel then
+        root.AssemblyLinearVelocity = V3(vel.X, oldVel.Y, vel.Z)
+    end
+    local ok = pcall(ctx.tryAction)
+    ctx.moveDir, ctx.inputWish = oldMove, oldWish
+    local fired = ok and ((ctx.slotUntil or 0) > before or ctx.lastEvade ~= evade)
+    if fired then
+        Moves.used[name] = os.clock()
+    elseif vel then
+        root.AssemblyLinearVelocity = oldVel
+    end
+    return fired
 end
--- backdash away from an enemy about to catch you on their half (they have to be in front: it dashes back)
-function Assist.dodge(root, enemy)
-    if Game.cooldown("Dash") > 0 or os.clock() - Assist.dodgeAt < 0.3 then
+
+--// Auto dodge \\--
+-- Runs every frame before the game moves you, and the moment any defender's lunge starts. A lunge is a 0.8 s
+-- burst along where they face (~39 studs); it's traced against where you'll be, and only one that will
+-- reach you counts. The way out is the direction that ends furthest from every lunge and defender, on the
+-- field, preferring safety (their zone, your half) and where you're going. Then your equipped dodge is aimed
+-- that way; if it isn't ready, you're steered that way for a moment instead.
+local Dodge = { at = -99, steerUntil = 0, steerDir = nil, status = "Watching" }
+local CATCH_W = 4.6 -- how close a lunge's line has to pass to catch you (its box plus yours)
+local function segDist(q, a, b)
+    local ab = b - a
+    local len2 = ab.X * ab.X + ab.Z * ab.Z
+    local t = len2 > 0 and math.clamp(((q.X - a.X) * ab.X + (q.Z - a.Z) * ab.Z) / len2, 0, 1) or 0
+    local dx, dz = q.X - (a.X + ab.X * t), q.Z - (a.Z + ab.Z * t)
+    return math.sqrt(dx * dx + dz * dz)
+end
+function Dodge.goal(root, my, enemy)
+    if Bot.active and Bot.aimDir then
+        return Bot.aimDir
+    end
+    local c = LocalPlayer.Character
+    if c and c:GetAttribute("Carrying") then
+        return V3(Game.sign(my), 0, 0)
+    end
+    local v = flat(root.AssemblyLinearVelocity)
+    return v.Magnitude > 2 and v.Unit or nil
+end
+-- the best way out, given the dangers (lunge lines and defenders) and how far the move takes you
+function Dodge.escape(p, dangers, dist, goal, enemy)
+    local best, bestScore
+    for k = 0, 23 do
+        local a = k * math.pi / 12
+        local E = V3(math.cos(a), 0, math.sin(a))
+        local q = p + E * dist
+        local mid = p + E * (dist * 0.5)
+        local score = 0
+        if math.abs(q.Z) > HW - 2 or math.abs(q.X) > HL - 1 then
+            score -= 40
+        end
+        local near = 25
+        for _, d in dangers do
+            local m
+            if d.a then
+                m = math.min(segDist(q, d.a, d.b), segDist(mid, d.a, d.b))
+            else
+                m = math.min(flat(q - d.pos).Magnitude, flat(mid - d.pos).Magnitude)
+            end
+            near = math.min(near, m)
+        end
+        score += near
+        if Game.halfOf(q.X) ~= enemy or Game.inZone(enemy, q) then
+            score += 12
+        end
+        if goal then
+            score += 4 * E:Dot(goal)
+        end
+        if not bestScore or score > bestScore then
+            best, bestScore = E, score
+        end
+    end
+    return best
+end
+function Dodge.check(root, why)
+    if not (Settings.AutoDodge or Bot.active) then
+        return
+    end
+    local c = LocalPlayer.Character
+    local my, enemy = Game.myTeam(), Game.enemyTeam()
+    if not (c and my) or c:GetAttribute("Frozen") or Game.phase() ~= "Playing" then
         return
     end
     local p = root.Position
+    -- you can only be caught on their half, outside their zone
     if Game.halfOf(p.X) ~= enemy or Game.inZone(enemy, p) then
         return
     end
-    local vel = flat(root.AssemblyLinearVelocity)
-    local facing = vel.Magnitude > 2 and vel.Unit or flat(root.CFrame.LookVector).Unit
+    local now, nowS = os.clock(), Game.now()
+    if now - Dodge.at < 0.15 then
+        return
+    end
+    local myVel = flat(root.AssemblyLinearVelocity)
+    local dangers, hit, cause = {}, nil, nil
     for _, e in People.list do
-        if not e.ally and e.team and not e.frozen and e.stumble <= 0 then
-            local rel = flat(e.pos - p)
-            local dist = rel.Magnitude
-            if dist < 13 and dist > 0.1 then
-                local closing = -(e.vel - vel):Dot(rel.Unit)
-                local ttc = closing > 0.5 and (dist - 4) / closing or math.huge
-                if (ttc < 0.55 or e.sliding) and facing:Dot(rel.Unit) > math.cos(math.rad(100)) then
-                    Assist.dodgeAt = os.clock()
-                    Game.action()
-                    return
+        local er = e.root
+        if not e.ally and e.team and not e.frozen and er.Parent and e.stumble <= 0 then
+            local ep = er.Position
+            if Game.halfOf(ep.X) == enemy then
+                local left = (e.char:GetAttribute("SlideUntil") or 0) - nowS
+                if left > 0 and left <= Lunge.burst + 0.3 then
+                    -- a lunge on its way: trace it against where you'll be
+                    local dir = flat(er.CFrame.LookVector)
+                    if e.vel.Magnitude > 20 then
+                        dir = e.vel
+                    end
+                    dir = dir.Magnitude > 0.01 and dir.Unit or V3(1, 0, 0)
+                    local mul = e.lungeMul or 1
+                    local done = Lunge.distAt(Lunge.burst - left) * mul
+                    local rest = Lunge.dist * mul - done
+                    dangers[#dangers + 1] = { a = ep, b = ep + dir * rest }
+                    for t = 0, left, 0.04 do
+                        local them = ep + dir * (Lunge.distAt(Lunge.burst - left + t) * mul - done)
+                        local me = p + myVel * t
+                        if flat(them - me).Magnitude < CATCH_W then
+                            if not hit or t < hit then
+                                hit, cause = t, e.char.Name .. "'s lunge"
+                            end
+                            break
+                        end
+                    end
+                else
+                    dangers[#dangers + 1] = { pos = ep + e.vel * 0.25 }
+                    -- about to run into you (or lunge from right there)
+                    if Settings.DodgeEarly then
+                        local rel = flat(p - ep)
+                        local d = rel.Magnitude
+                        local closing = d > 0.01 and (e.vel - myVel):Dot(rel.Unit) or 0
+                        if d < 8 and closing > 4 then
+                            local t = math.max(0, d - 3.5) / closing
+                            if t < 0.3 and (not hit or t < hit) then
+                                hit, cause = t, e.char.Name .. " closing in"
+                            end
+                        end
+                    end
                 end
             end
         end
+    end
+    if not hit then
+        return
+    end
+    local name = Moves.equipped("Enemy")
+    local kind = Moves.kind[name]
+    local dist = Moves.dist[name] or 10
+    local E = Dodge.escape(p, dangers, kind and dist or 10, Dodge.goal(root, my, enemy), enemy)
+    local fired = false
+    if kind and Moves.ready(name, "Enemy") then
+        local speed = math.max(myVel.Magnitude, 16)
+        if kind == "back" then
+            -- it dashes opposite your run: run "away" from where you want to go, for the one call
+            fired = Moves.fire(root, name, -E, -E, -E * speed)
+        elseif kind == "side" then
+            -- sideways off moveDir, to the side inputWish points
+            local aim = V3(E.Z, 0, -E.X)
+            fired = Moves.fire(root, name, aim, E, aim * speed)
+        elseif kind == "zig" then
+            -- two diagonals around E: first to the side away from the closest danger
+            local side = V3(-E.Z, 0, E.X)
+            local wish = side
+            local closest = dangers[1]
+            if closest then
+                local cp = closest.a or closest.pos
+                wish = side:Dot(flat(p - cp)) >= 0 and side or -side
+            end
+            fired = Moves.fire(root, name, E, wish, E * speed)
+        elseif kind == "fwd" then
+            fired = Moves.fire(root, name, E, E, E * speed)
+        elseif (kind == "jump" and hit < 0.25) or (kind == "still" and hit < 0.3) then
+            fired = Moves.fire(root, name, nil, nil, nil)
+        end
+    end
+    if fired then
+        Dodge.at = now
+        Dodge.status = ("Dodged %s with %s"):format(cause, name)
+    end
+    if Settings.DodgeSteer or Bot.active then
+        Dodge.steerDir = E
+        Dodge.steerUntil = now + (fired and 0.45 or 0.3)
+        if not fired then
+            Dodge.status = ("Juked %s (%s)"):format(cause, name ~= "" and name .. " not ready" or "no dodge equipped")
+        end
+    end
+end
+People.onSlide = function()
+    local _, root = Game.char()
+    if root then
+        pcall(Dodge.check, root, "lunge")
+    end
+end
+
+--// Auto lunge \\--
+-- With a catch move equipped (lunge, tackle, power slide or the plain one) on your half: for every enemy you
+-- can catch, the earliest moment your lunge would meet them where they're running (it slows down as it
+-- goes), and the lunge is aimed there. It goes when they can't get away: close enough that they can't react,
+-- their dodge was just used, they carry a flag, or they're pulling away and it's now or never.
+local Assist = { lungeAt = 0 }
+Assist.lungeStatus = "Watching"
+function Assist.lunge(root, my)
+    local now = os.clock()
+    if now - Assist.lungeAt < 0.25 or Game.halfOf(root.Position.X) ~= my then
+        return
+    end
+    local name = Moves.equipped("Own")
+    local mul = CATCH_MUL[name]
+    if not mul then
+        return
+    end
+    local ctx = Game.findCtx()
+    if ctx and not Moves.ready(name, "Own") then
+        return
+    elseif not ctx and Game.cooldown("Catch") > 0 then
+        return
+    end
+    local p = root.Position
+    local myVel = flat(root.AssemblyLinearVelocity)
+    local speed = myVel.Magnitude
+    local item = Loadout and Loadout.item and Loadout.item(name)
+    local tscale = (item and item.Time or Lunge.burst) / Lunge.burst
+    local windup = item and item.Windup or 0
+    local nowS = Game.now()
+    local best
+    for _, e in People.list do
+        local er = e.root
+        if not e.ally and e.team and not e.frozen and not e.locked and er.Parent then
+            local ep = er.Position
+            if Game.halfOf(ep.X) == my and not Game.inZone(my, ep) and (e.char:GetAttribute("StumbleUntil") or 0) <= nowS then
+                local ev = e.vel
+                local d0 = flat(ep - p).Magnitude
+                -- earliest time the lunge meets them
+                local meet
+                for s = 0.04, Lunge.burst * tscale + windup, 0.04 do
+                    local them = ep + ev * s
+                    local reach = Lunge.distAt((s - windup) / tscale) * mul
+                    if flat(them - p).Magnitude - 3 <= reach then
+                        meet = s
+                        break
+                    end
+                end
+                if meet then
+                    local at = ep + ev * meet
+                    local aim = flat(at - p)
+                    aim = aim.Magnitude > 0.01 and aim.Unit or (speed > 1 and myVel.Unit or V3(1, 0, 0))
+                    local ok = Game.halfOf(at.X) == my and not Game.inZone(my, at)
+                    -- while you play: only bend your lunge so far from where you're running
+                    if ok and not Bot.active and speed > 4 then
+                        local limit = Settings.LungeAim and math.cos(math.rad(70)) or math.cos(math.rad(12))
+                        ok = myVel.Unit:Dot(aim) >= limit
+                    end
+                    if ok then
+                        local dodgeUsed = now - (e.dodgeAt or -99) < 1.5
+                        local away = ev:Dot(aim) > 18 and d0 > Lunge.dist * mul * 0.55
+                        local worth = meet <= Settings.LungeCommit or dodgeUsed or (e.carrying and meet < 0.55) or away
+                        if worth then
+                            local score = meet - (e.carrying and 0.3 or 0)
+                            if not best or score < best.score then
+                                best = { score = score, aim = aim, who = e.char.Name, meet = meet }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if not best then
+        return
+    end
+    local aim = Settings.LungeAim and best.aim or (speed > 1 and myVel.Unit or best.aim)
+    if Moves.fire(root, name, aim, aim, aim * math.max(speed, 18)) then
+        Assist.lungeAt = now
+        Assist.lungeStatus = ("Lunged at %s (meets in %.2f s)"):format(best.who, best.meet)
     end
 end
 -- steer the last few studs into a flag you can grab or a frozen teammate you can free
@@ -1022,7 +1442,7 @@ function Esp.step()
                     r.Parent = World
                     Esp.rings[e.char] = r
                 end
-                local d = Settings.ThreatReach * 2
+                local d = (Lunge.dist * (e.lungeMul or 0) + 3) * 2
                 r.Size = V3(0.2, d, d)
                 r.CFrame = CFrame.new(e.pos.X, 0.3, e.pos.Z) * CFrame.Angles(0, 0, math.rad(90))
             end
@@ -1171,6 +1591,19 @@ function Lobby.rewards()
 end
 
 --// Frame loop \\--
+function Steer.react()
+    local c, root = Game.char()
+    local my, enemy = Game.myTeam(), Game.enemyTeam()
+    if c and my and Game.phase() == "Playing" and not c:GetAttribute("Frozen") then
+        if Settings.AutoDodge or Bot.active then
+            Dodge.check(root, "close")
+        end
+        if Settings.AutoLunge or Bot.active then
+            Assist.lunge(root, my)
+        end
+    end
+    Steer.dir = os.clock() < Dodge.steerUntil and Dodge.steerDir or Steer.base
+end
 local Frame = { err = nil }
 local espAt, routeAt = 0, 0
 connect(RunService.Heartbeat, function(dt)
@@ -1185,18 +1618,11 @@ connect(RunService.Heartbeat, function(dt)
         local c, root = Game.char()
         local my, enemy = Game.myTeam(), Game.enemyTeam()
         local playing = c and my and Game.phase() == "Playing" and not c:GetAttribute("Frozen")
-        if playing then
-            if not dir and Settings.SteerAssist then
-                dir = Assist.steer(root, my, enemy)
-            end
-            if Settings.AutoLunge or Bot.active then
-                Assist.lunge(root, my)
-            end
-            if Settings.AutoDodge or Bot.active then
-                Assist.dodge(root, enemy)
-            end
+        if playing and not dir and Settings.SteerAssist then
+            dir = Assist.steer(root, my, enemy)
         end
-        Steer.dir = dir
+        Steer.base = dir
+        Steer.dir = os.clock() < Dodge.steerUntil and Dodge.steerDir or dir
         local now = os.clock()
         -- the route view also works while you play yourself
         if Settings.ShowPath and playing and not Bot.active and now - Plan.planAt2 > 0.25 then
@@ -1266,7 +1692,7 @@ do
     dropdown(B, "BotMode", "Plays as", { "Auto", "Attack", "Defend" },
         "Auto: brings flags home, chases who it can catch, frees teammates, runs flags. Attack: flags and rescues. Defend: your half")
     slider(B, "Caution", "Caution", 0, 1.5, 2, " s", "How much spare time it wants between you and any defender")
-    slider(B, "ThreatReach", "Defender reach", 4, 20, 0, " studs", "How far a defender's lunge is counted as reaching")
+    slider(B, "ThreatReach", "Extra margin", 0, 10, 0, " studs", "Room it keeps from defenders on top of their real lunge reach")
     status(B, function()
         local r = Plan.route
         local extra = ""
@@ -1278,8 +1704,17 @@ do
     end)
 
     local H = Tab:AddSection({ Title = "While you play", Description = "Helpers that use the game's own moves", Side = "Right" })
-    toggle(H, "AutoLunge", "Auto lunge", "Lunges at an enemy you can catch right in front of you, on your half")
-    toggle(H, "AutoDodge", "Auto dodge", "Backdashes when a defender is about to catch you on their half")
+    toggle(H, "AutoLunge", "Auto lunge", "Your equipped catch move, aimed where it meets them, when they can't get away")
+    toggle(H, "LungeAim", "Aim lunges", "Bends your lunge (up to 70 degrees) toward where they'll be. Off: only straight ahead")
+    slider(H, "LungeCommit", "Lunge when it meets within", 0.15, 0.6, 2, " s",
+        "Lower: only sure lunges. It also goes when their dodge was just used, they carry a flag or they're getting away")
+    toggle(H, "AutoDodge", "Auto dodge", "Your equipped dodge, aimed away from every lunge and defender, the moment a lunge starts")
+    toggle(H, "DodgeEarly", "Dodge close calls", "Also dodges a defender about to run into you, not only lunges")
+    toggle(H, "DodgeSteer", "Juke when nothing's ready", "Steers you out of a lunge's line for a moment when your dodge is on cooldown")
+    status(H, function()
+        return ("Dodge: %s\nLunge: %s\nEquipped: %s (your half), %s (their half)"):format(Dodge.status, Assist.lungeStatus,
+            tostring(Moves.equipped("Own")), tostring(Moves.equipped("Enemy")))
+    end)
     toggle(H, "SteerAssist", "Steer to flags and teammates", "Takes the last few studs into a flag you can grab or a frozen teammate")
 
     local M = Tab:AddSection({ Title = "Movement", Description = "Through the game's own sprint and stamina", Side = "Right" })
