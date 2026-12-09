@@ -70,7 +70,7 @@ local Settings = {
     Bot = false, BotMode = "Auto", Caution = 0.35, ThreatReach = 2,
     -- helpers while you play yourself
     AutoLunge = true, LungeAim = true, LungeCommit = 0.35, AutoDodge = true, DodgeEarly = true, DodgeSteer = true,
-    SteerAssist = true,
+    SteerAssist = true, LeadLag = true, SendTags = true, TagReach = 4.5, ShowLag = true, ShowServerPos = false,
     -- movement
     InfStamina = true, AlwaysSprint = false, SpeedBoost = false, SpeedMult = 1.2,
     -- view
@@ -325,6 +325,43 @@ function Lunge.lag()
     return math.clamp(ping * 2 + 0.08, 0.08, 0.45)
 end
 
+-- Lag. Other characters are drawn from the game's Sync (CTF_Client.Sync): a history of each one's positions
+-- (data[char].s), drawn about lag + a buffer in the past (data[char].rt, the "render time"). A tag sends that
+-- render time, and the server rewinds them to it, but never more than Sync.MaxRewind (0.25 s). Drawn later
+-- than that, the server checks your touch against where they were 0.25 s ago, not where you see them: "too
+-- far". For everyone: how late they're drawn (delay), where they really are by now (real), and where the
+-- server will check a tag against (checked), with how far that is from where they're drawn (behind).
+local Lag = { rewind = 0.25 }
+pcall(function()
+    Lag.rewind = Config.Sync.MaxRewind or Lag.rewind
+end)
+function Lag.sync()
+    if Lag.mod == nil or (Lag.mod == false and os.clock() - (Lag.tried or 0) > 5) then
+        Lag.tried = os.clock()
+        Lag.mod = clientModule("Sync") or false
+    end
+    return Lag.mod or nil
+end
+function Lag.fill(e, nowS)
+    local sync = Lag.sync()
+    local d = sync and type(sync.data) == "table" and sync.data[e.char]
+    if not (d and d.drawing and d.rt and type(d.s) == "table" and #d.s > 0 and sync.at) then
+        return
+    end
+    e.delay = math.max(0, nowS - d.rt)
+    e.rt = d.rt
+    local ok1, real = pcall(sync.at, d.s, nowS)
+    local checkAt = math.max(d.rt, nowS - Lag.rewind + 0.02)
+    local ok2, checked = pcall(sync.at, d.s, checkAt)
+    if ok1 and typeof(real) == "Vector3" then
+        e.real = real
+    end
+    if ok2 and typeof(checked) == "Vector3" then
+        e.checked, e.checkAt = checked, checkAt
+        e.behind = flat(checked - e.pos).Magnitude
+    end
+end
+
 -- Everyone on the field. Velocity is the part's own when it has one, else measured from how it moves (other
 -- players are moved by the sync, so their parts' velocity isn't always set). A lunge starting on anyone fires
 -- the dodge straight away, without waiting for the next frame.
@@ -386,6 +423,7 @@ function People.update(dt)
                 frozenLeft = math.max(0, (c:GetAttribute("FrozenUntil") or 0) - now),
                 locked = (c:GetAttribute("LockedUntil") or 0) > now, isBot = c:GetAttribute("Bot") == true,
                 slideLeft = slideUntil - now, look = flat(root.CFrame.LookVector),
+                real = p, checked = p, delay = 0, behind = 0,
                 sliding = sliding, lungeMul = CATCH_MUL[own], dodgeAt = rec.dodgeAt,
                 -- their lunge is back 1.5 s after it started
                 lungeReady = now >= slideUntil - Lunge.burst + 1.5,
@@ -403,7 +441,15 @@ function People.update(dt)
             People.watch[c] = nil
         end
     end
-    People.list = list
+    local byChar = {}
+    for _, e in list do
+        Lag.fill(e, now)
+        byChar[e.char] = e
+    end
+    People.list, People.byChar = list, byChar
+end
+function People.find(c)
+    return People.byChar and People.byChar[c]
 end
 table.insert(Cleanups, function()
     for _, conn in People.watch do
@@ -976,9 +1022,14 @@ function Bot.step(dt)
             Bot.goal = nil
             return nil
         end
-        local d = flat(e.root.Position - pos).Magnitude
+        local from = e.root.Position
+        local live = People.find(e.char)
+        if Settings.LeadLag and live then
+            from = live.checked
+        end
+        local d = flat(from - pos).Magnitude
         local lead = math.clamp(d / 45, 0, 0.6)
-        target = e.root.Position + (People.last[e.char] and People.last[e.char].vel or Vector3.zero) * lead
+        target = from + (People.last[e.char] and People.last[e.char].vel or Vector3.zero) * lead
         -- they're safe in your zone: wait on its edge instead of running in after them
         local my = Game.myTeam()
         if Game.inZone(my, target, 1) then
@@ -1209,7 +1260,10 @@ function Dodge.check(root, why)
                 local mul = e.lungeMul or 1
                 local look = flat(er.CFrame.LookVector)
                 local dir = e.vel.Magnitude > 8 and e.vel.Unit or (look.Magnitude > 0.01 and look.Unit or V3(1, 0, 0))
-                local rel = flat(p - ep)
+                -- not lunging: judged from where they really are by now (their latest position), not where
+                -- they're drawn
+                local from = (Settings.LeadLag and e.slideLeft <= 0) and e.real or ep
+                local rel = flat(p - from)
                 local d = rel.Magnitude
                 local toMe = d > 0.01 and rel.Unit or dir
                 local left = (e.char:GetAttribute("SlideUntil") or 0) - nowS
@@ -1377,6 +1431,12 @@ function Assist.lunge(root, my)
         local er = e.root
         if not e.ally and e.team and not e.frozen and not e.locked and er.Parent then
             local ep = er.Position
+            -- Lead for lag: the server judges the tag against where they were at most 0.25 s ago, which is
+            -- ahead of where they're drawn. Sending tags yourself, aim right there; else between the two, so
+            -- you touch them on screen and still land inside the server's check.
+            if Settings.LeadLag and e.behind > 0.5 then
+                ep = Settings.SendTags and e.checked or ep:Lerp(e.checked, 0.5)
+            end
             if Game.halfOf(ep.X) == my and not Game.inZone(my, ep) and (e.char:GetAttribute("StumbleUntil") or 0) <= nowS then
                 local ev = e.vel
                 local spd = ev.Magnitude
@@ -1489,6 +1549,54 @@ function Assist.steer(root, my, enemy)
     return nil
 end
 
+--// Sending tags yourself \\--
+-- The game only sends a tag when you touch them where they're drawn, with that drawing's time; drawn more than
+-- 0.25 s late, the server checks it against where they were 0.25 s ago and says "too far". This sends the
+-- same tag (Action "Hit": them, server time, your position, their position, its time) the moment you're
+-- within reach of where the server will actually check them, stamped with a time inside its window and the
+-- position the game's own Sync history has for that time. Same rules as the game's tags: you on your half,
+-- them on your half outside your zone, nobody frozen, at most one per person per 0.3 s.
+local Tags = { at = {}, last = -math.huge, sent = 0, status = "Off" }
+function Tags.step(root, my)
+    if not Settings.SendTags then
+        Tags.status = "Off"
+        return
+    end
+    local c = LocalPlayer.Character
+    local action = Game.remote("Action")
+    if not (c and action) or c:GetAttribute("Frozen") then
+        return
+    end
+    local now, nowS = os.clock(), Game.now()
+    if (c:GetAttribute("StumbleUntil") or 0) > nowS or now - Tags.last < 0.2 then
+        return
+    end
+    local p = root.Position
+    if Game.halfOf(p.X) ~= my then
+        return
+    end
+    for _, e in People.list do
+        if not e.ally and e.team and not e.frozen and not e.locked and e.root.Parent and e.checkAt then
+            -- worked out fresh, with room inside the server's window for the trip there
+            local sync = Lag.sync()
+            local d = sync and sync.data[e.char]
+            local checkAt = d and d.rt and math.max(d.rt, nowS - Lag.rewind + 0.08) or e.checkAt
+            local okQ, q = pcall(sync.at, d and d.s, checkAt)
+            if not (okQ and typeof(q) == "Vector3") then
+                q, checkAt = e.checked, e.checkAt
+            end
+            if Game.halfOf(q.X) == my and not Game.inZone(my, q) and Game.halfOf(e.pos.X) == my
+                and now - (Tags.at[e.char] or -99) > 0.3 and flat(q - p).Magnitude <= Settings.TagReach then
+                Tags.at[e.char], Tags.last = now, now
+                Tags.sent += 1
+                pcall(action.FireServer, action, "Hit", e.char, nowS, p, q, checkAt)
+                Tags.status = ("Sent a tag on %s (%.1f studs off where they're drawn, drawn %.2f s late)"):format(e.char.Name, e.behind, e.delay)
+                return
+            end
+        end
+    end
+end
+
 --// ESP + route view \\--
 local Gui = Instance.new("Folder")
 Gui.Name = "ctf_view"
@@ -1507,7 +1615,7 @@ World.Parent = Workspace.CurrentCamera
 table.insert(Cleanups, function()
     World:Destroy()
 end)
-local Esp = { tags = {}, flags = {}, rings = {} }
+local Esp = { tags = {}, flags = {}, rings = {}, ghosts = {} }
 local ALLY, ENEMY, CARRY, FROZEN = Color3.fromRGB(90, 235, 125), Color3.fromRGB(255, 72, 64), Color3.fromRGB(255, 200, 40), Color3.fromRGB(175, 238, 255)
 local function tag(c)
     local t = Esp.tags[c]
@@ -1555,6 +1663,14 @@ function Esp.step()
                 if root then
                     bits[#bits + 1] = math.floor(flat(e.pos - root.Position).Magnitude) .. "m"
                 end
+                -- how late they're drawn: green fine, orange near the server's 0.25 s limit, red past it (tags
+                -- on them by touch get "too far"), with how far off they're drawn from where the server checks
+                if Settings.ShowLag and e.checkAt then
+                    local col = e.delay > Lag.rewind and "ff5040" or e.delay > Lag.rewind * 0.8 and "ffb030" or "70e090"
+                    local off = e.behind >= 1 and (" %.0f studs off"):format(e.behind) or ""
+                    bits[#bits + 1] = ('<font color="#%s">%.2fs late%s</font>'):format(col, e.delay, off)
+                end
+                t.label.RichText = true
                 t.label.Text = table.concat(bits, " · ")
                 t.label.TextColor3 = e.carrying and CARRY or e.frozen and FROZEN or e.ally and ALLY or ENEMY
             end
@@ -1564,6 +1680,34 @@ function Esp.step()
         if not seen[c] then
             t.gui:Destroy()
             Esp.tags[c] = nil
+        end
+    end
+    -- where the server will check a tag on each enemy (white ball)
+    local gseen = {}
+    if Settings.ShowServerPos and not Game.inLobby() then
+        for _, e in People.list do
+            if not e.ally and e.team and e.checkAt then
+                gseen[e.char] = true
+                local g = Esp.ghosts[e.char]
+                if not (g and g.Parent) then
+                    g = Instance.new("Part")
+                    g.Shape = Enum.PartType.Ball
+                    g.Size = V3(1.6, 1.6, 1.6)
+                    g.Anchored, g.CanCollide, g.CanQuery, g.CanTouch, g.CastShadow = true, false, false, false, false
+                    g.Material = Enum.Material.Neon
+                    g.Color = Color3.new(1, 1, 1)
+                    g.Transparency = 0.3
+                    g.Parent = World
+                    Esp.ghosts[e.char] = g
+                end
+                g.CFrame = CFrame.new(e.checked.X, e.pos.Y, e.checked.Z)
+            end
+        end
+    end
+    for c, g in Esp.ghosts do
+        if not gseen[c] then
+            g:Destroy()
+            Esp.ghosts[c] = nil
         end
     end
     -- flags: gold = theirs to take, blue = yours to take back
@@ -1768,6 +1912,7 @@ function Steer.react()
         if Settings.AutoLunge or Bot.active then
             Assist.lunge(root, my)
         end
+        Tags.step(root, my)
     end
     Steer.dir = os.clock() < Dodge.steerUntil and Dodge.steerDir or Steer.base
 end
@@ -1878,6 +2023,14 @@ do
     toggle(H, "AutoDodge", "Auto dodge", "Your equipped dodge, aimed away from every lunge and defender, the moment a lunge starts")
     toggle(H, "DodgeEarly", "Dodge before they go", "Also dodges a defender lining up a lunge or walking up to tag you, not only a lunge already coming")
     toggle(H, "DodgeSteer", "Juke when nothing's ready", "Steers you out of a lunge's line for a moment when your dodge is on cooldown")
+    local G = Tab:AddSection({ Title = "Lag", Description = "Beating \"too far\"", Side = "Left" })
+    toggle(G, "LeadLag", "Lead for lag", "Aims lunges and chases (and judges walk-ups) at where they really are, not where they're drawn")
+    toggle(G, "SendTags", "Send tags myself",
+        "Sends the tag with the server's own timing the moment you're within reach of where it checks them. Gets past \"too far\"; it's the game's tag call sent by the script")
+    slider(G, "TagReach", "Tag reach", 2.5, 7, 1, " studs", "How close to where the server checks them. The server allows about 4.8 walking (touch 2.8 + 2 slack); higher gets more rejected")
+    status(G, function()
+        return Tags.status .. (Tags.sent > 0 and ("\nSent " .. Tags.sent) or "")
+    end)
     status(H, function()
         return ("Dodge: %s\nLunge: %s\nEquipped: %s (your half), %s (their half)%s"):format(Dodge.status, Assist.lungeStatus,
             tostring(Moves.equipped("Own")), tostring(Moves.equipped("Enemy")),
@@ -1898,6 +2051,8 @@ do
     toggle(V, "EspThreat", "Defender reach", "A ring around each defender on their half: how far their lunge reaches")
     local E = Tab:AddSection({ Title = "ESP", Side = "Right" })
     toggle(E, "EspPlayers", "Players", "Name, flag, frozen time left, perk and distance, through walls")
+    toggle(E, "ShowLag", "Lag", "How late each player is drawn for you. Red: past the server's 0.25 s, touch tags on them get \"too far\"")
+    toggle(E, "ShowServerPos", "Where the server checks", "A white ball where the server will check a tag on each enemy")
     toggle(E, "EspFlags", "Flags", "Gold: theirs to take. Blue: yours to take back")
 end
 do
