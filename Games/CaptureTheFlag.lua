@@ -72,7 +72,7 @@ local Settings = {
     AutoLunge = true, LungeAim = true, LungeCommit = 0.35, AutoDodge = true, DodgeEarly = true, DodgeSteer = true,
     SteerAssist = true, LeadLag = true, SendTags = true, TagReach = 4.5, ShowLag = true, ShowServerPos = false,
     -- movement
-    InfStamina = true, AlwaysSprint = false, SpeedBoost = false, SpeedMult = 1.2,
+    InfStamina = true, AlwaysSprint = false, SpeedBoost = false, SpeedMult = 1.2, DashButton = IsTouch,
     -- view
     ShowPath = true, EspPlayers = true, EspFlags = true, EspThreat = false,
     -- lobby
@@ -202,6 +202,38 @@ function Game.halfOf(x)
 end
 function Game.sign(team)
     return team == "Blue" and -1 or 1
+end
+-- How far you can go from `from` along dir before something solid (walls, barriers, props) stops you: two rays,
+-- hip and knee high, through everyone's characters. nil: nothing within len.
+local WallParams = RaycastParams.new()
+WallParams.FilterType = Enum.RaycastFilterType.Exclude
+pcall(function()
+    WallParams.RespectCanCollide = true
+end)
+local wallListAt = -99
+function Game.wallAt(from, dir, len)
+    local now = os.clock()
+    if now - wallListAt > 0.5 then
+        wallListAt = now
+        local list = {}
+        for _, c in Game.characters() do
+            list[#list + 1] = c
+        end
+        list[#list + 1] = Workspace.CurrentCamera
+        WallParams.FilterDescendantsInstances = list
+    end
+    local best
+    for _, dy in { 0, -1.6 } do
+        local o = from + V3(0, dy, 0)
+        local hit = Workspace:Raycast(o, dir * len, WallParams)
+        if hit then
+            local d = flat(hit.Position - o).Magnitude
+            if not best or d < best then
+                best = d
+            end
+        end
+    end
+    return best
 end
 -- inside team's zone (where its flags stand); nobody can be caught in there
 function Game.inZone(team, p, pad)
@@ -1237,18 +1269,20 @@ end
 -- Scored on what a dodge can beat: their run and lunge while they're still going the way they were (until
 -- the dash is over and a bit after), plus how far clear of them you end up, minus ending in their lane.
 local TAN_CONE = math.tan(math.rad(Lunge.angle))
-function Dodge.score(E, p, threats, dist, dur, goal, enemy)
+function Dodge.score(E, p, threats, dist, dur, goal, enemy, wall)
         local after = goal
         local tanCone = TAN_CONE
         local room = 30
         local out = false
-        local endQ = p + E * dist
+        -- a wall in the way stops the dash there (and you against it)
+        local go = wall and math.max(0, wall - 2) or dist
+        local endQ = p + E * go
         local carry = after or E
         for i = 1, 14 do
             local t, q
             if i <= 10 then
                 t = dur * i / 10
-                q = p + E * (dist * i / 10)
+                q = p + E * math.min(dist * i / 10, go)
             else
                 t = dur + (i - 10) * 0.1
                 q = endQ + carry * (SPRINT * (i - 10) * 0.1)
@@ -1264,6 +1298,10 @@ function Dodge.score(E, p, threats, dist, dur, goal, enemy)
             end
         end
         local score = room + (out and -30 or 0)
+        if wall then
+            -- pinned on a barrier with them coming: never worth it
+            score -= 6 + 20 * (1 - go / math.max(dist, 1))
+        end
         for _, th in threats do
             if th.pos then
                 local c = th.pos + (th.vel or Vector3.zero) * (th.tr or 0.25)
@@ -1301,9 +1339,13 @@ function Dodge.escape(p, threats, dist, dur, goal, enemy)
         end
     end
     local scored = {}
+    local function walls(E)
+        return Game.wallAt(p, E, dist + 2.5)
+    end
     for k = 0, 35 do
         local deg = k * 10
-        scored[#scored + 1] = { deg, Dodge.score(dirAt(deg), p, near, dist, dur, goal, enemy) }
+        local E = dirAt(deg)
+        scored[#scored + 1] = { deg, Dodge.score(E, p, near, dist, dur, goal, enemy, walls(E)) }
     end
     table.sort(scored, function(a, b)
         return a[2] > b[2]
@@ -1312,7 +1354,8 @@ function Dodge.escape(p, threats, dist, dur, goal, enemy)
     for i = 1, 3 do
         for _, off in { -5, 5 } do
             local deg = scored[i][1] + off
-            local sc = Dodge.score(dirAt(deg), p, near, dist, dur, goal, enemy)
+            local E = dirAt(deg)
+            local sc = Dodge.score(E, p, near, dist, dur, goal, enemy, walls(E))
             if sc > bestScore then
                 bestDeg, bestScore = deg, sc
             end
@@ -1367,7 +1410,12 @@ function Dodge.check(root, why)
                         return ep + dir * (Lunge.distAt(drawnAt + t) * mul - base)
                     end
                     threats[#threats + 1] = { slide = slideAt }
-                    local span = left + (elapsed - drawnAt)
+                    local span = math.min(left + (elapsed - drawnAt), 0.5)
+                    -- only a slide that can still get to you: close enough for what's left of it
+                    local reachLeft = Lunge.distAt(Lunge.burst) * mul - base + catchR + SPRINT * 0.3
+                    if flat(ep - p).Magnitude > reachLeft + myVel.Magnitude * span then
+                        span = -1
+                    end
                     for t = 0, span, 0.03 do
                         -- only if it gets to where you'll actually be
                         if flat(slideAt(t) - (p + myVel * t)).Magnitude < catchR then
@@ -1400,6 +1448,21 @@ function Dodge.check(root, why)
                             if closest < catchR then
                                 if not hit or tc < hit then
                                     hit, cause = tc, e.char.Name .. " coming to tag you"
+                                end
+                            end
+                        end
+                        -- Waiting for you: lunge ready, standing (or barely moving) right where you're running.
+                        -- They go at the last moment, which you'd only see a lag late. Dodges just as you're
+                        -- getting into their range, or now if you're already in it.
+                        local myIn = myVel:Dot(-toMe)
+                        if e.lungeMul and e.lungeReady and ev.Magnitude < 12 and myIn > 6 and myIn > 0.6 * myVel.Magnitude then
+                            -- just as you get into their lunge range (seen a lag late): earlier and they re-aim
+                            local range = Lunge.range * math.max(1, e.lungeMul) + 2
+                            local facingMe = look:Dot(toMe) >= cosCone - 0.25
+                            if (facingMe or not e.isBot) and d - myIn * 0.1 <= range then
+                                local t = math.max(0, d - range) / math.max(myIn, 1)
+                                if not hit or t < hit then
+                                    hit, cause = t, e.char.Name .. " waiting to tag you"
                                 end
                             end
                         end
@@ -1543,15 +1606,34 @@ function Assist.lunge(root, my)
                 elseif spd > 40 then
                     tEnd = 0.18
                 end
+                -- a flag carrier heads home: bend their run toward their half a little
+                local run = ev
+                if e.carrying and spd > 4 then
+                    local home = V3(Game.sign(e.team), 0, 0)
+                    run = (ev.Unit * 0.75 + home * 0.25).Unit * spd
+                end
+                -- they stop at walls and the field's edge, they don't run through them
+                local travel = math.huge
+                if spd > 1 then
+                    local w = Game.wallAt(ep, run.Unit, spd * (horizon + 0.3) + 2)
+                    if w then
+                        travel = math.max(0, w - 1.5)
+                    end
+                end
                 if tEnd > 0 then
                     local dir = spd > 4 and ev.Unit or e.look
-                    endPos = ep + dir * (spd * tEnd * 0.5)
+                    endPos = ep + dir * math.min(spd * tEnd * 0.5, travel)
                 end
                 local function at(s)
+                    local q
                     if tEnd > 0 then
-                        return s >= tEnd and endPos or ep:Lerp(endPos, s / tEnd)
+                        q = s >= tEnd and endPos or ep:Lerp(endPos, s / tEnd)
+                    elseif spd > 1 then
+                        q = ep + run.Unit * math.min(spd * s, travel)
+                    else
+                        q = ep
                     end
-                    return ep + ev * s
+                    return V3(math.clamp(q.X, -HL, HL), q.Y, math.clamp(q.Z, -HW + 1, HW - 1))
                 end
                 local meet
                 local from = tEnd > 0 and tEnd or 0.03
@@ -1581,6 +1663,14 @@ function Assist.lunge(root, my)
                     local aim = flat(spot - p)
                     aim = aim.Magnitude > 0.01 and aim.Unit or (speed > 1 and myVel.Unit or V3(1, 0, 0))
                     local ok = Game.halfOf(spot.X) == my and not Game.inZone(my, spot)
+                    -- nothing solid between you and where you'd meet (your slide would stop on it)
+                    if ok then
+                        local dd = flat(spot - p).Magnitude
+                        local w = Game.wallAt(p, aim, dd)
+                        if w and w < dd - box then
+                            ok = false
+                        end
+                    end
                     -- while you play: a forward lunge only bends so far from where you're running
                     if ok and kind == "fwd" and not Bot.active and speed > 4 then
                         local limit = Settings.LungeAim and math.cos(math.rad(70)) or math.cos(math.rad(12))
@@ -1617,6 +1707,37 @@ function Assist.lunge(root, my)
     if fired then
         Assist.lungeAt = now
         Assist.lungeStatus = ("%s at %s (meets in %.2f s%s)"):format(name, best.who, best.meet, best.slid and ", end of their slide" or "")
+    end
+end
+-- Your move on this half, aimed the way you're going (your stick / keys, else the camera): a backdash is fired
+-- as if you ran the other way, so it throws you forward.
+function Assist.dashForward()
+    local c, root, hum = Game.char()
+    local my = Game.myTeam()
+    if not (c and my) then
+        return
+    end
+    local slot = Game.halfOf(root.Position.X) == my and "Own" or "Enemy"
+    local name = Moves.equipped(slot)
+    local kind = Moves.kind[name]
+    if not (kind == "back" or kind == "side" or kind == "zig" or kind == "fwd") then
+        notify(tostring(name) .. " doesn't move you", 2)
+        return
+    end
+    if Game.ctx and not Moves.ready(name, slot) then
+        return
+    end
+    local dir = flat(hum.MoveDirection)
+    if dir.Magnitude < 0.1 then
+        dir = flat(Workspace.CurrentCamera.CFrame.LookVector)
+    end
+    if dir.Magnitude < 0.01 then
+        return
+    end
+    dir = dir.Unit
+    local speed = math.max(flat(root.AssemblyLinearVelocity).Magnitude, 16)
+    if Moves.fire(root, name, Moves.aimFor(kind, dir, speed)) then
+        Dodge.at = os.clock()
     end
 end
 -- steer the last few studs into a flag you can grab or a frozen teammate you can free
@@ -2053,6 +2174,84 @@ connect(RunService.Heartbeat, function(dt)
     end
 end)
 
+--// Dash button \\--
+-- A round button you can drag anywhere; tap it to dash forward.
+local DashUI = {}
+function DashUI.set(on)
+    if not on then
+        if DashUI.gui then
+            DashUI.gui:Destroy()
+            DashUI.gui = nil
+        end
+        return
+    end
+    if DashUI.gui then
+        return
+    end
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "ctf_dash"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.fromOffset(78, 78)
+    b.Position = DashUI.pos or UDim2.new(1, -230, 1, -170)
+    b.AnchorPoint = Vector2.new(0.5, 0.5)
+    b.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+    b.BackgroundTransparency = 0.25
+    b.Text = "DASH"
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 16
+    b.AutoButtonColor = true
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(1, 0)
+    corner.Parent = b
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(255, 255, 255)
+    stroke.Transparency = 0.6
+    stroke.Thickness = 2
+    stroke.Parent = b
+    -- drag to move, tap to dash
+    local down, startPos, startIn, moved
+    b.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            down, moved, startPos, startIn = input, false, b.Position, input.Position
+        end
+    end)
+    b.InputChanged:Connect(function(input)
+        if down and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+            local d = input.Position - startIn
+            if d.Magnitude > 12 then
+                moved = true
+            end
+            if moved then
+                b.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+                DashUI.pos = b.Position
+            end
+        end
+    end)
+    b.InputEnded:Connect(function(input)
+        if down and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then
+            if not moved then
+                task.spawn(Assist.dashForward)
+            end
+            down = nil
+        end
+    end)
+    b.Parent = sg
+    pcall(function()
+        sg.Parent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+    end)
+    if not sg.Parent then
+        sg.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    end
+    DashUI.gui = sg
+end
+DashUI.set(Settings.DashButton)
+table.insert(Cleanups, function()
+    DashUI.set(false)
+end)
+
 --// Menu \\--
 local Window = Library:CreateWindow({
     Title = "dookie hub",
@@ -2061,9 +2260,12 @@ local Window = Library:CreateWindow({
     Keybind = Enum.KeyCode.RightControl,
     Search = true,
 })
-local function toggle(box, key, text, tip)
+local function toggle(box, key, text, tip, cb)
     return box:AddToggle(key, { Text = text, Description = tip, Default = Settings[key], Callback = function(v)
         Settings[key] = v
+        if cb then
+            cb(v)
+        end
     end })
 end
 local function module(tab, key, title, tip, side)
@@ -2138,6 +2340,12 @@ do
     toggle(M, "InfStamina", "Infinite stamina", "Keeps your stamina full: sprint, lunge and dash whenever")
     toggle(M, "AlwaysSprint", "Always sprint", "As if Shift is held")
     toggle(M, "SpeedBoost", "Speed boost", "Multiplies the game's own run speed (capped under what its anti-cheat logs)")
+    toggle(M, "DashButton", "Dash forward button", "A button on screen: your equipped move thrown the way you're going. A backdash goes forward (the game is told you run the other way)", function(v)
+        DashUI.set(v)
+    end)
+    M:AddKeybind("DashKey", { Text = "Dash forward key", Default = "None", Mode = "Press", Callback = function()
+        task.spawn(Assist.dashForward)
+    end })
     slider(M, "SpeedMult", "Speed", 1, 1.45, 2, "x")
 end
 do
