@@ -70,7 +70,7 @@ local Settings = {
     Bot = false, BotMode = "Auto", Caution = 0.35, ThreatReach = 2,
     -- helpers while you play yourself
     AutoLunge = true, LungeAim = true, LungeCommit = 0.35, AutoDodge = true, DodgeEarly = true, DodgeSteer = true,
-    SteerAssist = true, LeadLag = true, SendTags = true, TagReach = 4.5, ClaimMe = 5, ClaimThem = 3, ClaimLearn = true, ShowLag = true, ShowServerPos = false,
+    SteerAssist = true, LeadLag = true, SendTags = true, GrabReach = true, GrabDist = 7, RescueReach = true, RescueDist = 6, NoSelfReport = true, TagReach = 4.5, ClaimMe = 5, ClaimThem = 3, ClaimLearn = true, ShowLag = true, ShowServerPos = false,
     -- movement
     InfStamina = true, AlwaysSprint = false, SpeedBoost = false, SpeedMult = 1.2, DashButton = IsTouch,
     -- view
@@ -1929,6 +1929,150 @@ function Tags.step(root, my)
     end
 end
 
+--// Grab and rescue reach \\--
+-- Grabs and rescues are claimed the same way as tags: the game sends Action "Grab" (flag, server time, your
+-- position) when you're within PickupRadius (4) of a flag in their zone, and "Rescue" (teammate, server time,
+-- your position) when your hitbox touches a frozen teammate's. The position is yours to claim, within the
+-- slack the server allows you (ClaimMeSlack). So these send them early, with your position claimed a few studs
+-- toward the flag or teammate. How far it gets away with is learnt: a grab counts when you start Carrying, a
+-- rescue when they stop being Frozen.
+local Reach = { grabScale = 0.7, rescueScale = 0.7, at = {}, last = -math.huge, pend = nil,
+    grabs = 0, grabsOk = 0, rescues = 0, rescuesOk = 0, status = "Waiting" }
+local PICKUP = 4
+pcall(function()
+    PICKUP = Config.Flags.PickupRadius or PICKUP
+end)
+function Reach.settle(c)
+    local pend = Reach.pend
+    if not pend then
+        return
+    end
+    local age = os.clock() - pend.at
+    local ok
+    if pend.kind == "grab" then
+        ok = c:GetAttribute("Carrying") == true
+    else
+        ok = not pend.who:GetAttribute("Frozen")
+    end
+    local key = pend.kind == "grab" and "grabScale" or "rescueScale"
+    if ok then
+        Reach.pend = nil
+        if pend.kind == "grab" then
+            Reach.grabsOk += 1
+        else
+            Reach.rescuesOk += 1
+        end
+        if Settings.ClaimLearn then
+            Reach[key] = math.min(1, Reach[key] + 0.05)
+        end
+        Reach.status = ("%s from %.1f studs out"):format(pend.kind == "grab" and "Grabbed" or "Freed " .. pend.who.Name, pend.extra)
+    elseif age > 0.7 then
+        Reach.pend = nil
+        if Settings.ClaimLearn and pend.extra > 1 then
+            Reach[key] = math.max(0.15, Reach[key] - 0.15)
+        end
+        Reach.status = ("%s from %.1f studs didn't count"):format(pend.kind == "grab" and "Grab" or "Rescue", pend.extra)
+    end
+end
+function Reach.step(root, my, enemy)
+    local c = LocalPlayer.Character
+    local action = Game.remote("Action")
+    if not (c and action) or c:GetAttribute("Frozen") then
+        Reach.pend = nil
+        return
+    end
+    Reach.settle(c)
+    local now, nowS = os.clock(), Game.now()
+    if Reach.pend or now - Reach.last < 0.25 then
+        return
+    end
+    local p = root.Position
+    if Settings.GrabReach and not c:GetAttribute("Carrying") then
+        local far = math.min(Settings.GrabDist, ME_SLACK - 3) * (Settings.ClaimLearn and Reach.grabScale or 1)
+        local best, bd
+        for _, f in Game.flags() do
+            local d = flat(f.pos - p).Magnitude
+            if d > PICKUP - 0.5 and d <= PICKUP - 1 + far and (not bd or d < bd) and now - (Reach.at[f.model] or -99) > 0.4 then
+                best, bd = f, d
+            end
+        end
+        if best then
+            local dir = flat(best.pos - p).Unit
+            local go = bd - (PICKUP - 1)
+            local claim = p + dir * go
+            if Game.inZone(enemy, claim, 0) then
+                Reach.at[best.model], Reach.last = now, now
+                Reach.grabs += 1
+                Reach.pend = { kind = "grab", at = now, extra = go }
+                pcall(action.FireServer, action, "Grab", best.model, nowS, claim)
+                return
+            end
+        end
+    end
+    if Settings.RescueReach then
+        local far = math.min(Settings.RescueDist, ME_SLACK - 3) * (Settings.ClaimLearn and Reach.rescueScale or 1)
+        local myBox = boxOf(c)
+        for _, e in People.list do
+            if e.ally and e.frozen and e.root.Parent and e.char ~= c and now - (Reach.at[e.char] or -99) > 0.6 then
+                local gap = Tags.gap(p, root.CFrame, myBox, e.pos, e.root.CFrame, boxOf(e.char))
+                if gap > 0.2 and gap <= far then
+                    local dir = flat(e.pos - p)
+                    dir = dir.Magnitude > 0.01 and dir.Unit or Vector3.zero
+                    local go = gap + 0.3
+                    Reach.at[e.char], Reach.last = now, now
+                    Reach.rescues += 1
+                    Reach.pend = { kind = "rescue", who = e.char, at = now, extra = go }
+                    pcall(action.FireServer, action, "Rescue", e.char, nowS, p + dir * go)
+                    return
+                end
+            end
+        end
+    end
+end
+
+--// Not reporting your own catches \\--
+-- When a defender's body sweeps through yours, your own game tells the server ("CaughtBy"), and after a catch
+-- it sends the gap ("CaughtGap"). Neither is needed for anything on your side: with these held back, a catch
+-- only counts when the defender's own game proves it.
+local Report = { blocked = 0 }
+do
+    local function block(self, kind)
+        if not (alive() and Settings.NoSelfReport) or (kind ~= "CaughtBy" and kind ~= "CaughtGap") then
+            return false
+        end
+        if self ~= Game.remote("Action") then
+            return false
+        end
+        Report.blocked += 1
+        return true
+    end
+    Genv.__CTFBlock = block
+    if not Genv.__CTFHooked and typeof(hookmetamethod) == "function" and typeof(getnamecallmethod) == "function" then
+        local ok = pcall(function()
+            local old
+            local wrap = typeof(newcclosure) == "function" and newcclosure or function(f)
+                return f
+            end
+            old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+                local f = Genv.__CTFBlock
+                if f and getnamecallmethod() == "FireServer" and not (typeof(checkcaller) == "function" and checkcaller()) then
+                    if f(self, (...)) then
+                        return nil
+                    end
+                end
+                return old(self, ...)
+            end))
+        end)
+        Genv.__CTFHooked = ok
+    end
+    Report.hooked = Genv.__CTFHooked == true
+    Cleanups[#Cleanups + 1] = function()
+        if Genv.__CTFBlock == block then
+            Genv.__CTFBlock = nil
+        end
+    end
+end
+
 --// ESP + route view \\--
 local Gui = Instance.new("Folder")
 Gui.Name = "ctf_view"
@@ -2245,6 +2389,7 @@ function Steer.react()
             Assist.lunge(root, my)
         end
         Tags.step(root, my)
+        Reach.step(root, my, enemy)
     end
     Steer.dir = os.clock() < Dodge.steerUntil and Dodge.steerDir or Steer.base
 end
@@ -2450,6 +2595,18 @@ do
     status(G, function()
         local sc = Settings.ClaimLearn and ("\nClaim reach at %d%%"):format(math.floor(Tags.scale * 100 + 0.5)) or ""
         return Tags.status .. (Tags.sent > 0 and ("\nSent %d, caught %d, too far %d"):format(Tags.sent, Tags.caught, Tags.rejected) or "") .. sc
+    end)
+    local R = Tab:AddSection({ Title = "Reach", Description = "Grabs and rescues claimed early, like tags", Side = "Left" })
+    toggle(R, "GrabReach", "Grab reach", "Grabs a flag before you reach it: claims your position up to the distance below closer (the server allows 14)")
+    slider(R, "GrabDist", "Grab from up to", 1, 11, 1, " studs further")
+    toggle(R, "RescueReach", "Rescue reach", "Frees a frozen teammate before your bodies touch")
+    slider(R, "RescueDist", "Rescue from up to", 1, 11, 1, " studs away")
+    toggle(R, "NoSelfReport", "Don't report my own catches",
+        "Your game tells the server when a defender touches you (CaughtBy). Held back, a catch only counts when the defender's game proves it")
+    status(R, function()
+        local learn = Settings.ClaimLearn and ("\nGrab reach %d%%, rescue reach %d%%"):format(math.floor(Reach.grabScale * 100 + 0.5), math.floor(Reach.rescueScale * 100 + 0.5)) or ""
+        return ("%s\nGrabs %d/%d, rescues %d/%d, catch reports held back %d%s%s"):format(Reach.status, Reach.grabsOk, Reach.grabs,
+            Reach.rescuesOk, Reach.rescues, Report.blocked, Report.hooked and "" or " (no hook in this executor)", learn)
     end)
     status(H, function()
         return ("Dodge: %s\nLunge: %s\nEquipped: %s (your half), %s (their half)%s"):format(Dodge.status, Assist.lungeStatus,
