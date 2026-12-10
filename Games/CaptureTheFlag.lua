@@ -70,7 +70,7 @@ local Settings = {
     Bot = false, BotMode = "Auto", Caution = 0.35, ThreatReach = 2,
     -- helpers while you play yourself
     AutoLunge = true, LungeAim = true, LungeCommit = 0.35, AutoDodge = true, DodgeEarly = true, DodgeSteer = true,
-    SteerAssist = true, LeadLag = true, SendTags = true, TagReach = 4.5, ShowLag = true, ShowServerPos = false,
+    SteerAssist = true, LeadLag = true, SendTags = true, TagReach = 4.5, ClaimMe = 5, ClaimThem = 3, ClaimLearn = true, ShowLag = true, ShowServerPos = false,
     -- movement
     InfStamina = true, AlwaysSprint = false, SpeedBoost = false, SpeedMult = 1.2, DashButton = IsTouch,
     -- view
@@ -1277,21 +1277,22 @@ function Dodge.score(E, p, threats, dist, dur, goal, enemy, wall)
         -- a wall in the way stops the dash there (and you against it)
         local go = wall and math.max(0, wall - 2) or dist
         local endQ = p + E * go
-        local carry = after or E
-        for i = 1, 14 do
+        -- the dash, then a moment of its carry (the game's dash After): they've reacted by then and can
+        -- turn and come anywhere, so that counts in full
+        for i = 1, 12 do
             local t, q
             if i <= 10 then
                 t = dur * i / 10
                 q = p + E * math.min(dist * i / 10, go)
             else
                 t = dur + (i - 10) * 0.1
-                q = endQ + carry * (SPRINT * (i - 10) * 0.1)
+                q = endQ + E * (SPRINT * 0.6 * (i - 10) * 0.1)
             end
             if math.abs(q.Z) > HW - 2 or math.abs(q.X) > HL - 1 then
                 out = true
             end
             for _, th in threats do
-                local r = Dodge.room(th, q, t, true)
+                local r = Dodge.room(th, q, t, false)
                 if r < room then
                     room = r
                 end
@@ -1304,6 +1305,15 @@ function Dodge.score(E, p, threats, dist, dur, goal, enemy, wall)
         end
         for _, th in threats do
             if th.pos then
+                -- never toward anyone close: the one thing a dodge must not do
+                local to = flat(th.pos - p)
+                local dTo = to.Magnitude
+                if dTo > 0.5 and dTo < 25 then
+                    local toward = E:Dot(to / dTo)
+                    if toward > 0.15 then
+                        score -= 60 * (toward - 0.15) * (1 - dTo / 25) + 10
+                    end
+                end
                 local c = th.pos + (th.vel or Vector3.zero) * (th.tr or 0.25)
                 -- clear of them once they can turn
                 score += 0.25 * math.min(flat(endQ - c).Magnitude - th.reach, 30)
@@ -1429,9 +1439,12 @@ function Dodge.check(root, why)
                     -- where they really are by now (their latest position), not where they're drawn
                     local from = Settings.LeadLag and e.real or ep
                     local ev = e.vel
-                    local head = e.vel.Magnitude > 8 and flat(e.vel).Unit or look
-                    threats[#threats + 1] = { pos = from, vel = flat(e.vel), head = head, reach = catchR,
-                        lunge = e.lungeReady and e.lungeMul or nil, tr = e.isBot and 0.35 or 0.25 }
+                    -- Running: committed to that way until they react (a person faster than a bot). Standing or
+                    -- slow: nothing to commit to, they can lunge any way right away.
+                    local moving = e.vel.Magnitude > 10
+                    threats[#threats + 1] = { pos = from, vel = flat(e.vel), head = moving and flat(e.vel).Unit or nil,
+                        reach = catchR, lunge = e.lungeReady and e.lungeMul or nil,
+                        tr = moving and (e.isBot and 0.35 or 0.2) or 0 }
                     if Settings.DodgeEarly then
                         local rel = flat(p - from)
                         local d = rel.Magnitude
@@ -1773,12 +1786,93 @@ end
 -- within reach of where the server will actually check them, stamped with a time inside its window and the
 -- position the game's own Sync history has for that time. Same rules as the game's tags: you on your half,
 -- them on your half outside your zone, nobody frozen, at most one per person per 0.3 s.
-local Tags = { at = {}, last = -math.huge, sent = 0, status = "Off" }
+-- How the server judges a tag (CTF_Config.Tag / .Hitbox): the position you claim for yourself may be up to
+-- ClaimMeSlack (14) studs off where it has you, theirs up to ClaimThemSlack (9) off where it had them at the
+-- claimed time (rewound at most MaxRewind), and the two claimed hitboxes (4 wide, 1.6 deep, turned with each
+-- body: CTF_Shared.BoxGap) may be ClaimSlack (2) apart. So a claim can put you and them closer together than you
+-- are, inside those slacks: "Claim reach". How much it gets away with is learnt from the server's answers
+-- (ClaimNo = too far, Frozen = caught) when Learn is on.
+local Tags = { at = {}, last = -math.huge, sent = 0, caught = 0, rejected = 0, status = "Off", scale = 0.6, pending = {} }
+local TAG_SLACK, ME_SLACK, THEM_SLACK = 2, 14, 9
+pcall(function()
+    TAG_SLACK = Config.Tag.ClaimSlack or TAG_SLACK
+    ME_SLACK = Config.Hitbox.ClaimMeSlack or ME_SLACK
+    THEM_SLACK = Config.Hitbox.ClaimThemSlack or THEM_SLACK
+end)
+local BOX = Vector3.new(4, 5, 1.6)
+pcall(function()
+    BOX = Shared.HitboxSize or BOX
+end)
+local function boxOf(c)
+    local h = c and c:FindFirstChild("CTF_Hitbox")
+    return h and h:IsA("BasePart") and h.Size or BOX
+end
+-- the gap between two hitboxes the way the game measures it (centre line, each box turned with its body)
+function Tags.gap(pA, cfA, sA, pB, cfB, sB)
+    if Shared and Shared.BoxGap then
+        local ok, g = pcall(Shared.BoxGap, pA, cfA, sA, pB, cfB, sB)
+        if ok and type(g) == "number" then
+            return g
+        end
+    end
+    local d = flat(pB - pA)
+    local m = d.Magnitude
+    if m < 0.001 then
+        return -1
+    end
+    local n = d / m
+    local function half(cf, sz)
+        return math.abs(n:Dot(cf.RightVector)) * sz.X / 2 + math.abs(n:Dot(cf.LookVector)) * sz.Z / 2
+    end
+    return m - half(cfA, sA) - half(cfB, sB)
+end
+-- the server's answers: ClaimNo (too far) or them getting frozen
+function Tags.listen()
+    if Tags.listening then
+        return
+    end
+    local action = Game.remote("Action")
+    if not action or not action:IsA("RemoteEvent") or not action.OnClientEvent then
+        return
+    end
+    Tags.listening = true
+    connect(action.OnClientEvent, function(kind, who)
+        if kind ~= "ClaimNo" or typeof(who) ~= "Instance" then
+            return
+        end
+        local pend = Tags.pending[who]
+        if pend and os.clock() - pend.at < 0.8 then
+            Tags.pending[who] = nil
+            Tags.rejected += 1
+            if pend.extra > 0.5 and Settings.ClaimLearn then
+                Tags.scale = math.max(0, Tags.scale - 0.15)
+            end
+            Tags.status = ("Too far on %s (claimed %.1f studs closer)"):format(who.Name, pend.extra)
+        end
+    end)
+end
+function Tags.settle()
+    local now = os.clock()
+    for who, pend in Tags.pending do
+        if who:GetAttribute("Frozen") then
+            Tags.pending[who] = nil
+            Tags.caught += 1
+            if Settings.ClaimLearn then
+                Tags.scale = math.min(1, Tags.scale + 0.05)
+            end
+            Tags.status = ("Caught %s (claimed %.1f studs closer)"):format(who.Name, pend.extra)
+        elseif now - pend.at > 0.8 then
+            Tags.pending[who] = nil
+        end
+    end
+end
 function Tags.step(root, my)
     if not Settings.SendTags then
         Tags.status = "Off"
         return
     end
+    Tags.listen()
+    Tags.settle()
     local c = LocalPlayer.Character
     local action = Game.remote("Action")
     if not (c and action) or c:GetAttribute("Frozen") then
@@ -1792,6 +1886,10 @@ function Tags.step(root, my)
     if Game.halfOf(p.X) ~= my then
         return
     end
+    local myBox = boxOf(c)
+    local scale = Settings.ClaimLearn and Tags.scale or 1
+    local meMax = math.min(Settings.ClaimMe, ME_SLACK - 3) * scale
+    local themMax = math.min(Settings.ClaimThem, THEM_SLACK - 3) * scale
     for _, e in People.list do
         if not e.ally and e.team and not e.frozen and not e.locked and e.root.Parent and e.checkAt then
             -- worked out fresh, with room inside the server's window for the trip there
@@ -1803,12 +1901,29 @@ function Tags.step(root, my)
                 q, checkAt = e.checked, e.checkAt
             end
             if Game.halfOf(q.X) == my and not Game.inZone(my, q) and Game.halfOf(e.pos.X) == my
-                and now - (Tags.at[e.char] or -99) > 0.3 and flat(q - p).Magnitude <= Settings.TagReach then
-                Tags.at[e.char], Tags.last = now, now
-                Tags.sent += 1
-                pcall(action.FireServer, action, "Hit", e.char, nowS, p, q, checkAt)
-                Tags.status = ("Sent a tag on %s (%.1f studs off where they're drawn, drawn %.2f s late)"):format(e.char.Name, e.behind, e.delay)
-                return
+                and now - (Tags.at[e.char] or -99) > 0.3 then
+                local theirCF = e.root.CFrame
+                local gap = Tags.gap(p, root.CFrame, myBox, q, theirCF, boxOf(e.char))
+                -- how much closer the claim has to put you two (keeping half a stud of the slack spare)
+                local need = gap - (TAG_SLACK - 0.5)
+                local within = need <= 0 or (need <= meMax + themMax and flat(q - p).Magnitude <= Settings.TagReach + meMax + themMax + 4)
+                if within then
+                    local dir = flat(q - p)
+                    dir = dir.Magnitude > 0.01 and dir.Unit or Vector3.zero
+                    local meGo = math.clamp(need, 0, meMax)
+                    local themGo = math.clamp(need - meGo, 0, themMax)
+                    local claimMe = p + dir * meGo
+                    local claimThem = q - dir * themGo
+                    -- both claims stay where a tag counts
+                    if Game.halfOf(claimMe.X) == my and Game.halfOf(claimThem.X) == my and not Game.inZone(my, claimThem) then
+                        Tags.at[e.char], Tags.last = now, now
+                        Tags.sent += 1
+                        Tags.pending[e.char] = { at = now, extra = meGo + themGo }
+                        pcall(action.FireServer, action, "Hit", e.char, nowS, claimMe, claimThem, checkAt)
+                        Tags.status = ("Sent a tag on %s (%.1f studs apart, claimed %.1f closer)"):format(e.char.Name, math.max(gap, 0), meGo + themGo)
+                        return
+                    end
+                end
             end
         end
     end
@@ -2325,9 +2440,16 @@ do
     toggle(G, "LeadLag", "Lead for lag", "Aims lunges and chases (and judges walk-ups) at where they really are, not where they're drawn")
     toggle(G, "SendTags", "Send tags myself",
         "Sends the tag with the server's own timing the moment you're within reach of where it checks them. Gets past \"too far\"; it's the game's tag call sent by the script")
-    slider(G, "TagReach", "Tag reach", 2.5, 7, 1, " studs", "How close to where the server checks them. The server allows about 4.8 walking (touch 2.8 + 2 slack); higher gets more rejected")
+    slider(G, "TagReach", "Tag reach", 2.5, 7, 1, " studs", "How close to where the server checks them before claim reach. The server allows its 2 stud slack between hitboxes")
+    slider(G, "ClaimMe", "Claim reach: you", 0, 11, 1, " studs",
+        "Claims you're up to this much closer than you are (the server accepts your position up to 14 studs off)")
+    slider(G, "ClaimThem", "Claim reach: them", 0, 6, 1, " studs",
+        "Claims they're up to this much closer (the server accepts theirs up to 9 off where it had them)")
+    toggle(G, "ClaimLearn", "Learn what works",
+        "Backs off the claim reach after a \"too far\" and creeps it back up after catches, so it settles where this server accepts")
     status(G, function()
-        return Tags.status .. (Tags.sent > 0 and ("\nSent " .. Tags.sent) or "")
+        local sc = Settings.ClaimLearn and ("\nClaim reach at %d%%"):format(math.floor(Tags.scale * 100 + 0.5)) or ""
+        return Tags.status .. (Tags.sent > 0 and ("\nSent %d, caught %d, too far %d"):format(Tags.sent, Tags.caught, Tags.rejected) or "") .. sc
     end)
     status(H, function()
         return ("Dodge: %s\nLunge: %s\nEquipped: %s (your half), %s (their half)%s"):format(Dodge.status, Assist.lungeStatus,
