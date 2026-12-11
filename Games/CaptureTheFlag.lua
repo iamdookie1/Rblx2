@@ -111,6 +111,12 @@ local HL = Shared and Shared.HalfLength or 180
 local HW = Shared and Shared.HalfWidth or 75
 local ZONE_IN = Shared and Shared.ZoneInner or 166
 local SPRINT = Config and Config.Move.SprintSpeed or 32
+-- their zone keeps you safe for ZoneTime seconds (the StripMeter fills), the game's bots leave BotLeaveBefore early
+local ZONE_TIME, ZONE_LEAVE = 10, 0.8
+pcall(function()
+    ZONE_TIME = Config.Flags.ZoneTime or ZONE_TIME
+    ZONE_LEAVE = Config.Flags.BotLeaveBefore or ZONE_LEAVE
+end)
 local function clientModule(name)
     local ps = LocalPlayer:FindFirstChild("PlayerScripts")
     local cl = ps and ps:FindFirstChild("CTF_Client")
@@ -596,7 +602,8 @@ function Plan.field()
     local threats = Plan.threats()
     local sx, sz, add, mul = {}, {}, {}, {}
     for k, e in threats do
-        sx[k], sz[k], add[k], mul[k] = e.pos.X, e.pos.Z, 0.15 + e.stumble, e.lungeMul
+        local at = (Settings.LeadLag and e.real or e.pos) + flat(e.vel or Vector3.zero) * 0.15
+        sx[k], sz[k], add[k], mul[k] = at.X, at.Z, 0.15 + e.stumble, e.lungeMul
     end
     local sign = Game.sign(enemy or "Red")
     local n = #threats
@@ -752,12 +759,7 @@ function Plan.run(fromPos)
     end
     local carrying = LocalPlayer.Character and LocalPlayer.Character:GetAttribute("Carrying")
     if carrying then
-        local cost, time, parent, last = Plan.search(start, 0, speed, home)
-        if not last then
-            return nil
-        end
-        local back = trace(parent, last)
-        return { back = back, cost = cost[last], time = time[last], late = (Plan.lateness(back, 0, speed)) }
+        return Plan.home(fromPos)
     end
     local flags = Game.flags()
     if #flags == 0 then
@@ -767,19 +769,35 @@ function Plan.run(fromPos)
     table.sort(flags, function(a, b)
         return cost[cellOf(a.pos)] < cost[cellOf(b.pos)]
     end)
-    local best
+    local best, kept
+    local try = {}
     for k = 1, math.min(3, #flags) do
-        local f = flags[k]
+        try[#try + 1] = flags[k]
+    end
+    for k = 4, #flags do
+        if flags[k].model == Plan.keep then
+            try[#try + 1] = flags[k]
+        end
+    end
+    for _, f in try do
         local fi = cellOf(f.pos)
-        if cost[fi] < math.huge and (not best or cost[fi] < best.cost) then
+        if cost[fi] < math.huge and (not best or cost[fi] < best.cost or f.model == Plan.keep) then
             local c2, t2, p2, last = Plan.search(fi, time[fi] + 0.2, speed, home)
             if last then
                 local total = cost[fi] + c2[last]
+                local r = { flag = f, cost = total, time = t2[last], there = trace(parent, fi, f.pos), back = trace(p2, last), tThere = time[fi] }
+                if f.model == Plan.keep then
+                    kept = r
+                end
                 if not best or total < best.cost then
-                    best = { flag = f, cost = total, time = t2[last], there = trace(parent, fi, f.pos), back = trace(p2, last), tThere = time[fi] }
+                    best = r
                 end
             end
         end
+    end
+    -- stick with the flag you're already going for unless another is clearly better (no zig-zagging between two)
+    if kept and best and kept ~= best and kept.cost <= best.cost * 1.2 + 0.4 then
+        best = kept
     end
     if best then
         local l1, t1 = Plan.lateness(best.there, 0, speed)
@@ -787,6 +805,24 @@ function Plan.run(fromPos)
         best.late = math.max(l1, l2)
     end
     return best
+end
+-- The safest way back over the middle line from where you are.
+function Plan.home(fromPos)
+    local my = Game.myTeam()
+    if not my then
+        return nil
+    end
+    Plan.field()
+    local speed = runSpeed()
+    local homeSide = Game.sign(my)
+    local cost, time, parent, last = Plan.search(cellOf(fromPos), 0, speed, function(i)
+        return CX[i] * homeSide > 2
+    end)
+    if not last then
+        return nil
+    end
+    local back = trace(parent, last)
+    return { back = back, cost = cost[last], time = time[last], late = (Plan.lateness(back, 0, speed)) }
 end
 -- The safest way to a spot (a frozen teammate) and how long and risky it is.
 function Plan.to(fromPos, goalPos)
@@ -826,6 +862,7 @@ function Steer.hook()
         plr:Move(v, rel)
     end
     controls.moveFunction = function(plr, v, rel)
+        Steer.raw, Steer.rel = v, rel
         if Steer.dir and alive() then
             return Steer.orig(plr, Steer.dir, false)
         end
@@ -842,6 +879,37 @@ end
 -- positions, so a dash lands this frame, not the next. Without the PlayerModule hook, the direction goes to
 -- the humanoid here too.
 Steer.base = nil
+-- Where YOU are pushing your stick / keys, in the world (even while a helper is steering for you).
+function Steer.wish()
+    local v = Steer.raw
+    if typeof(v) ~= "Vector3" then
+        local _, _, hum = Game.char()
+        local md = hum and hum.MoveDirection
+        if typeof(md) == "Vector3" and not Steer.dir then
+            local m = flat(md)
+            return m.Magnitude > 0.1 and m.Unit or nil
+        end
+        return nil
+    end
+    if V3(v.X, 0, v.Z).Magnitude < 0.1 then
+        return nil
+    end
+    if Steer.rel ~= false then
+        local cf = Workspace.CurrentCamera and Workspace.CurrentCamera.CFrame
+        if not cf then
+            return nil
+        end
+        local look = flat(cf.LookVector)
+        if look.Magnitude < 0.01 then
+            look = flat(cf.UpVector)
+        end
+        look = look.Unit
+        local right = V3(-look.Z, 0, look.X)
+        local w = right * v.X - look * v.Z
+        return w.Magnitude > 0.01 and w.Unit or nil
+    end
+    return flat(v).Unit
+end
 RunService:BindToRenderStep("__ctf_steer", Enum.RenderPriority.Input.Value, function()
     if not alive() or not Steer.react then
         return
@@ -999,8 +1067,24 @@ function Bot.decide(root, now)
     if carrying then
         local r = Plan.run(root.Position)
         Plan.route = r
+        -- In their zone you can't be caught, but only for so long (the game's zone timer, StripMeter): with every
+        -- way out covered, wait on the zone's edge opposite the best lane, and go once it opens or time's short.
+        if r and r.late > 0.5 and Game.inZone(enemy, root.Position) then
+            local meter = tonumber(LocalPlayer.Character:GetAttribute("StripMeter")) or 0
+            local left = (1 - meter) * ZONE_TIME
+            Bot.holdSince = Bot.holdSince or now
+            if left > ZONE_LEAVE + 1.2 and now - Bot.holdSince < 8 then
+                local lane = r.back and r.back[math.min(#r.back, 3)] or root.Position
+                local spot = V3(Game.sign(enemy) * (ZONE_IN + 3), 0, math.clamp(lane.Z, -HW + 4, HW - 4))
+                return { kind = "wait", spot = spot, label = ("Holding the flag in their zone for an opening (%.1f s left)"):format(left) }
+            end
+        end
+        if not Game.inZone(enemy, root.Position) then
+            Bot.holdSince = nil
+        end
         return { kind = "home", path = r and r.back, label = "Bringing a flag home" }
     end
+    Bot.holdSince = nil
     if mode ~= "Attack" then
         local e, t = chaseTarget(root, my)
         if e and (mode == "Defend" or e.carrying or t < 2.2) then
@@ -1015,20 +1099,31 @@ function Bot.decide(root, now)
         end
         local r = Plan.run(root.Position)
         Plan.route = r
+        Plan.keep = r and r.flag and r.flag.model or nil
         if r then
-            -- every way is covered right now: wait at the line opposite the best lane for a few seconds (they
-            -- move, chase someone else, get frozen), then go anyway and let the dodge handle it
             local onMine = Game.halfOf(root.Position.X) == my
-            if r.late > 1 and onMine and Bot.waitSince and now - Bot.waitSince < 2.5 then
-                local lane = r.there and r.there[math.min(#r.there, 8)] or root.Position
-                return { kind = "wait", spot = V3(Game.sign(my) * 6, 0, lane.Z), label = "Waiting at the line for an opening" }
-            end
-            if r.late > 1 and onMine and not Bot.waitSince then
-                Bot.waitSince = now
-                return Bot.decide(root, now)
-            end
-            if r.late <= 1 or not onMine then
+            -- every way is covered: wait at the line opposite the best lane (they move, chase someone else, get
+            -- frozen). The longer it's been, the more risk it takes, but never a run that's caught for sure.
+            if onMine then
+                Bot.waitSince = Bot.waitSince or now
+                local waited = now - Bot.waitSince
+                -- (someone camping their flags forever: after 20 s it goes anyway, on the dodge)
+                local okLate = waited < 5 and 0.6 or waited < 12 and 1.2 or waited < 20 and 2 or math.huge
+                if r.late > okLate then
+                    local lane = r.there and r.there[math.min(#r.there, 8)] or root.Position
+                    return { kind = "wait", spot = V3(Game.sign(my) * 6, 0, lane.Z),
+                        label = ("Waiting at the line for an opening (%.0f s)"):format(waited) }
+                end
+            else
                 Bot.waitSince = nil
+                -- on their half without a flag and the way on got shut: back off if home is clearly safer
+                if r.late > 1.5 and not Game.inZone(enemy, root.Position) then
+                    local h = Plan.home(root.Position)
+                    if h and h.late < r.late - 1 then
+                        Plan.route = { back = h.back }
+                        return { kind = "back", path = h.back, label = "Backing off: the way to the flags closed" }
+                    end
+                end
             end
             return { kind = "run", path = r.there, label = ("Going for a flag (%.1f s there and back)"):format(r.time) }
         end
@@ -1248,6 +1343,11 @@ function Dodge.goal(root, my, enemy)
     if Bot.active and Bot.aimDir then
         return Bot.aimDir
     end
+    -- where you're pushing: that's where you want to go, whatever the last dodge did to your velocity
+    local wish = Steer.wish()
+    if wish then
+        return wish
+    end
     local c = LocalPlayer.Character
     if c and c:GetAttribute("Carrying") then
         return V3(Game.sign(my), 0, 0)
@@ -1305,7 +1405,7 @@ end
 -- Scored on what a dodge can beat: their run and lunge while they're still going the way they were (until
 -- the dash is over and a bit after), plus how far clear of them you end up, minus ending in their lane.
 local TAN_CONE = math.tan(math.rad(Lunge.angle))
-function Dodge.score(E, p, threats, dist, dur, goal, enemy, wall)
+function Dodge.score(E, p, threats, dist, dur, goal, enemy, wall, carrying)
         local after = goal
         local tanCone = TAN_CONE
         local room = 30
@@ -1367,16 +1467,22 @@ function Dodge.score(E, p, threats, dist, dur, goal, enemy, wall)
                 end
             end
         end
-        if Game.halfOf(endQ.X) ~= enemy or Game.inZone(enemy, endQ) then
-            score += 6
+        -- Ending safe: their zone is safe AND where the flags are; your half is safe but only where you want to be
+        -- with a flag. Going for a flag, a dodge that throws you back home is a run wasted.
+        if Game.inZone(enemy, endQ) then
+            score += carrying and 3 or 7
+        elseif Game.halfOf(endQ.X) ~= enemy then
+            score += carrying and 7 or 1
         end
         if goal then
-            score += 2 * E:Dot(goal)
+            score += 5 * E:Dot(goal)
         end
         return score
 end
 -- Every 10 degrees, then every 5 around the best three: 72 directions' worth for about half the work.
 function Dodge.escape(p, threats, dist, dur, goal, enemy)
+    local me = LocalPlayer.Character
+    local carrying = me and me:GetAttribute("Carrying") == true
     local near = {}
     for _, th in threats do
         local at = th.pos or (th.slide and th.slide(0))
@@ -1391,7 +1497,7 @@ function Dodge.escape(p, threats, dist, dur, goal, enemy)
     for k = 0, 35 do
         local deg = k * 10
         local E = dirAt(deg)
-        scored[#scored + 1] = { deg, Dodge.score(E, p, near, dist, dur, goal, enemy, walls(E)) }
+        scored[#scored + 1] = { deg, Dodge.score(E, p, near, dist, dur, goal, enemy, walls(E), carrying) }
     end
     table.sort(scored, function(a, b)
         return a[2] > b[2]
@@ -1401,7 +1507,7 @@ function Dodge.escape(p, threats, dist, dur, goal, enemy)
         for _, off in { -5, 5 } do
             local deg = scored[i][1] + off
             local E = dirAt(deg)
-            local sc = Dodge.score(E, p, near, dist, dur, goal, enemy, walls(E))
+            local sc = Dodge.score(E, p, near, dist, dur, goal, enemy, walls(E), carrying)
             if sc > bestScore then
                 bestDeg, bestScore = deg, sc
             end
@@ -1559,9 +1665,14 @@ function Dodge.check(root, why)
         -- nothing ready: get away by running
         Dodge.status = ("Juked %s (%s)"):format(cause, name ~= "" and name .. " not ready" or "no dodge equipped")
     end
-    if Settings.DodgeSteer or Bot.active then
+    -- Taking your stick: the bot always. While you play, only for a lunge really coming or to carry the dash
+    -- you just did, briefly. A guess that someone might lunge doesn't take it.
+    if Bot.active then
         Dodge.steerDir = E
         Dodge.steerUntil = now + (fired and 0.4 or 0.3)
+    elseif Settings.DodgeSteer and (fired or lunging) then
+        Dodge.steerDir = E
+        Dodge.steerUntil = now + (fired and 0.2 or 0.25)
     end
 end
 People.onSlide = function()
@@ -1810,7 +1921,13 @@ function Assist.steer(root, my, enemy)
         end
     end
     if best and bestD > 1 then
-        return flat(best - p).Unit
+        local to = flat(best - p).Unit
+        -- only when you're already heading that way (or not pushing at all): never yanks you off your line
+        local wish = Steer.wish()
+        if wish and wish:Dot(to) < 0.5 then
+            return nil
+        end
+        return to
     end
     return nil
 end
