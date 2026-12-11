@@ -374,12 +374,48 @@ function Lag.sync()
     end
     return Lag.mod or nil
 end
+-- Lag abusers: someone whose game goes quiet (no position for over Sync.Stale, 0.3 s) isn't drawn by the Sync
+-- any more, and the game's tags on them go out with no render time. The server still judges them by what it
+-- last heard from them, or, quiet past Hitbox.ServerFallback (0.4 s), by their body's own position. So they're
+-- still checked here, by whichever of the two the server is using (e.quiet, e.guess); a "too far" on one swaps
+-- to the other for that person (Lag.swap).
+local FALLBACK = 0.4
+pcall(function()
+    FALLBACK = Config.Hitbox.ServerFallback or FALLBACK
+end)
+Lag.swap = {}
 function Lag.fill(e, nowS)
     local sync = Lag.sync()
     local d = sync and type(sync.data) == "table" and sync.data[e.char]
-    if not (d and d.drawing and d.rt and type(d.s) == "table" and #d.s > 0 and sync.at) then
+    if not (d and type(d.s) == "table" and #d.s > 0 and sync.at) then
         return
     end
+    local lastS = d.s[#d.s]
+    local quiet = type(lastS) == "table" and type(lastS.t) == "number" and math.max(0, nowS - lastS.t) or 0
+    if not (d.drawing and d.rt) then
+        -- quiet: not drawn by the Sync, so the part shows their body where Roblox last had it
+        e.stale, e.quiet = true, quiet
+        e.delay = quiet
+        local checkAt = nowS - Lag.rewind + 0.02
+        local useBody = quiet > FALLBACK + 0.05
+        if Lag.swap[e.char] then
+            useBody = not useBody
+        end
+        if useBody then
+            e.checked, e.checkAt, e.guess = e.pos, checkAt, "body"
+        else
+            local ok, q = pcall(sync.at, d.s, checkAt)
+            if ok and typeof(q) == "Vector3" then
+                e.checked, e.checkAt, e.guess = q, checkAt, "heard"
+            else
+                e.checked, e.checkAt, e.guess = e.pos, checkAt, "body"
+            end
+        end
+        e.real = e.checked
+        e.behind = flat(e.checked - e.pos).Magnitude
+        return
+    end
+    e.quiet = quiet
     e.delay = math.max(0, nowS - d.rt)
     e.rt = d.rt
     local ok1, real = pcall(sync.at, d.s, nowS)
@@ -1844,6 +1880,11 @@ function Tags.listen()
         if pend and os.clock() - pend.at < 0.8 then
             Tags.pending[who] = nil
             Tags.rejected += 1
+            if pend.guess then
+                Lag.swap[who] = not Lag.swap[who]
+                Tags.status = ("Too far on quiet %s by %s: trying the other next"):format(who.Name, pend.guess == "body" and "their body" or "last heard")
+                return
+            end
             if pend.extra > 0.5 and Settings.ClaimLearn then
                 Tags.scale = math.max(0, Tags.scale - 0.15)
             end
@@ -1895,12 +1936,22 @@ function Tags.step(root, my)
             -- worked out fresh, with room inside the server's window for the trip there
             local sync = Lag.sync()
             local d = sync and sync.data[e.char]
-            local checkAt = d and d.rt and math.max(d.rt, nowS - Lag.rewind + 0.08) or e.checkAt
-            local okQ, q = pcall(sync.at, d and d.s, checkAt)
-            if not (okQ and typeof(q) == "Vector3") then
-                q, checkAt = e.checked, e.checkAt
+            local q, checkAt, sendAt
+            if e.stale then
+                -- quiet: what the server last heard (with its time) or their body (no time, like the game's own)
+                q, checkAt = e.checked, nowS - Lag.rewind + 0.08
+                sendAt = e.guess ~= "body" and checkAt or nil
+            else
+                checkAt = d and d.rt and math.max(d.rt, nowS - Lag.rewind + 0.08) or e.checkAt
+                local okQ
+                okQ, q = pcall(sync.at, d and d.s, checkAt)
+                if not (okQ and typeof(q) == "Vector3") then
+                    q, checkAt = e.checked, e.checkAt
+                end
+                sendAt = checkAt
             end
-            if Game.halfOf(q.X) == my and not Game.inZone(my, q) and Game.halfOf(e.pos.X) == my
+            -- the server judges where it has them, not where they're drawn, so only that has to be on your half
+            if Game.halfOf(q.X) == my and not Game.inZone(my, q) and (e.stale or Game.halfOf(e.pos.X) == my or e.behind > 3)
                 and now - (Tags.at[e.char] or -99) > 0.3 then
                 local theirCF = e.root.CFrame
                 local gap = Tags.gap(p, root.CFrame, myBox, q, theirCF, boxOf(e.char))
@@ -1918,9 +1969,10 @@ function Tags.step(root, my)
                     if Game.halfOf(claimMe.X) == my and Game.halfOf(claimThem.X) == my and not Game.inZone(my, claimThem) then
                         Tags.at[e.char], Tags.last = now, now
                         Tags.sent += 1
-                        Tags.pending[e.char] = { at = now, extra = meGo + themGo }
-                        pcall(action.FireServer, action, "Hit", e.char, nowS, claimMe, claimThem, checkAt)
-                        Tags.status = ("Sent a tag on %s (%.1f studs apart, claimed %.1f closer)"):format(e.char.Name, math.max(gap, 0), meGo + themGo)
+                        Tags.pending[e.char] = { at = now, extra = meGo + themGo, guess = e.stale and e.guess or nil }
+                        pcall(action.FireServer, action, "Hit", e.char, nowS, claimMe, claimThem, sendAt)
+                        Tags.status = ("Sent a tag on %s (%.1f studs apart, claimed %.1f closer%s)"):format(e.char.Name, math.max(gap, 0), meGo + themGo,
+                            e.stale and (", quiet %.1fs, by %s"):format(e.quiet or 0, e.guess == "body" and "their body" or "last heard") or "")
                         return
                     end
                 end
@@ -2141,7 +2193,9 @@ function Esp.step()
                 end
                 -- how late they're drawn: green fine, orange near the server's 0.25 s limit, red past it (tags
                 -- on them by touch get "too far"), with how far off they're drawn from where the server checks
-                if Settings.ShowLag and e.checkAt then
+                if Settings.ShowLag and e.stale then
+                    bits[#bits + 1] = ('<font color="#ff40c0">QUIET %.1fs%s</font>'):format(e.quiet or 0, e.behind >= 1 and (" %.0f studs off"):format(e.behind) or "")
+                elseif Settings.ShowLag and e.checkAt then
                     local col = e.delay > Lag.rewind and "ff5040" or e.delay > Lag.rewind * 0.8 and "ffb030" or "70e090"
                     local off = e.behind >= 1 and (" %.0f studs off"):format(e.behind) or ""
                     bits[#bits + 1] = ('<font color="#%s">%.2fs late%s</font>'):format(col, e.delay, off)
