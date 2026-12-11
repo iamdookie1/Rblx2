@@ -384,6 +384,45 @@ function Lag.sync()
     end
     return Lag.mod or nil
 end
+-- A lunge straight from the lunger's own reports (the Sync stream: flag SLIDE with its start t0 in server time,
+-- direction dirYaw, distance scale and time scale): it arrives before the SlideUntil attribute, and it's the
+-- exact line, not a guess from their velocity. at(T): where the slide is at server time T.
+local SyncShared
+pcall(function()
+    SyncShared = require(CTF:WaitForChild("CTF_Sync", 5))
+end)
+function Lag.lungeOf(c, nowS)
+    local sync = Lag.sync()
+    local d = sync and type(sync.data) == "table" and sync.data[c]
+    local s = d and type(d.s) == "table" and d.s[#d.s]
+    if not (type(s) == "table" and type(s.flags) == "number" and s.flags % 2 == 1 and s.t0 and s.dirYaw and s.pos) then
+        return nil
+    end
+    local tscale, scale = s.tscale or 1, s.scale or 1
+    local len = Lunge.burst * tscale
+    local endT = s.t0 + len
+    if nowS >= endT + 0.05 then
+        return nil
+    end
+    local dir = V3(-math.sin(s.dirYaw), 0, -math.cos(s.dirYaw))
+    local function dist(T)
+        local el = math.clamp(T - s.t0, 0, len)
+        if SyncShared and SyncShared.slideDist then
+            local ok, r = pcall(SyncShared.slideDist, el, scale, tscale)
+            if ok and type(r) == "number" then
+                return r
+            end
+        end
+        return Lunge.distAt(el / tscale) * scale
+    end
+    local base = dist(s.t)
+    return {
+        dir = dir, endT = endT, t0 = s.t0,
+        at = function(T)
+            return s.pos + dir * (dist(T) - base)
+        end,
+    }
+end
 -- Lag abusers: someone whose game goes quiet (no position for over Sync.Stale, 0.3 s) isn't drawn by the Sync
 -- any more, and the game's tags on them go out with no render time. The server still judges them by what it
 -- last heard from them, or, quiet past Hitbox.ServerFallback (0.4 s), by their body's own position. So they're
@@ -535,6 +574,22 @@ table.insert(Cleanups, function()
     end
 end)
 
+-- Your flags standing in your zone (what attackers go for).
+function Game.myFlags()
+    local my = Game.myTeam()
+    local out = {}
+    local yard = LocalPlayer:GetAttribute("Tutorial") ~= nil and Workspace:FindFirstChild("CTF_YardFlags") or Workspace:FindFirstChild("CTF_Flags")
+    for _, f in yard and yard:GetChildren() or {} do
+        local pp = f:IsA("Model") and f.PrimaryPart
+        if pp and pp.Anchored and f:GetAttribute("Zone") == my then
+            local ok, piv = pcall(f.GetPivot, f)
+            if ok then
+                out[#out + 1] = { model = f, pos = piv.Position }
+            end
+        end
+    end
+    return out
+end
 -- Flags you can take: standing (anchored) in the enemy zone. Yours that they took stand there too.
 function Game.flags()
     local enemy = Game.enemyTeam()
@@ -1132,15 +1187,64 @@ function Bot.decide(root, now)
             return { kind = "run", path = r.there, label = ("Going for a flag (%.1f s there and back)"):format(r.time) }
         end
     end
-    -- guard: between your zone and the closest enemy
-    local close
+    -- Guard: on the way from the most dangerous attacker (a carrier first, then whoever is closest to your
+    -- zone) to the flags they'd go for, a lunge's length in front of them, never over the line.
+    local sign = Game.sign(my)
+    local danger, dScore
     for _, e in People.list do
-        if not e.ally and e.team and not e.frozen and (not close or math.abs(e.pos.X) < math.abs(close.pos.X)) then
-            close = e
+        if not e.ally and e.team and not e.frozen then
+            local depth = e.pos.X * sign -- how far into your half (negative: still on theirs)
+            local sc = depth + (e.carrying and 200 or 0)
+            if not dScore or sc > dScore then
+                danger, dScore = e, sc
+            end
         end
     end
-    local z = close and math.clamp(close.pos.Z, -HW + 5, HW - 5) or 0
-    return { kind = "wait", spot = V3(Game.sign(my) * (HL * 0.45), 0, z), label = "Guarding your half" }
+    if not danger then
+        return { kind = "wait", spot = V3(sign * (HL * 0.45), 0, 0), label = "Guarding your half" }
+    end
+    local goal
+    if danger.carrying then
+        -- a carrier runs for their half: get between them and the middle line
+        goal = V3(0, 0, danger.pos.Z)
+    else
+        local bestD
+        for _, f in Game.myFlags() do
+            local d = flat(f.pos - danger.pos).Magnitude
+            if not bestD or d < bestD then
+                goal, bestD = f.pos, d
+            end
+        end
+        goal = goal or V3(sign * ZONE_IN, 0, danger.pos.Z)
+    end
+    local lane = flat(goal - danger.pos)
+    local L = lane.Magnitude
+    local spot = flat(danger.pos) + (L > 0.1 and lane.Unit or V3(sign, 0, 0)) * math.min(L * 0.5, Lunge.range + 4)
+    local x = math.clamp(spot.X * sign, 6, ZONE_IN - 3) * sign
+    spot = V3(x, 0, math.clamp(spot.Z, -HW + 4, HW - 4))
+    return { kind = "wait", spot = spot, label = "Guarding the lane of " .. danger.char.Name }
+end
+-- When running at speed S from here meets someone at d (from you) running v: the smallest t with |d + v t| = S t.
+function Bot.intercept(d, v, S)
+    local a = v:Dot(v) - S * S
+    local b = 2 * d:Dot(v)
+    local c = d:Dot(d)
+    if math.abs(a) < 1e-6 then
+        return b < 0 and -c / b or nil
+    end
+    local disc = b * b - 4 * a * c
+    if disc < 0 then
+        return nil
+    end
+    local sq = math.sqrt(disc)
+    local t1, t2 = (-b - sq) / (2 * a), (-b + sq) / (2 * a)
+    local t = math.huge
+    for _, x in { t1, t2 } do
+        if x > 0 and x < t then
+            t = x
+        end
+    end
+    return t < math.huge and t or nil
 end
 function Bot.step(dt)
     Bot.active = false
@@ -1194,9 +1298,13 @@ function Bot.step(dt)
         if Settings.LeadLag and live then
             from = live.checked
         end
-        local d = flat(from - pos).Magnitude
-        local lead = math.clamp(d / 45, 0, 0.6)
-        target = from + (People.last[e.char] and People.last[e.char].vel or Vector3.zero) * lead
+        -- head them off: the point where running flat out meets them on their way (an intercept, not a chase)
+        local v = People.last[e.char] and People.last[e.char].vel or Vector3.zero
+        if e.carrying and v.Magnitude > 4 then
+            v = (v.Unit * 0.75 + V3(Game.sign(e.team), 0, 0) * 0.25).Unit * v.Magnitude
+        end
+        local lead = Bot.intercept(flat(from - pos), flat(v), runSpeed()) or math.clamp(flat(from - pos).Magnitude / 45, 0, 0.6)
+        target = from + v * math.clamp(lead, 0, 1.5)
         -- they're safe in your zone: wait on its edge instead of running in after them
         local my = Game.myTeam()
         if Game.inZone(my, target, 1) and not e.char:GetAttribute("StripFull") then
@@ -1698,20 +1806,33 @@ function Dodge.check(root, why)
                 local left = (e.char:GetAttribute("SlideUntil") or 0) - nowS
                 -- a person's tag is judged on their screen with slack; a bot's by touch, right here
                 local catchR = e.isBot and 4.5 or 6.5
-                if left > 0 and left <= Lunge.burst + 0.3 then
-                    -- A lunge on its way, drawn ~lag behind: traced from here, further along than it looks.
-                    local dir = e.vel.Magnitude > 40 and e.vel.Unit or look
-                    local elapsed = math.max(0, Lunge.burst - left)
-                    local drawnAt = math.max(0, elapsed - lag)
-                    local base = Lunge.distAt(drawnAt) * mul
-                    local function slideAt(t)
-                        return ep + dir * (Lunge.distAt(drawnAt + t) * mul - base)
+                local L = Lag.lungeOf(e.char, nowS)
+                if L or (left > 0 and left <= Lunge.burst + 0.3) then
+                    local slideAt, span, from, reachLeft
+                    if L then
+                        -- their own report of the lunge: exact start, line and length, in server time
+                        slideAt = function(t)
+                            return L.at(nowS + t)
+                        end
+                        from = slideAt(0)
+                        span = math.clamp(L.endT - nowS + 0.05, 0, 0.6)
+                        reachLeft = flat(L.at(L.endT) - from).Magnitude + catchR + SPRINT * 0.3
+                    else
+                        -- A lunge on its way, drawn ~lag behind: traced from here, further along than it looks.
+                        local dir = e.vel.Magnitude > 40 and e.vel.Unit or look
+                        local elapsed = math.max(0, Lunge.burst - left)
+                        local drawnAt = math.max(0, elapsed - lag)
+                        local base = Lunge.distAt(drawnAt) * mul
+                        slideAt = function(t)
+                            return ep + dir * (Lunge.distAt(drawnAt + t) * mul - base)
+                        end
+                        from = ep
+                        span = math.min(left + (elapsed - drawnAt), 0.5)
+                        reachLeft = Lunge.distAt(Lunge.burst) * mul - base + catchR + SPRINT * 0.3
                     end
                     threats[#threats + 1] = { slide = slideAt }
-                    local span = math.min(left + (elapsed - drawnAt), 0.5)
                     -- only a slide that can still get to you: close enough for what's left of it
-                    local reachLeft = Lunge.distAt(Lunge.burst) * mul - base + catchR + SPRINT * 0.3
-                    if flat(ep - p).Magnitude > reachLeft + myVel.Magnitude * span then
+                    if flat(from - p).Magnitude > reachLeft + myVel.Magnitude * span then
                         span = -1
                     end
                     for t = 0, span, 0.03 do
@@ -1834,6 +1955,22 @@ function Dodge.check(root, why)
         Dodge.steerUntil = now + (fired and 0.2 or 0.25)
     end
 end
+-- every Sync batch (30 a second, the lunger's own report of a lunge in it): checked as it lands
+task.spawn(function()
+    local remotes = CTF:WaitForChild("Remotes", 30)
+    local out = remotes and remotes:WaitForChild("SyncOut", 30)
+    if out and alive() then
+        connect(out.OnClientEvent, function()
+            -- after the game's own handler has put the new samples in
+            task.defer(function()
+                local _, root = Game.char()
+                if root and alive() then
+                    pcall(Dodge.check, root, "sync")
+                end
+            end)
+        end)
+    end
+end)
 People.onSlide = function()
     local _, root = Game.char()
     if root then
@@ -1854,6 +1991,176 @@ local Assist = { lungeAt = 0 }
 Assist.lungeStatus = "Watching"
 -- moves that make your catch box bigger (Huge: 2x size; Arms Out: 2.6x wide): fired as they come close
 local GROW_BOX = { grow = 2, armsout = 3 }
+local BOT_DODGE = { front = 0.5, side = 0.2, behind = 0 }
+pcall(function()
+    BOT_DODGE.front = Config.Bots.DodgeChanceFront or Config.Bots.DodgeChance or BOT_DODGE.front
+    BOT_DODGE.side = Config.Bots.DodgeChanceSide or BOT_DODGE.side
+    BOT_DODGE.behind = Config.Bots.DodgeChanceBehind or BOT_DODGE.behind
+end)
+-- How sure a catch is: their ways out once they see you go, each played forward against your move. Returns the
+-- share covered (0..1) and the aim covering the most. at(s): their path if they keep going; run: their run;
+-- reach(s): how far your move has taken you along the aim at s; box: touch distance.
+Assist.coverCache = setmetatable({}, { __mode = "k" })
+function Assist.cover(e, at, run, p, aim, reach, horizon, box, still, now)
+    -- worked out at most ~12 times a second per person (it's the heaviest thing here)
+    local cached = Assist.coverCache[e.char]
+    -- their dodge just went: what was covered changes at once
+    if cached and cached.dodgeAt ~= e.dodgeAt then
+        cached = nil
+    end
+    if cached and now - cached.at < 0.08 and (cached.p - p).Magnitude < 1.5 then
+        return cached.c, cached.aim
+    end
+    -- two fresh ones a frame at most: the rest wait a frame or two (no spikes with a crowd)
+    if cached and now - cached.at < 0.3 and (Assist.coverBudget or 0) <= 0 then
+        return cached.c, cached.aim
+    end
+    Assist.coverBudget = (Assist.coverBudget or 0) - 1
+    local c, A = Assist.coverNow(e, at, run, p, aim, reach, horizon, box, still, now)
+    Assist.coverCache[e.char] = { at = now, p = p, c = c, aim = A, dodgeAt = e.dodgeAt }
+    return c, A
+end
+function Assist.coverNow(e, at, run, p, aim, reach, horizon, box, still, now)
+    local spd = run.Magnitude
+    local fwd = spd > 2 and run.Unit or (e.look.Magnitude > 0.01 and e.look.Unit or V3(1, 0, 0))
+    local away = flat(e.pos - p)
+    away = away.Magnitude > 0.01 and away.Unit or fwd
+    -- what they dodge with (their Enemy slot: they're on your half) and whether it's back yet
+    local theirs = e.char:GetAttribute("Enemy") or "backdash"
+    local spec = Moves.spec(theirs, math.max(spd, 16))
+    local cd = 1.6
+    if Loadout and Loadout.cooldown then
+        local ok, r = pcall(Loadout.cooldown, theirs)
+        cd = ok and type(r) == "number" and r or cd
+    end
+    local ready = spec.kind ~= "util" and now - (e.dodgeAt or -99) >= cd
+    -- how soon they react to your move: the game's bots 0.25-0.4 s; a person (or a script) sooner
+    local r = e.isBot and 0.28 or 0.16
+    local opts = {}
+    local function add(dir, w, sp, kind)
+        opts[#opts + 1] = { dir = dir, w = w, spec = sp, kind = kind }
+    end
+    add(nil, 1, nil, "keep")
+    add(nil, 0.25, nil, "stop")
+    add(-fwd, 0.25, nil, "turn")
+    if ready then
+        local total = 1.6
+        if e.isBot then
+            -- the game's bots only dodge some of the time: from the front, the side, behind (Config.Bots)
+            local B = BOT_DODGE
+            local facing = fwd:Dot(-away)
+            local chance = facing > 0.5 and B.front or facing > -0.5 and B.side or B.behind
+            total = 3 * chance
+        end
+        if spec.kind == "guard" then
+            add(nil, total, spec, "guard")
+        elseif spec.shape == "back" then
+            add(-fwd, total, spec, "dash")
+        elseif spec.shape == "side" then
+            local sd = V3(-fwd.Z, 0, fwd.X)
+            add(sd, total / 2, spec, "dash")
+            add(-sd, total / 2, spec, "dash")
+        else
+            -- aimable any way (a script picks the best): spread around "away from you"
+            for _, deg in { -100, -55, 0, 55, 100 } do
+                local a = math.rad(deg)
+                local sd = V3(-away.Z, 0, away.X)
+                add((away * math.cos(a) + sd * math.sin(a)).Unit, total / 5, spec, "dash")
+            end
+        end
+    end
+    local function pathOf(o, s)
+        if s <= r or o.kind == "keep" or o.kind == "guard" then
+            return at(s)
+        end
+        local base = at(r)
+        local u = s - r
+        if o.kind == "stop" then
+            return base
+        elseif o.kind == "turn" then
+            return base + o.dir * (SPRINT * 0.8 * math.max(0, u - 0.1))
+        end
+        local d = Moves.along(o.spec, u)
+        local tEnd = (o.spec.delay or 0) + o.spec.T
+        if u > tEnd then
+            d += SPRINT * 0.6 * (u - tEnd)
+        end
+        local q = base + o.dir * d
+        return V3(math.clamp(q.X, -HL, HL), q.Y, math.clamp(q.Z, -HW + 1, HW - 1))
+    end
+    local function caught(o, A)
+        for s = 0.04, horizon + 0.25, 0.04 do
+            local q = pathOf(o, s)
+            local b = box
+            if o.kind == "guard" and s > r then
+                if o.spec.safe and s <= r + o.spec.safe then
+                    b = -1
+                elseif o.spec.small and s <= r + o.spec.small then
+                    b = box - 0.8
+                end
+            elseif o.kind == "dash" and s > r and o.spec.small and s <= r + o.spec.small then
+                b = box - 0.8
+            end
+            if o.kind == "dash" and o.spec.safe and s > r and s <= r + o.spec.safe then
+                b = -1
+            end
+            local mine = still and p or (p + A * reach(s))
+            if b > 0 and flat(q - mine).Magnitude <= b then
+                return true
+            end
+        end
+        return false
+    end
+    local wsum = 0
+    for _, o in opts do
+        wsum += o.w
+    end
+    local bestC, bestA = -1, aim
+    local aims = { aim }
+    if not still then
+        local sd = V3(-aim.Z, 0, aim.X)
+        for _, deg in { -16, -8, 8, 16 } do
+            local a = math.rad(deg)
+            aims[#aims + 1] = (aim * math.cos(a) + sd * math.sin(a)).Unit
+        end
+        -- and right at where each way out would have them when your move gets there
+        for _, o in opts do
+            if o.kind ~= "keep" and #aims < 10 then
+                for s = 0.06, horizon + 0.2, 0.06 do
+                    local q = pathOf(o, s)
+                    local to = flat(q - p)
+                    if to.Magnitude - box <= reach(s) then
+                        if to.Magnitude > 0.5 then
+                            aims[#aims + 1] = to.Unit
+                        end
+                        break
+                    end
+                end
+            end
+        end
+    end
+    for _, A in aims do
+        local c, left = 0, wsum
+        for _, o in opts do
+            left -= o.w
+            if caught(o, A) then
+                c += o.w
+            end
+            -- can't beat the best any more
+            if (c + left) / wsum <= bestC + 0.01 then
+                break
+            end
+        end
+        c /= wsum
+        if c > bestC + 0.01 then
+            bestC, bestA = c, A
+            if c >= 0.999 then
+                break
+            end
+        end
+    end
+    return bestC, bestA
+end
 function Assist.lunge(root, my)
     local now = os.clock()
     if now - Assist.lungeAt < 0.25 or Game.halfOf(root.Position.X) ~= my then
@@ -1908,6 +2215,7 @@ function Assist.lunge(root, my)
     local lag = Lunge.lag()
     local nowS = Game.now()
     local best
+    Assist.coverBudget = 2
     for _, e in People.list do
         local er = e.root
         if not e.ally and e.team and not e.frozen and not e.locked and er.Parent then
@@ -1923,8 +2231,12 @@ function Assist.lunge(root, my)
                 local spd = ev.Magnitude
                 -- mid-slide / mid-dash: where and when (as you see them) it ends
                 local tEnd, endPos = 0, ep
+                local vy = er.AssemblyLinearVelocity.Y
                 if e.slideLeft > 0 and e.slideLeft < 1.2 then
                     tEnd = e.slideLeft + lag * 0.5
+                elseif vy > 6 then
+                    -- in the air (a Hurdle): nobody can catch them till they land, and they're open right then
+                    tEnd = math.min(1, 2 * vy / math.max(Workspace.Gravity, 1))
                 elseif spd > 40 then
                     tEnd = 0.18
                 end
@@ -1999,17 +2311,24 @@ function Assist.lunge(root, my)
                         ok = myVel.Unit:Dot(aim) >= limit
                     end
                     if ok then
-                        local their = spd > 4 and ev.Unit or e.look
-                        local seen = their.Magnitude > 0.01 and their:Dot(flat(p - ep).Unit) or 1
-                        local window = seen < -0.4 and horizon or seen < 0.5 and 0.5 or Settings.LungeCommit
-                        local dodgeUsed = now - (e.dodgeAt or -99) < 1.5
-                        local away = spd > 18 and ev:Dot(aim) > 18 and flat(ep - p).Magnitude > reach(horizon) * 0.55
-                        local worth = tEnd > 0 or meet <= window or dodgeUsed or (e.carrying and meet < 0.6) or away
-                        if worth then
-                            local score = meet - (e.carrying and 0.3 or 0)
+                        -- Mid-slide / in the air: they can't do anything till it ends, so it's a sure thing. Otherwise
+                        -- every way out they have (keep running, stop, turn back, their own dodge fired any way it
+                        -- goes, once they've seen you go) is played against your move, and the aim that covers the
+                        -- most of them is used; it goes when that's nearly all of them.
+                        local cover, bestAim = 1, aim
+                        if tEnd <= 0 then
+                            cover, bestAim = Assist.cover(e, at, run, p, aim, reach, horizon, box, still, now)
+                        end
+                        -- now or never: they're about to be safe (over the line, into your zone) or carry a flag
+                        local leaving = math.abs(spot.X) < 12 or Game.inZone(my, at(meet + 0.4), 2)
+                        local need = (e.carrying or leaving) and 0.5 or 0.7
+                        if cover >= need then
+                            local score = meet - (e.carrying and 0.3 or 0) - cover * 0.2
                             if not best or score < best.score then
-                                best = { score = score, aim = aim, who = e.char.Name, meet = meet, slid = tEnd > 0 }
+                                best = { score = score, aim = bestAim, who = e.char.Name, meet = meet, slid = tEnd > 0, cover = cover }
                             end
+                        elseif not best then
+                            Assist.lungeStatus = ("Waiting on %s: %d%% of their ways out covered"):format(e.char.Name, cover * 100)
                         end
                     end
                 end
@@ -2033,7 +2352,8 @@ function Assist.lunge(root, my)
     end
     if fired then
         Assist.lungeAt = now
-        Assist.lungeStatus = ("%s at %s (meets in %.2f s%s)"):format(name, best.who, best.meet, best.slid and ", end of their slide" or "")
+        Assist.lungeStatus = ("%s at %s (meets in %.2f s, %s)"):format(name, best.who, best.meet,
+            best.slid and "end of their slide" or ("%d%% of their ways out covered"):format((best.cover or 1) * 100))
     end
 end
 -- Your move on this half, aimed the way you're going (your stick / keys, else the camera): a backdash is fired
