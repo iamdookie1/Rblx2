@@ -250,6 +250,10 @@ function Game.inZone(team, p, pad)
     pad = pad or 0
     return x >= ZONE_IN - pad and x <= HL + pad and math.abs(p.Z) <= HW + pad
 end
+-- someone in your zone is safe, unless their zone time ran out (StripFull): then they can be caught there too
+function Game.safeIn(team, p, c)
+    return Game.inZone(team, p) and not (c and c:GetAttribute("StripFull"))
+end
 function Game.characters()
     if View and View.characters then
         local ok, list = pcall(View.characters)
@@ -1036,7 +1040,7 @@ end
 local function chaseTarget(root, my)
     local best, bestT
     for _, e in People.list do
-        if not e.ally and e.team and not e.frozen and Game.halfOf(e.pos.X) == my and not Game.inZone(my, e.pos) then
+        if not e.ally and e.team and not e.frozen and Game.halfOf(e.pos.X) == my and not Game.safeIn(my, e.pos, e.char) then
             local t = flat(e.pos - root.Position).Magnitude / SPRINT - (e.carrying and 3 or 0)
             if not bestT or t < bestT then
                 best, bestT = e, t
@@ -1195,7 +1199,7 @@ function Bot.step(dt)
         target = from + (People.last[e.char] and People.last[e.char].vel or Vector3.zero) * lead
         -- they're safe in your zone: wait on its edge instead of running in after them
         local my = Game.myTeam()
-        if Game.inZone(my, target, 1) then
+        if Game.inZone(my, target, 1) and not e.char:GetAttribute("StripFull") then
             target = V3(Game.sign(my) * (ZONE_IN - 3), 0, target.Z)
         end
     elseif g.path and #g.path > 0 then
@@ -1224,17 +1228,121 @@ pcall(function()
     Loadout = require(CTF:WaitForChild("CTF_Loadout", 5))
 end)
 local Moves = { used = {} }
--- how each move moves you: "back" goes opposite your run, "side" sideways, "zig" two diagonals forward,
--- "fwd" forward, "jump"/"still" don't move you (a hop over lunges, a smaller box)
-Moves.kind = {
-    backdash = "back", sidestep = "side", skidstop = "side", roll = "side", zigdash = "zig",
-    feint = "fwd", spin = "fwd", burst = "fwd", boost = "fwd", lunge = "fwd", tackle = "fwd", powerslide = "fwd",
-    shortslide = "fwd", slide = "fwd", highjump = "jump", shadowstep = "still",
-}
-Moves.dist = {
-    backdash = 25, sidestep = 12.5, skidstop = 11, roll = 18, zigdash = 17, feint = 10, spin = 12, burst = 14,
-    boost = 14, lunge = 14, tackle = 20, powerslide = 20, shortslide = 14, slide = 14,
-}
+-- An ability's settings, as the game has them (CTF_Loadout.item / Config.Loadout.Items).
+function Moves.item(name)
+    local it
+    if Loadout and Loadout.item then
+        local ok, r = pcall(Loadout.item, name)
+        it = ok and type(r) == "table" and r or nil
+    end
+    if not it then
+        pcall(function()
+            it = Config.Loadout.Items[name]
+        end)
+    end
+    return it or {}
+end
+local WALK = 16
+pcall(function()
+    WALK = Config.Move.WalkSpeed or WALK
+end)
+-- The backdash: the game's own dash speed curve over its time.
+local BACK_T, BACK_D = 0.425, 24
+pcall(function()
+    BACK_T = Config.Dash.BackDuration or BACK_T
+    if Shared and Shared.PackDashSpeed then
+        local acc, n = 0, 40
+        for i = 1, n do
+            acc += Shared.PackDashSpeed("Back", (i - 0.5) * BACK_T / n) * BACK_T / n
+        end
+        BACK_D = acc
+    else
+        BACK_D = (Config.Dash.BackSpeed or 60) * BACK_T * 0.95
+    end
+end)
+-- the catch slides: how far each goes compared to the plain one (doSlide(dist, time) in the game)
+pcall(function()
+    CATCH_MUL.lunge = Moves.item("lunge").Reach or CATCH_MUL.lunge
+    local tk = Moves.item("tackle")
+    CATCH_MUL.tackle = (tk.Reach or 1.3) * (tk.TimeMul or 1.15)
+    local ps = Moves.item("powerslide")
+    CATCH_MUL.powerslide = (ps.DistMul or 1.35) * (ps.TimeMul or 1.55) or CATCH_MUL.powerslide
+end)
+-- What a move does, read from the game's code and settings:
+--   kind  "dash" (moves you), "guard" (keeps you running, protects you), "util" (no use dodging or catching)
+--   shape how it's aimed: "back" (opposite your run), "side" (sideways off moveDir, to inputWish's side),
+--         "angled" (forward F + sideways S), "fwd" (along moveDir), "keep" (wherever you're running)
+--   D studs over T seconds after `delay` (stopped till then); `safe` s nobody can catch you (Body Feint, Hurdle),
+--   `small` s with the smaller box (BackdashBox 0.6), `big` a bigger box (a slide), `slow` s slowed after.
+function Moves.spec(name, speed)
+    local it = Moves.item(name)
+    speed = math.max(speed or SPRINT, 0)
+    if name == "backdash" then
+        return { kind = "dash", shape = "back", D = BACK_D, T = BACK_T, small = BACK_T }
+    elseif name == "sidestep" then
+        local T = it.Time or 0.22
+        return { kind = "dash", shape = "side", D = 25 * (it.DistFrac or 0.5), T = T, small = T + 0.05 }
+    elseif name == "skidstop" then
+        return { kind = "dash", shape = "side", D = it.Dist or 11, T = it.Time or 0.32, small = it.Small or 0.5 }
+    elseif name == "roll" then
+        local T = it.Time or 0.5
+        return { kind = "dash", shape = "side", D = it.Dist or 15, T = T, small = T, slow = it.Down or 0.35 }
+    elseif name == "spin" then
+        local T = it.Time or 0.4
+        return { kind = "dash", shape = "angled", F = math.max(speed, SPRINT) * (it.Fwd or 1) * T, S = it.Shift or 8, T = T, small = T }
+    elseif name == "feint" then
+        local T = it.Time or 0.45
+        return { kind = "dash", shape = "angled", F = math.max(speed, WALK) * T, S = it.Shift or 6, T = T, safe = T, slow = it.Off or 0.5 }
+    elseif name == "zigdash" then
+        local d, t, gap = it.Dist or 11, it.Time or 0.17, it.Gap or 0.05
+        local a1, a2 = math.rad(it.Angle or 45), math.rad(it.Angle2 or it.Angle or 45)
+        local T = 2 * t + gap
+        return { kind = "dash", shape = "angled", F = d * (math.cos(a1) + math.cos(a2)), S = d * (math.sin(a1) - math.sin(a2)),
+            T = T, small = it.Small and T or 0,
+            -- its first leg alone (to touch someone close): a1 off moveDir, d studs in t
+            first = { kind = "dash", shape = "angled", F = math.cos(a1), S = math.sin(a1), D = d, T = t } }
+    elseif name == "boost" then
+        local T = it.Time or 0.5
+        return { kind = "dash", shape = "fwd", D = SPRINT * (it.Mult or 2.8) * T, T = T }
+    elseif name == "burst" then
+        -- 1.75x fading to 1x over Ease (the game's quadOut): its first 0.6 s
+        local m, e, T = it.Mult or 1.75, it.Ease or 1.4, 0.6
+        local acc = 0
+        for i = 1, 12 do
+            local u = math.clamp((i - 0.5) * T / 12 / e, 0, 1)
+            acc += SPRINT * (m - (m - 1) * (1 - (1 - u) * (1 - u))) * T / 12
+        end
+        return { kind = "dash", shape = "fwd", D = acc, T = T }
+    elseif name == "stutter" then
+        -- stop dead, then explode along your stick (read after the stop: it's held for it)
+        local stop, T = it.Stop or 0.22, it.Time or 0.45
+        return { kind = "dash", shape = "fwd", D = SPRINT * (it.Mult or 2.2) * T, T = T, delay = stop, hold = stop + 0.1 }
+    elseif name == "highjump" then
+        local air = it.Air or 0.45
+        return { kind = "guard", shape = "keep", D = speed * air, T = air, safe = air }
+    elseif name == "shadowstep" then
+        local T = it.Time or 1.5
+        return { kind = "guard", shape = "keep", D = speed * 0.4, T = 0.4, small = T }
+    elseif CATCH_MUL[name] then
+        -- a slide along your run: on their half it never catches and makes your box bigger
+        local w = name == "powerslide" and (it.Windup or 0.3) or name == "lunge" and 0 or (it.Windup or 0)
+        local tm = name == "lunge" and (it.Reach or 0.5) or (it.TimeMul or 1)
+        return { kind = "dash", shape = "fwd", D = Lunge.dist * CATCH_MUL[name], T = Lunge.burst * tm, delay = w, big = true }
+    end
+    return { kind = "util", shape = "keep", D = 0, T = 0 }
+end
+-- where a move has taken you t s after it starts, along the way it's aimed (as a distance)
+function Moves.along(spec, t)
+    local d = spec.delay or 0
+    if t <= d or spec.T <= 0 then
+        return 0
+    end
+    local D = spec.D or math.sqrt((spec.F or 0) ^ 2 + (spec.S or 0) ^ 2)
+    return D * math.min(1, (t - d) / spec.T)
+end
+function Moves.dist(spec)
+    return spec.D or math.sqrt((spec.F or 0) ^ 2 + (spec.S or 0) ^ 2)
+end
 function Moves.equipped(slot)
     local c = LocalPlayer.Character
     local v = c and c:GetAttribute(slot)
@@ -1244,15 +1352,12 @@ function Moves.equipped(slot)
             v = Config.Loadout.Defaults[slot] or v
         end)
     end
-    -- the plain lunge doesn't fit their half: the game backdashes instead
-    if slot == "Enemy" and v == "slide" then
-        v = "backdash"
-    end
+    -- (a slide in the Enemy slot really is a slide there: useSlot runs doSlide for it)
     return v
 end
 function Moves.ready(name, slot)
     local ctx = Game.ctx
-    if not ctx or name == "" then
+    if not ctx or name == "" or name == nil then
         return false
     end
     local now = os.clock()
@@ -1266,7 +1371,7 @@ function Moves.ready(name, slot)
     end
     if name == "backdash" then
         return (cd.Dash or 0) <= 0
-    elseif name == "slide" and slot == "Own" then
+    elseif name == "slide" then
         return (cd.Catch or 0) <= 0
     end
     local need = 2
@@ -1274,11 +1379,16 @@ function Moves.ready(name, slot)
         local ok, r = pcall(Loadout.cooldown, name)
         need = ok and type(r) == "number" and r or need
     end
+    -- the game won't fire an ability below half its stamina cost
+    local cost = Moves.item(name).Cost
+    if cost and type(ctx.stamina) == "number" and ctx.stamina < cost * 0.5 then
+        return false
+    end
     return now - (Moves.used[name] or -99) >= need
 end
 -- Fire your action with moveDir = aim, inputWish = wish and (optionally) your velocity along vel. True if the
--- game took it.
-function Moves.fire(root, name, aim, wish, vel)
+-- game took it. `hold`: keep answering inputWish with wish that long (Stutter Step reads it after its stop).
+function Moves.fire(root, name, aim, wish, vel, hold)
     local ctx = Game.ctx
     if not ctx or not ctx.tryAction then
         return Game.action()
@@ -1304,30 +1414,56 @@ function Moves.fire(root, name, aim, wish, vel)
     local fired = ok and ((ctx.slotUntil or 0) > before or ctx.lastEvade ~= evade)
     if fired then
         Moves.used[name] = os.clock()
+        if hold and wish then
+            local untilT = os.clock() + hold
+            local held
+            held = function(...)
+                if os.clock() < untilT then
+                    return wish
+                end
+                if oldWish then
+                    return oldWish(...)
+                end
+                return Vector3.zero
+            end
+            ctx.inputWish = held
+            task.delay(hold + 0.05, function()
+                if rawget(ctx, "inputWish") == held then
+                    ctx.inputWish = oldWish
+                end
+            end)
+        end
     elseif vel then
         root.AssemblyLinearVelocity = oldVel
     end
     return fired
 end
-
 -- How to fire a move so it carries you along A: what moveDir, inputWish and your velocity should say.
-function Moves.aimFor(kind, A, speed)
-    if kind == "back" then
+local function perp(v)
+    return V3(-v.Z, 0, v.X)
+end
+function Moves.aim(spec, A, speed)
+    local shape = spec.shape
+    if shape == "back" then
         -- dashes opposite your run: "run" the other way for the one call
         return -A, -A, -A * speed
-    elseif kind == "side" then
-        -- sideways off moveDir, to the side inputWish points
-        local v = V3(A.Z, 0, -A.X)
-        return v, A, v * speed
-    elseif kind == "zig" then
-        -- two diagonals, the first 45 degrees off moveDir toward inputWish's side: turn moveDir so it's A
-        local c = math.cos(math.rad(45))
-        local v = (A * c - V3(-A.Z, 0, A.X) * c).Unit
-        return v, V3(-v.Z, 0, v.X), v * speed
-    elseif kind == "fwd" then
+    elseif shape == "side" then
+        -- sideways off moveDir (perp), to the side inputWish points: moveDir with perp(moveDir) = A
+        local m = V3(A.Z, 0, -A.X)
+        return m, A, m * speed
+    elseif shape == "angled" then
+        -- moveDir * F + perp(moveDir) * S (to inputWish's side): moveDir turned back by that angle
+        local th = math.atan2(spec.S or 0, math.max(spec.F or 0, 0.01))
+        local m = (A * math.cos(th) - perp(A) * math.sin(th)).Unit
+        return m, perp(m), m * speed
+    elseif shape == "fwd" then
         return A, A, A * speed
     end
     return nil, nil, nil
+end
+function Moves.fireAt(root, name, spec, A, speed)
+    local m, w, v = Moves.aim(spec, A, speed)
+    return Moves.fire(root, name, m, w, v, spec.hold)
 end
 
 --// Auto dodge \\--
@@ -1405,32 +1541,42 @@ end
 -- Scored on what a dodge can beat: their run and lunge while they're still going the way they were (until
 -- the dash is over and a bit after), plus how far clear of them you end up, minus ending in their lane.
 local TAN_CONE = math.tan(math.rad(Lunge.angle))
-function Dodge.score(E, p, threats, dist, dur, goal, enemy, wall, carrying)
-        local after = goal
+function Dodge.score(E, p, threats, spec, dur, goal, enemy, wall, carrying)
+        if type(spec) ~= "table" then
+            spec = { D = spec, T = dur }
+        end
+        local dist = Moves.dist(spec)
+        local delay = spec.delay or 0
+        local total = delay + spec.T
         local tanCone = TAN_CONE
         local room = 30
         local out = false
         -- a wall in the way stops the dash there (and you against it)
         local go = wall and math.max(0, wall - 2) or dist
         local endQ = p + E * go
-        -- the dash, then a moment of its carry (the game's dash After): they've reacted by then and can
-        -- turn and come anywhere, so that counts in full
+        local carry = SPRINT * (spec.slow and 0.35 or 0.6)
+        -- the move (stopped first for a stutter or a windup), then a moment of its carry: they've reacted by
+        -- then and can turn and come anywhere, so that counts in full. While a move makes you uncatchable
+        -- (Body Feint, Hurdle) nothing counts; with the smaller box (backdash, sidestep, roll...) a little less.
         for i = 1, 12 do
             local t, q
             if i <= 10 then
-                t = dur * i / 10
-                q = p + E * math.min(dist * i / 10, go)
+                t = total * i / 10
+                q = p + E * math.min(Moves.along(spec, t), go)
             else
-                t = dur + (i - 10) * 0.1
-                q = endQ + E * (SPRINT * 0.6 * (i - 10) * 0.1)
+                t = total + (i - 10) * 0.1
+                q = endQ + E * (carry * (i - 10) * 0.1)
             end
             if math.abs(q.Z) > HW - 2 or math.abs(q.X) > HL - 1 then
                 out = true
             end
-            for _, th in threats do
-                local r = Dodge.room(th, q, t, false)
-                if r < room then
-                    room = r
+            if not (spec.safe and t <= spec.safe) then
+                local bonus = (spec.small and t <= spec.small and 0.8 or 0) - (spec.big and 1.5 or 0)
+                for _, th in threats do
+                    local r = Dodge.room(th, q, t, false) + bonus
+                    if r < room then
+                        room = r
+                    end
                 end
             end
         end
@@ -1480,7 +1626,11 @@ function Dodge.score(E, p, threats, dist, dur, goal, enemy, wall, carrying)
         return score
 end
 -- Every 10 degrees, then every 5 around the best three: 72 directions' worth for about half the work.
-function Dodge.escape(p, threats, dist, dur, goal, enemy)
+function Dodge.escape(p, threats, spec, dur, goal, enemy)
+    if type(spec) ~= "table" then
+        spec = { D = spec, T = dur }
+    end
+    local dist = Moves.dist(spec)
     local me = LocalPlayer.Character
     local carrying = me and me:GetAttribute("Carrying") == true
     local near = {}
@@ -1497,7 +1647,7 @@ function Dodge.escape(p, threats, dist, dur, goal, enemy)
     for k = 0, 35 do
         local deg = k * 10
         local E = dirAt(deg)
-        scored[#scored + 1] = { deg, Dodge.score(E, p, near, dist, dur, goal, enemy, walls(E), carrying) }
+        scored[#scored + 1] = { deg, Dodge.score(E, p, near, spec, nil, goal, enemy, walls(E), carrying) }
     end
     table.sort(scored, function(a, b)
         return a[2] > b[2]
@@ -1507,7 +1657,7 @@ function Dodge.escape(p, threats, dist, dur, goal, enemy)
         for _, off in { -5, 5 } do
             local deg = scored[i][1] + off
             local E = dirAt(deg)
-            local sc = Dodge.score(E, p, near, dist, dur, goal, enemy, walls(E), carrying)
+            local sc = Dodge.score(E, p, near, spec, nil, goal, enemy, walls(E), carrying)
             if sc > bestScore then
                 bestDeg, bestScore = deg, sc
             end
@@ -1515,10 +1665,6 @@ function Dodge.escape(p, threats, dist, dur, goal, enemy)
     end
     return dirAt(bestDeg)
 end
-Moves.time = {
-    backdash = 0.425, sidestep = 0.22, skidstop = 0.32, roll = 0.45, zigdash = 0.39, feint = 0.45, spin = 0.45,
-    burst = 0.7, boost = 0.7, lunge = 0.42, tackle = 0.8, powerslide = 0.8, shortslide = 0.35, slide = 0.8,
-}
 function Dodge.check(root, why)
     if not (Settings.AutoDodge or Bot.active) then
         return
@@ -1529,8 +1675,8 @@ function Dodge.check(root, why)
         return
     end
     local p = root.Position
-    -- you can only be caught on their half, outside their zone
-    if Game.halfOf(p.X) ~= enemy or Game.inZone(enemy, p) then
+    -- you can only be caught on their half, outside their zone (or in it once your zone time ran out)
+    if Game.halfOf(p.X) ~= enemy or Game.safeIn(enemy, p, c) then
         return
     end
     local now, nowS = os.clock(), Game.now()
@@ -1615,7 +1761,8 @@ function Dodge.check(root, why)
                             local range = Lunge.range * math.max(1, e.lungeMul) + 2
                             local facingMe = look:Dot(toMe) >= cosCone - 0.25
                             if (facingMe or not e.isBot) and d - myIn * 0.1 <= range then
-                                local t = math.max(0, d - range) / math.max(myIn, 1)
+                                -- (when the catch would land: you get in range, then their lunge covers the rest)
+                                local t = math.max(0, d - range) / math.max(myIn, 1) + Lunge.timeFor(math.max(0, range - catchR) / math.max(mul, 0.3))
                                 if not hit or t < hit then
                                     hit, cause = t, e.char.Name .. " waiting to tag you"
                                 end
@@ -1641,27 +1788,39 @@ function Dodge.check(root, why)
         return
     end
     local name = Moves.equipped("Enemy")
-    local kind = Moves.kind[name]
-    local moving = kind == "back" or kind == "side" or kind == "zig" or kind == "fwd"
-    local dist = moving and (Moves.dist[name] or 10) or SPRINT * 0.3
-    local dur = moving and (Moves.time[name] or 0.4) or 0.3
-    local E = Dodge.escape(p, threats, dist, dur, Dodge.goal(root, my, enemy), enemy)
+    local speed = math.max(myVel.Magnitude, 16)
+    local spec = Moves.spec(name, speed)
+    -- plain running: what you get without a move (or with one that isn't ready)
+    local run = { D = SPRINT * 0.3, T = 0.3 }
+    local useMove = spec.kind ~= "util" and Moves.ready(name, "Enemy")
+    local holding = false
+    -- Protection that only lasts a moment (Body Feint / Hurdle: 0.45 s nobody can catch you) is wasted if it
+    -- runs out before the lunge gets there: those go only once the catch is inside that window. A long smaller
+    -- box (Shadow Step) goes when a lunge is coming or about to.
+    if useMove and spec.safe and hit > spec.safe - 0.08 then
+        useMove, holding = false, true
+    elseif useMove and spec.kind == "guard" and not spec.safe and not lunging and hit > 0.5 then
+        useMove, holding = false, true
+    end
+    local E = Dodge.escape(p, threats, (useMove and spec.kind == "dash") and spec or run, nil, Dodge.goal(root, my, enemy), enemy)
     local fired = false
-    if kind and Moves.ready(name, "Enemy") then
-        local speed = math.max(myVel.Magnitude, 16)
-        if moving then
-            fired = Moves.fire(root, name, Moves.aimFor(kind, E, speed))
-        elseif kind == "jump" or kind == "still" then
-            -- a hop or a smaller box only helps while the lunge is actually coming
-            if lunging or hit < 0.15 then
-                fired = Moves.fire(root, name, nil, nil, nil)
-            end
+    if useMove then
+        if spec.kind == "dash" then
+            fired = Moves.fireAt(root, name, spec, E, speed)
+        else
+            fired = Moves.fire(root, name, nil, nil, nil)
+        end
+    end
+    if holding then
+        Dodge.status = ("Holding %s for %s (%.2f s out)"):format(name, cause, hit)
+        if not (Bot.active or lunging) then
+            return
         end
     end
     if fired then
         Dodge.at = now
         Dodge.status = ("Dodged %s with %s"):format(cause, name)
-    elseif Settings.DodgeSteer or Bot.active then
+    elseif not holding and (Settings.DodgeSteer or Bot.active) then
         -- nothing ready: get away by running
         Dodge.status = ("Juked %s (%s)"):format(cause, name ~= "" and name .. " not ready" or "no dodge equipped")
     end
@@ -1693,20 +1852,21 @@ end
 -- (the game's bots dodge 1 in 2 from the front, 1 in 5 from the side, never from behind), or now-or-never.
 local Assist = { lungeAt = 0 }
 Assist.lungeStatus = "Watching"
--- your-half moves that aren't lunges: how far (studs) over how long (s)
-local OWN_DASH = {
-    backdash = { 25, 0.425 }, sidestep = { 12.5, 0.22 }, skidstop = { 11, 0.32 }, roll = { 18, 0.45 },
-    zigdash = { 11, 0.17 }, feint = { 9, 0.45 }, spin = { 12, 0.45 }, shortslide = { 14, 0.35 },
-    burst = { 20, 0.7 }, boost = { 20, 0.7 },
-}
-local OWN_STILL = { grow = true, armsout = true }
+-- moves that make your catch box bigger (Huge: 2x size; Arms Out: 2.6x wide): fired as they come close
+local GROW_BOX = { grow = 2, armsout = 3 }
 function Assist.lunge(root, my)
     local now = os.clock()
     if now - Assist.lungeAt < 0.25 or Game.halfOf(root.Position.X) ~= my then
         return
     end
     local name = Moves.equipped("Own")
-    local mul, dash, still = CATCH_MUL[name], OWN_DASH[name], OWN_STILL[name]
+    local mul = CATCH_MUL[name]
+    local p = root.Position
+    local myVel = flat(root.AssemblyLinearVelocity)
+    local speed = myVel.Magnitude
+    local spec = Moves.spec(name, math.max(speed, 18))
+    local dash = not mul and spec.kind == "dash" and spec or nil
+    local still = GROW_BOX[name] ~= nil
     if not (mul or dash or still) then
         return
     end
@@ -1716,30 +1876,32 @@ function Assist.lunge(root, my)
     elseif not ctx and Game.cooldown("Catch") > 0 then
         return
     end
-    local kind = mul and "fwd" or Moves.kind[name] or "fwd"
+    local kind = (mul or spec.shape == "fwd") and "fwd" or spec.shape
     -- moves that go sideways / backwards are aimed whatever way you run; with aiming off only straight ahead
     if not Settings.LungeAim and kind ~= "fwd" and not still then
         return
     end
-    local p = root.Position
-    local myVel = flat(root.AssemblyLinearVelocity)
-    local speed = myVel.Magnitude
-    local item = Loadout and Loadout.item and Loadout.item(name)
+    local item = Moves.item(name)
     local tscale, windup, horizon, box
     if mul then
-        tscale = (item and item.Time or Lunge.burst) / Lunge.burst
-        windup = item and item.Windup or 0
+        tscale = (name == "lunge" and (item.Reach or 0.5) or (item.TimeMul or 1))
+        windup = name == "powerslide" and (item.Windup or 0.3) or 0
         horizon, box = Lunge.burst * tscale + windup, 3
     elseif dash then
-        horizon, box = dash[2] + 0.2, 3.5
+        horizon, box = (dash.delay or 0) + dash.T + 0.2, 3.5
     else
-        horizon, box = 0.15, 5
+        -- bigger for seconds: worth it when they'll be inside it soon
+        horizon, box = 0.5, 3 + GROW_BOX[name]
     end
+    local slideLen = mul and Lunge.dist * mul
     local function reach(s)
         if mul then
-            return Lunge.distAt((s - windup) / tscale) * mul
+            -- the slide's own speed curve, over its (scaled) time
+            local u = (s - windup) / tscale
+            return Lunge.distAt(u) * slideLen / Lunge.dist
         elseif dash then
-            return dash[1] * math.min(1, s / dash[2]) + math.max(0, s - dash[2]) * SPRINT * 0.5
+            local tEnd = (dash.delay or 0) + dash.T
+            return Moves.along(dash, s) + math.max(0, s - tEnd) * SPRINT * 0.5
         end
         return 0
     end
@@ -1756,7 +1918,7 @@ function Assist.lunge(root, my)
             if Settings.LeadLag and e.behind > 0.5 then
                 ep = Settings.SendTags and e.checked or ep:Lerp(e.checked, 0.5)
             end
-            if Game.halfOf(ep.X) == my and not Game.inZone(my, ep) and (e.char:GetAttribute("StumbleUntil") or 0) <= nowS then
+            if Game.halfOf(ep.X) == my and not Game.safeIn(my, ep, e.char) and (e.char:GetAttribute("StumbleUntil") or 0) <= nowS then
                 local ev = e.vel
                 local spd = ev.Magnitude
                 -- mid-slide / mid-dash: where and when (as you see them) it ends
@@ -1822,7 +1984,7 @@ function Assist.lunge(root, my)
                     local spot = at(meet)
                     local aim = flat(spot - p)
                     aim = aim.Magnitude > 0.01 and aim.Unit or (speed > 1 and myVel.Unit or V3(1, 0, 0))
-                    local ok = Game.halfOf(spot.X) == my and not Game.inZone(my, spot)
+                    local ok = Game.halfOf(spot.X) == my and not Game.safeIn(my, spot, e.char)
                     -- nothing solid between you and where you'd meet (your slide would stop on it)
                     if ok then
                         local dd = flat(spot - p).Magnitude
@@ -1862,7 +2024,12 @@ function Assist.lunge(root, my)
         fired = Moves.fire(root, name, nil, nil, nil)
     else
         local A = (kind == "fwd" and not Settings.LungeAim and speed > 1) and myVel.Unit or best.aim
-        fired = Moves.fire(root, name, Moves.aimFor(kind, A, math.max(speed, 18)))
+        local sp = mul and { shape = "fwd" } or spec
+        -- a two-leg move (Zig Dash) on someone inside its first leg: that leg goes at them
+        if not mul and spec.first and best.meet <= spec.first.T + 0.05 then
+            sp = spec.first
+        end
+        fired = Moves.fireAt(root, name, sp, A, math.max(speed, 18))
     end
     if fired then
         Assist.lungeAt = now
@@ -1879,8 +2046,8 @@ function Assist.dashForward()
     end
     local slot = Game.halfOf(root.Position.X) == my and "Own" or "Enemy"
     local name = Moves.equipped(slot)
-    local kind = Moves.kind[name]
-    if not (kind == "back" or kind == "side" or kind == "zig" or kind == "fwd") then
+    local spec = Moves.spec(name, flat(root.AssemblyLinearVelocity).Magnitude)
+    if spec.kind ~= "dash" then
         notify(tostring(name) .. " doesn't move you", 2)
         return
     end
@@ -1896,7 +2063,7 @@ function Assist.dashForward()
     end
     dir = dir.Unit
     local speed = math.max(flat(root.AssemblyLinearVelocity).Magnitude, 16)
-    if Moves.fire(root, name, Moves.aimFor(kind, dir, speed)) then
+    if Moves.fireAt(root, name, spec, dir, speed) then
         Dodge.at = os.clock()
     end
 end
@@ -2068,7 +2235,7 @@ function Tags.step(root, my)
                 sendAt = checkAt
             end
             -- the server judges where it has them, not where they're drawn, so only that has to be on your half
-            if Game.halfOf(q.X) == my and not Game.inZone(my, q) and (e.stale or Game.halfOf(e.pos.X) == my or e.behind > 3)
+            if Game.halfOf(q.X) == my and not Game.safeIn(my, q, e.char) and (e.stale or Game.halfOf(e.pos.X) == my or e.behind > 3)
                 and now - (Tags.at[e.char] or -99) > 0.3 then
                 local theirCF = e.root.CFrame
                 local gap = Tags.gap(p, root.CFrame, myBox, q, theirCF, boxOf(e.char))
@@ -2083,7 +2250,7 @@ function Tags.step(root, my)
                     local claimMe = p + dir * meGo
                     local claimThem = q - dir * themGo
                     -- both claims stay where a tag counts
-                    if Game.halfOf(claimMe.X) == my and Game.halfOf(claimThem.X) == my and not Game.inZone(my, claimThem) then
+                    if Game.halfOf(claimMe.X) == my and Game.halfOf(claimThem.X) == my and not Game.safeIn(my, claimThem, e.char) then
                         Tags.at[e.char], Tags.last = now, now
                         Tags.sent += 1
                         Tags.pending[e.char] = { at = now, extra = meGo + themGo, guess = e.stale and e.guess or nil }
@@ -2108,6 +2275,10 @@ end
 local Reach = { grabScale = 0.7, rescueScale = 0.7, at = {}, last = -math.huge, pend = nil,
     grabs = 0, grabsOk = 0, rescues = 0, rescuesOk = 0, status = "Waiting" }
 local PICKUP = 4
+local RESCUE_R = 3.5
+pcall(function()
+    RESCUE_R = Shared.RescueReach or (Config.Tag.BodyRadius * 2 + Config.Freeze.RescueGap)
+end)
 pcall(function()
     PICKUP = Config.Flags.PickupRadius or PICKUP
 end)
@@ -2156,18 +2327,47 @@ function Reach.step(root, my, enemy)
         return
     end
     local p = root.Position
+    -- Long Reach: flags and rescues from twice as far for 2 s (the game's reachMul). Fired when a flag or a frozen
+    -- teammate is just out of normal reach and inside the long one.
+    local ctx = Game.ctx
+    local lr = Moves.item("longreach")
+    local lrMul = lr.Mult or 2
+    local mulR = ctx and now < (rawget(ctx, "reachUntil") or 0) and lrMul or 1
+    local slot = Game.halfOf(p.X) == my and "Own" or "Enemy"
+    if mulR == 1 and Moves.equipped(slot) == "longreach" and Moves.ready("longreach", slot) then
+        local want
+        if not c:GetAttribute("Carrying") then
+            for _, f in Game.flags() do
+                local d = flat(f.pos - p).Magnitude
+                if d > PICKUP - 0.3 and d <= PICKUP * lrMul - 0.5 then
+                    want = "a flag"
+                end
+            end
+        end
+        for _, e in People.list do
+            local d = flat(e.pos - p).Magnitude
+            if e.ally and e.frozen and d > RESCUE_R and d <= RESCUE_R * lrMul - 0.3 then
+                want = want or e.char.Name
+            end
+        end
+        if want and Moves.fire(root, "longreach", nil, nil, nil) then
+            Reach.status = "Long Reach for " .. want
+            mulR = lrMul
+        end
+    end
+    local PK = PICKUP * mulR
     if Settings.GrabReach and not c:GetAttribute("Carrying") then
         local far = math.min(Settings.GrabDist, ME_SLACK - 3) * (Settings.ClaimLearn and Reach.grabScale or 1)
         local best, bd
         for _, f in Game.flags() do
             local d = flat(f.pos - p).Magnitude
-            if d > PICKUP - 0.5 and d <= PICKUP - 1 + far and (not bd or d < bd) and now - (Reach.at[f.model] or -99) > 0.4 then
+            if d > PK - 0.5 and d <= PK - 1 + far and (not bd or d < bd) and now - (Reach.at[f.model] or -99) > 0.4 then
                 best, bd = f, d
             end
         end
         if best then
             local dir = flat(best.pos - p).Unit
-            local go = bd - (PICKUP - 1)
+            local go = bd - (PK - 1)
             local claim = p + dir * go
             if Game.inZone(enemy, claim, 0) then
                 Reach.at[best.model], Reach.last = now, now
@@ -2179,7 +2379,7 @@ function Reach.step(root, my, enemy)
         end
     end
     if Settings.RescueReach then
-        local far = math.min(Settings.RescueDist, ME_SLACK - 3) * (Settings.ClaimLearn and Reach.rescueScale or 1)
+        local far = math.min(Settings.RescueDist, ME_SLACK - 3) * (Settings.ClaimLearn and Reach.rescueScale or 1) + RESCUE_R * (mulR - 1)
         local myBox = boxOf(c)
         for _, e in People.list do
             if e.ally and e.frozen and e.root.Parent and e.char ~= c and now - (Reach.at[e.char] or -99) > 0.6 then
