@@ -331,7 +331,22 @@ function Lunge.distAt(s)
     end
     return Lunge.DT[k] + (Lunge.DT[k + 1] - Lunge.DT[k]) * (f - k)
 end
--- how long a plain lunge takes to cover d studs
+-- how long a plain lunge takes to cover d studs: a table every quarter stud (looked up thousands of times a plan)
+Lunge.TF = {}
+function Lunge.fastTime(d)
+    if d <= 0 then
+        return 0
+    end
+    local f = d * 4
+    local k = f // 1
+    local TF = Lunge.TF
+    local a = TF[k]
+    if not a then
+        return Lunge.burst
+    end
+    local b = TF[k + 1] or Lunge.burst
+    return a + (b - a) * (f - k)
+end
 function Lunge.timeFor(d)
     if d >= Lunge.dist then
         return Lunge.burst
@@ -343,6 +358,9 @@ function Lunge.timeFor(d)
         end
     end
     return Lunge.burst
+end
+for k = 0, math.ceil(Lunge.dist * 4) do
+    Lunge.TF[k] = Lunge.timeFor(k / 4)
 end
 -- seconds before a defender d studs away can catch you: run, then lunge (or just run, without a catch move)
 -- The game's bots only start a lunge from LungeRange (13.5 studs) inside a 35 degree cone (CTF_Config.Bots),
@@ -681,13 +699,36 @@ function Plan.field()
     end
     Plan.fieldAt, Plan.fieldTeam = now, enemy
     local threats = Plan.threats()
-    local sx, sz, add, mul, spent = {}, {}, {}, {}, {}
+    local sx, sz, add, mul, spent, RR, tail = {}, {}, {}, {}, {}, {}, {}
     for k, e in threats do
         local at = (Settings.LeadLag and e.real or e.pos) + flat(e.vel or Vector3.zero) * 0.15
         sx[k], sz[k], add[k], mul[k] = at.X, at.Z, 0.15 + e.stumble, e.lungeMul
+        if e.lungeMul then
+            local m = math.max(e.lungeMul, 0.05)
+            RR[k] = Lunge.range * math.max(1, m)
+            tail[k] = Lunge.fastTime(RR[k] / m)
+        end
         -- their lunge spent for a while (exactly, from the game's events): till then they can only run
         local L = e.lungeMul and Intel and Intel.lungeIn(e)
         spent[k] = L and L > 0.1 and L - e.stumble or nil
+    end
+    -- Lunge.arrive, inlined with the table lookups (this runs for every cell and every defender)
+    local pad = 3 + Settings.ThreatReach
+    local fastTime = Lunge.fastTime
+    local function arrive(d, k, noLunge)
+        d -= pad
+        if d < 0 then
+            d = 0
+        end
+        local m = mul[k]
+        if noLunge or not m then
+            return d / SPRINT
+        end
+        local R = RR[k]
+        if d <= R then
+            return fastTime(d / m)
+        end
+        return (d - R) / SPRINT + tail[k]
     end
     local sign = Game.sign(enemy or "Red")
     local n = #threats
@@ -698,10 +739,12 @@ function Plan.field()
             for k = 1, n do
                 local dx, dz = x - sx[k], z - sz[k]
                 local d = math.sqrt(dx * dx + dz * dz)
-                local t = Lunge.arrive(d, mul[k]) + add[k]
+                local t = arrive(d, k) + add[k]
                 local L = spent[k]
                 if L then
-                    t = math.max(t, math.min(Lunge.arrive(d), L + Lunge.arrive(math.max(0, d - SPRINT * L), mul[k])) + add[k])
+                    local run = arrive(d, k, true)
+                    local later = L + arrive(math.max(0, d - SPRINT * L), k)
+                    t = math.max(t, (run < later and run or later) + add[k])
                 end
                 if t < best then
                     best = t
@@ -731,7 +774,21 @@ function Plan.search(start, t0, speed, goal)
     hc[1], hi[1] = 0, start
     cost[start], time[start] = 0, t0
     local base = Plan.cell / speed
+    -- in the background planner: a couple of ms a frame, then the rest next frame (no hitch)
+    local bg = Plan.bgThread ~= nil and coroutine.running() == Plan.bgThread
+    local clock = Plan.clock or os.clock
+    local sliceAt, pops = clock(), 0
     while size > 0 do
+        if bg then
+            pops += 1
+            if pops >= 200 then
+                pops = 0
+                if clock() - sliceAt > 0.002 then
+                    task.wait()
+                    sliceAt = clock()
+                end
+            end
+        end
         -- pop
         local i, ci = hi[1], hc[1]
         local lc, li = hc[size], hi[size]
@@ -3267,7 +3324,7 @@ function Esp.step()
     if Settings.EspPlayers and not Game.inLobby() then
         local _, root = Game.char()
         for _, e in People.list do
-            if e.team then
+            if e.team and not Esp.gone(e) then
                 seen[e.char] = true
                 local t = tag(e.char)
                 t.gui.Adornee = e.root
@@ -3345,67 +3402,95 @@ function Esp.step()
             Esp.flags[m] = nil
         end
     end
-    -- how far each enemy can reach you before you're past (on their half)
-    local rseen = {}
-    if Settings.EspThreat and not Game.inLobby() then
-        local enemy = Game.enemyTeam()
-        for _, e in People.list do
-            if not e.ally and e.team and not e.frozen and Game.halfOf(e.pos.X) == enemy then
+end
+-- Gone from play: dead, their body removed, or sinking under the field (the game drops bots out of sight when
+-- they leave). Their tag, ball and ring go with them.
+function Esp.gone(e)
+    local root = e.root
+    if not (root and root.Parent and e.char.Parent) then
+        return true
+    end
+    local hum = e.char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health <= 0 then
+        return true
+    end
+    local _, mine = Game.char()
+    if mine and root.Position.Y < mine.Position.Y - 4 then
+        return true
+    end
+    return false
+end
+-- Every rendered frame, right after the game's Sync has drawn everyone (so it's this frame's positions, not the
+-- last physics step's): the ball where the server will check a tag on each enemy (white; pink when they've gone
+-- quiet and it's a guess), each defender's lunge ring (on the ground under them), and tags hidden the moment
+-- someone's gone. The ball is worked out fresh from the Sync history at the time the server will rewind to.
+local GHOST_SIZE = V3(1.6, 1.6, 1.6)
+local function serverSpot(e, nowS)
+    local sync = Lag.sync()
+    local d = sync and type(sync.data) == "table" and sync.data[e.char]
+    if d and d.drawing and d.rt and type(d.s) == "table" and #d.s > 0 and sync.at then
+        local ok, q = pcall(sync.at, d.s, math.max(d.rt, nowS - Lag.rewind + 0.02))
+        if ok and typeof(q) == "Vector3" then
+            return q
+        end
+    end
+    return e.checked
+end
+function Esp.fast()
+    local folder = worldFolder()
+    local inLobby = Game.inLobby()
+    local nowS = Game.now()
+    local enemy = Game.enemyTeam()
+    local gseen, rseen = {}, {}
+    for _, e in People.list do
+        local gone = Esp.gone(e)
+        local t = Esp.tags[e.char]
+        if t and t.gui.Parent then
+            t.gui.Enabled = not gone
+        end
+        if not gone and not e.ally and e.team and not e.frozen and not inLobby then
+            local pos = e.root.Position
+            if Settings.ShowServerPos then
+                local q = serverSpot(e, nowS)
+                if q then
+                    if flat(q - pos).Magnitude > 40 then
+                        q = pos
+                    end
+                    gseen[e.char] = true
+                    local g = Esp.ghosts[e.char]
+                    if not (g and g.Parent and g.Parent == folder) then
+                        g = Instance.new("Part")
+                        g.Name = "ctf_ghost"
+                        g.Shape = Enum.PartType.Ball
+                        g.Size = GHOST_SIZE
+                        g.Anchored, g.CanCollide, g.CanQuery, g.CanTouch, g.CastShadow = true, false, false, false, false
+                        g.Material = Enum.Material.Neon
+                        g.Transparency = 0.3
+                        g.Parent = folder
+                        Esp.ghosts[e.char] = g
+                    end
+                    g.Color = e.stale and Color3.fromRGB(255, 64, 192) or Color3.new(1, 1, 1)
+                    g.CFrame = CFrame.new(q.X, pos.Y, q.Z)
+                end
+            end
+            -- how far each defender's lunge reaches (on their half), flat on the ground under them
+            if Settings.EspThreat and Game.halfOf(pos.X) == enemy then
                 rseen[e.char] = true
                 local r = Esp.rings[e.char]
-                if not (r and r.Parent and r.Parent == World) then
+                if not (r and r.Parent and r.Parent == folder) then
                     r = Instance.new("Part")
+                    r.Name = "ctf_ring"
                     r.Shape = Enum.PartType.Cylinder
                     r.Anchored, r.CanCollide, r.CanQuery, r.CanTouch, r.CastShadow = true, false, false, false, false
                     r.Material = Enum.Material.ForceField
                     r.Color = ENEMY
                     r.Transparency = 0.5
-                    r.Parent = worldFolder()
+                    r.Parent = folder
                     Esp.rings[e.char] = r
                 end
                 local d = (Lunge.range * math.max(1, e.lungeMul or 0) + 3) * 2
                 r.Size = V3(0.2, d, d)
-                r.CFrame = CFrame.new(e.pos.X, 0.3, e.pos.Z) * CFrame.Angles(0, 0, math.rad(90))
-            end
-        end
-    end
-    for c, r in Esp.rings do
-        if not rseen[c] then
-            r:Destroy()
-            Esp.rings[c] = nil
-        end
-    end
-end
--- Where the server will check a tag on each enemy, every frame (a white ball; pink when they've gone quiet and
--- it's a guess between what it last heard and their body). Hidden for anyone frozen, dead or with nothing to go
--- on, and snapped back to their body right after a respawn (their Sync history is from somewhere else).
-local GHOST_SIZE = V3(1.6, 1.6, 1.6)
-function Esp.ghostStep()
-    local gseen = {}
-    if Settings.ShowServerPos and not Game.inLobby() then
-        for _, e in People.list do
-            local hum = e.char:FindFirstChildOfClass("Humanoid")
-            local dead = not e.root.Parent or (hum and hum.Health <= 0)
-            if not e.ally and e.team and not e.frozen and not dead and e.checked then
-                local q = e.checked
-                if flat(q - e.pos).Magnitude > 40 then
-                    q = e.pos
-                end
-                gseen[e.char] = true
-                local g = Esp.ghosts[e.char]
-                if not (g and g.Parent and g.Parent == World) then
-                    g = Instance.new("Part")
-                    g.Name = "ctf_ghost"
-                    g.Shape = Enum.PartType.Ball
-                    g.Size = GHOST_SIZE
-                    g.Anchored, g.CanCollide, g.CanQuery, g.CanTouch, g.CastShadow = true, false, false, false, false
-                    g.Material = Enum.Material.Neon
-                    g.Transparency = 0.3
-                    g.Parent = worldFolder()
-                    Esp.ghosts[e.char] = g
-                end
-                g.Color = e.stale and Color3.fromRGB(255, 64, 192) or Color3.new(1, 1, 1)
-                g.CFrame = CFrame.new(q.X, e.pos.Y, q.Z)
+                r.CFrame = CFrame.new(pos.X, pos.Y - 2.9, pos.Z) * CFrame.Angles(0, 0, math.rad(90))
             end
         end
     end
@@ -3413,6 +3498,12 @@ function Esp.ghostStep()
         if not gseen[c] then
             g:Destroy()
             Esp.ghosts[c] = nil
+        end
+    end
+    for c, r in Esp.rings do
+        if not rseen[c] then
+            r:Destroy()
+            Esp.rings[c] = nil
         end
     end
 end
@@ -3567,48 +3658,95 @@ function Steer.react()
     end
     Steer.dir = os.clock() < Dodge.steerUntil and Dodge.steerDir or Steer.base
 end
-local Frame = { err = nil }
+-- Every part runs on its own: one failing never stops the rest (the ESP keeps drawing whatever else breaks). The
+-- last error (and which part) and what the script costs per frame are shown on the Play tab.
+local Frame = { err = nil, cost = 0, worst = 0, worstAt = 0 }
 local espAt, routeAt = 0, 0
-connect(RunService.Heartbeat, function(dt)
-    if not alive() then
-        return
+Frame.stages = {}
+local function stage(name, fn, ...)
+    local t0 = os.clock()
+    local ok, err = pcall(fn, ...)
+    local ms = (os.clock() - t0) * 1000
+    local st = Frame.stages[name]
+    if not st or ms > st or os.clock() - (Frame.stagesAt or 0) > 5 then
+        Frame.stages[name] = math.max(ms, st or 0)
     end
-    local ok, err = pcall(function()
-        People.update(dt)
-        Intel.settle()
-        Steer.hook()
-        Move.step()
-        local dir = Bot.step(dt)
-        local c, root = Game.char()
-        local my, enemy = Game.myTeam(), Game.enemyTeam()
-        local playing = c and my and Game.phase() == "Playing" and not c:GetAttribute("Frozen")
-        if playing and not dir and Settings.SteerAssist then
-            dir = Assist.steer(root, my, enemy)
-        end
-        Steer.base = dir
-        Steer.dir = os.clock() < Dodge.steerUntil and Dodge.steerDir or dir
-        local now = os.clock()
-        -- the route view also works while you play yourself
-        if Settings.ShowPath and playing and not Bot.active and now - Plan.planAt2 > 0.25 then
-            Plan.planAt2 = now
-            Plan.route = Plan.run(root.Position)
-        end
-        if now - routeAt > 0.1 then
-            routeAt = now
-            Route.draw()
-        end
-        worldFolder()
-        Esp.ghostStep()
-        if now - espAt > 0.1 then
-            espAt = now
-            Esp.step()
-        end
-        Lobby.step()
-    end)
     if not ok then
-        Frame.err = tostring(err)
-        Steer.dir = nil
+        Frame.err = name .. ": " .. tostring(err)
+        Frame.errAt = os.clock()
     end
+    return ok, err
+end
+local function heartbeat(dt)
+    local t0 = os.clock()
+    stage("players", People.update, dt)
+    stage("intel", Intel.settle)
+    stage("controls", Steer.hook)
+    stage("movement", Move.step)
+    local okB, dir = stage("bot", Bot.step, dt)
+    if not okB then
+        dir = nil
+    end
+    local c, root = Game.char()
+    local my, enemy = Game.myTeam(), Game.enemyTeam()
+    local playing = c and my and Game.phase() == "Playing" and not c:GetAttribute("Frozen")
+    if playing and not dir and Settings.SteerAssist then
+        local okS, d = stage("steer", Assist.steer, root, my, enemy)
+        dir = okS and d or nil
+    end
+    Steer.base = dir
+    Steer.dir = os.clock() < Dodge.steerUntil and Dodge.steerDir or dir
+    local now = os.clock()
+    -- the route view also works while you play yourself: planned in the background, a slice a frame
+    if Settings.ShowPath and playing and not Bot.active and now - Plan.planAt2 > 0.25 and not Plan.bgBusy then
+        Plan.planAt2 = now
+        Plan.bgBusy = true
+        local from = root.Position
+        task.spawn(function()
+            Plan.bgThread = coroutine.running()
+            local okP, r = pcall(Plan.run, from)
+            Plan.bgThread = nil
+            Plan.bgBusy = false
+            if not alive() then
+                return
+            end
+            if okP then
+                if Settings.ShowPath and not Bot.active then
+                    Plan.route = r
+                end
+            else
+                Frame.err, Frame.errAt = "route: " .. tostring(r), os.clock()
+            end
+        end)
+    end
+    if now - routeAt > 0.1 then
+        routeAt = now
+        stage("route view", Route.draw)
+    end
+    if now - espAt > 0.1 then
+        espAt = now
+        stage("esp", Esp.step)
+    end
+    stage("lobby", Lobby.step)
+    local cost = (os.clock() - t0) * 1000
+    Frame.cost = Frame.cost * 0.95 + cost * 0.05
+    if cost > Frame.worst or now - Frame.worstAt > 5 then
+        Frame.worst, Frame.worstAt = cost, now
+    end
+end
+connect(RunService.Heartbeat, function(dt)
+    if alive() then
+        heartbeat(dt)
+    end
+end)
+-- the drawing, every rendered frame after the game's own Sync has placed everyone
+RunService:BindToRenderStep("ctf_view", Enum.RenderPriority.Camera.Value + 1, function()
+    if alive() then
+        stage("view", Esp.fast)
+    end
+end)
+table.insert(Cleanups, function()
+    pcall(RunService.UnbindFromRenderStep, RunService, "ctf_view")
 end)
 
 --// Dash button \\--
@@ -3804,8 +3942,10 @@ do
             Reach.rescuesOk, Reach.rescues, Report.blocked, Report.hooked and "" or " (no hook in this executor)", learn)
     end)
     status(H, function()
-        return ("Dodge: %s\nLunge: %s\nEquipped: %s (your half), %s (their half)%s"):format(Dodge.status, Assist.lungeStatus,
-            tostring(Moves.equipped("Own")), tostring(Moves.equipped("Enemy")),
+        local errAge = Frame.errAt and os.clock() - Frame.errAt
+        return ("Dodge: %s\nLunge: %s\nEquipped: %s (your half), %s (their half)\nScript: %.1f ms a frame (worst %.1f)%s%s"):format(Dodge.status, Assist.lungeStatus,
+            tostring(Moves.equipped("Own")), tostring(Moves.equipped("Enemy")), Frame.cost, Frame.worst,
+            (Frame.err and errAge < 60) and ("\nError %ds ago in %s"):format(errAge, Frame.err:sub(1, 140)) or "",
             Steer.reactErr and ("\nError: " .. Steer.reactErr:sub(1, 120)) or (Game.ctx and "" or "\nGame controls not found yet"))
     end)
     toggle(H, "SteerAssist", "Steer to flags and teammates", "Takes the last few studs into a flag you can grab or a frozen teammate")
