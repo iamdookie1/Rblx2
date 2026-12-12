@@ -3206,11 +3206,35 @@ end
 table.insert(Cleanups, function()
     Gui:Destroy()
 end)
-local World = Instance.new("Folder")
-World.Name = "ctf_route"
-World.Parent = Workspace.CurrentCamera
+-- Parts in the world (route, rings, server balls) live under the camera. The game can swap the camera (dying,
+-- respawning), which takes the folder with it: then it's made again, and every part is remade in it.
+local World
+local function worldFolder()
+    local cam = Workspace.CurrentCamera
+    if World and World.Parent and World.Parent == cam then
+        return World
+    end
+    if World and World.Parent and cam then
+        local ok = pcall(function()
+            World.Parent = cam
+        end)
+        if ok and World.Parent == cam then
+            return World
+        end
+    end
+    if World then
+        pcall(World.Destroy, World)
+    end
+    World = Instance.new("Folder")
+    World.Name = "ctf_route"
+    World.Parent = cam or Workspace
+    return World
+end
+worldFolder()
 table.insert(Cleanups, function()
-    World:Destroy()
+    if World then
+        World:Destroy()
+    end
 end)
 local Esp = { tags = {}, flags = {}, rings = {}, ghosts = {} }
 local ALLY, ENEMY, CARRY, FROZEN = Color3.fromRGB(90, 235, 125), Color3.fromRGB(255, 72, 64), Color3.fromRGB(255, 200, 40), Color3.fromRGB(175, 238, 255)
@@ -3296,34 +3320,6 @@ function Esp.step()
             Esp.tags[c] = nil
         end
     end
-    -- where the server will check a tag on each enemy (white ball)
-    local gseen = {}
-    if Settings.ShowServerPos and not Game.inLobby() then
-        for _, e in People.list do
-            if not e.ally and e.team and e.checkAt then
-                gseen[e.char] = true
-                local g = Esp.ghosts[e.char]
-                if not (g and g.Parent) then
-                    g = Instance.new("Part")
-                    g.Shape = Enum.PartType.Ball
-                    g.Size = V3(1.6, 1.6, 1.6)
-                    g.Anchored, g.CanCollide, g.CanQuery, g.CanTouch, g.CastShadow = true, false, false, false, false
-                    g.Material = Enum.Material.Neon
-                    g.Color = Color3.new(1, 1, 1)
-                    g.Transparency = 0.3
-                    g.Parent = World
-                    Esp.ghosts[e.char] = g
-                end
-                g.CFrame = CFrame.new(e.checked.X, e.pos.Y, e.checked.Z)
-            end
-        end
-    end
-    for c, g in Esp.ghosts do
-        if not gseen[c] then
-            g:Destroy()
-            Esp.ghosts[c] = nil
-        end
-    end
     -- flags: gold = theirs to take, blue = yours to take back
     local fseen = {}
     if Settings.EspFlags and not Game.inLobby() then
@@ -3357,14 +3353,14 @@ function Esp.step()
             if not e.ally and e.team and not e.frozen and Game.halfOf(e.pos.X) == enemy then
                 rseen[e.char] = true
                 local r = Esp.rings[e.char]
-                if not (r and r.Parent) then
+                if not (r and r.Parent and r.Parent == World) then
                     r = Instance.new("Part")
                     r.Shape = Enum.PartType.Cylinder
                     r.Anchored, r.CanCollide, r.CanQuery, r.CanTouch, r.CastShadow = true, false, false, false, false
                     r.Material = Enum.Material.ForceField
                     r.Color = ENEMY
                     r.Transparency = 0.5
-                    r.Parent = World
+                    r.Parent = worldFolder()
                     Esp.rings[e.char] = r
                 end
                 local d = (Lunge.range * math.max(1, e.lungeMul or 0) + 3) * 2
@@ -3380,16 +3376,56 @@ function Esp.step()
         end
     end
 end
+-- Where the server will check a tag on each enemy, every frame (a white ball; pink when they've gone quiet and
+-- it's a guess between what it last heard and their body). Hidden for anyone frozen, dead or with nothing to go
+-- on, and snapped back to their body right after a respawn (their Sync history is from somewhere else).
+local GHOST_SIZE = V3(1.6, 1.6, 1.6)
+function Esp.ghostStep()
+    local gseen = {}
+    if Settings.ShowServerPos and not Game.inLobby() then
+        for _, e in People.list do
+            local hum = e.char:FindFirstChildOfClass("Humanoid")
+            local dead = not e.root.Parent or (hum and hum.Health <= 0)
+            if not e.ally and e.team and not e.frozen and not dead and e.checked then
+                local q = e.checked
+                if flat(q - e.pos).Magnitude > 40 then
+                    q = e.pos
+                end
+                gseen[e.char] = true
+                local g = Esp.ghosts[e.char]
+                if not (g and g.Parent and g.Parent == World) then
+                    g = Instance.new("Part")
+                    g.Name = "ctf_ghost"
+                    g.Shape = Enum.PartType.Ball
+                    g.Size = GHOST_SIZE
+                    g.Anchored, g.CanCollide, g.CanQuery, g.CanTouch, g.CastShadow = true, false, false, false, false
+                    g.Material = Enum.Material.Neon
+                    g.Transparency = 0.3
+                    g.Parent = worldFolder()
+                    Esp.ghosts[e.char] = g
+                end
+                g.Color = e.stale and Color3.fromRGB(255, 64, 192) or Color3.new(1, 1, 1)
+                g.CFrame = CFrame.new(q.X, e.pos.Y, q.Z)
+            end
+        end
+    end
+    for c, g in Esp.ghosts do
+        if not gseen[c] then
+            g:Destroy()
+            Esp.ghosts[c] = nil
+        end
+    end
+end
 -- the route: green to the flag, gold back home, red where it's risky
 local Route = { pool = {}, used = 0 }
 local function seg(a, b, color)
     Route.used += 1
     local p = Route.pool[Route.used]
-    if not p then
+    if not (p and p.Parent and p.Parent == World) then
         p = Instance.new("Part")
         p.Anchored, p.CanCollide, p.CanQuery, p.CanTouch, p.CastShadow = true, false, false, false, false
         p.Material = Enum.Material.Neon
-        p.Parent = World
+        p.Parent = worldFolder()
         Route.pool[Route.used] = p
     end
     local len = (b - a).Magnitude
@@ -3561,7 +3597,9 @@ connect(RunService.Heartbeat, function(dt)
             routeAt = now
             Route.draw()
         end
-        if now - espAt > 0.15 then
+        worldFolder()
+        Esp.ghostStep()
+        if now - espAt > 0.1 then
             espAt = now
             Esp.step()
         end
