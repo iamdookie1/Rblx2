@@ -522,7 +522,15 @@ function People.update(dt)
             local sliding = slideUntil > now
             -- a dash (backdash, sidestep...) is a burst faster than anyone runs, that isn't a lunge
             if raw.Magnitude > 45 and not sliding then
+                if clock - rec.dodgeAt > 0.6 and Intel then
+                    pcall(Intel.fromDash, c, root, raw, 0.1)
+                end
                 rec.dodgeAt = clock
+            end
+            -- a slide: seen once per slide (SlideUntil), with its start
+            if sliding and rec.slideSeen ~= slideUntil and Intel then
+                rec.slideSeen = slideUntil
+                pcall(Intel.fromSlide, c, root)
             end
             People.last[c] = rec
             seen[c] = true
@@ -1606,7 +1614,7 @@ end
 -- round trip before it got here, so "down until" assumes the earliest start it could have had (never says a dodge
 -- is down when it could be back), and "mid-dash" the likeliest.
 -- It also learns how fast each person answers your lunge with a dodge: from your lunge to their dodge reaching you.
-Intel = { by = setmetatable({}, { __mode = "k" }), count = 0, status = "Listening for the game's events",
+Intel = { by = setmetatable({}, { __mode = "k" }), count = 0, seen = 0, slides = 0, dashes = 0, status = "Listening for the game's events",
     mine = nil, caught = 0, juked = 0, missed = 0 }
 local LOCK_MAX, JUMP_CD, JUMP_AIR = 1.5, 2.5, 0.45
 pcall(function()
@@ -1674,19 +1682,102 @@ function Intel.slot(c, slot)
     end
     return v
 end
+-- A use of `name` by c that started at `start` (your clock), `early` at the soonest. The same use seen twice (the
+-- game's event and their movement) is kept once, at the earliest. True if it's new.
+function Intel.record(c, name, start, early, dir)
+    if typeof(c) ~= "Instance" or type(name) ~= "string" or c == LocalPlayer.Character then
+        return false
+    end
+    local r = Intel.of(c)
+    local now = os.clock()
+    local prev = r.used[name]
+    if prev and math.abs(prev.start - start) < 0.6 then
+        if start < prev.start then
+            prev.start = start
+            prev.startS = Game.now() - (now - start)
+        end
+        prev.early = math.min(prev.early, early)
+        prev.dir = prev.dir or dir
+        r.lock = math.max(r.lock, prev.early + Intel.lockFor(name))
+        return false
+    end
+    r.used[name] = { at = now, early = early, start = start, startS = Game.now() - (now - start), dir = dir }
+    r.lock = math.max(r.lock, early + Intel.lockFor(name))
+    r.uses += 1
+    return true
+end
+-- which of their slots they'd use where they are: Own on their half, Enemy on yours
+function Intel.slotAt(c, pos)
+    local team = Game.teamOf(c)
+    return Intel.slot(c, team and Game.halfOf(pos.X) == team and "Own" or "Enemy")
+end
+-- seen from what's on every character: a slide (SlideUntil, or the SLIDE flag in their Sync stream, which has its
+-- exact start). Whatever catch move is in the slot for that half (Lunge / Tackle / Power Slide: their own times).
+function Intel.fromSlide(c, root)
+    if not (c and root) or c == LocalPlayer.Character then
+        return
+    end
+    local nowS, now = Game.now(), os.clock()
+    local name = Intel.slotAt(c, root.Position)
+    if not CATCH_MUL[name] then
+        name = "slide"
+    end
+    local it = Moves.item(name)
+    local tscale = name == "lunge" and (it.Reach or 0.5) or name == "slide" and 1 or (it.TimeMul or 1)
+    local startS
+    local L = Lag.lungeOf(c, nowS)
+    if L and L.t0 then
+        startS = L.t0
+    else
+        local untilS = c:GetAttribute("SlideUntil") or 0
+        if untilS <= nowS then
+            return
+        end
+        startS = untilS - Lunge.burst * tscale
+    end
+    local start = now - math.max(0, nowS - startS)
+    if Intel.record(c, name, start, start - 0.05, nil) then
+        Intel.seen += 1
+        Intel.slides += 1
+        if Intel.onUse then
+            Intel.onUse(c, name)
+        end
+    end
+end
+-- seen from a burst faster than anyone runs (not a slide): the dash in the slot for that half
+function Intel.fromDash(c, root, vel, lateBy)
+    if not (c and root) or c == LocalPlayer.Character then
+        return
+    end
+    local name = Intel.slotAt(c, root.Position)
+    if CATCH_MUL[name] or name == "" then
+        return
+    end
+    local spec = Moves.spec(name, 32)
+    if spec.kind ~= "dash" then
+        return
+    end
+    local start = os.clock() - (lateBy or 0.1) - 0.04
+    if Intel.record(c, name, start, start - 0.1, vel.Magnitude > 1 and vel.Unit or nil) then
+        Intel.seen += 1
+        Intel.dashes += 1
+        if Intel.onUse then
+            Intel.onUse(c, name)
+        end
+    end
+end
 function Intel.heard(c, name, dir)
     if typeof(c) ~= "Instance" or type(name) ~= "string" or c == LocalPlayer.Character then
         return
     end
     local r = Intel.of(c)
-    local now, nowS = os.clock(), Game.now()
+    local now = os.clock()
     local rtt = Intel.rtt()
-    local early = now - rtt - 0.08
-    local start = now - rtt * 0.6
-    r.used[name] = { at = now, early = early, start = start, startS = nowS - rtt * 0.6, dir = typeof(dir) == "Vector3" and flat(dir) or nil }
-    r.lock = math.max(r.lock, early + Intel.lockFor(name))
-    r.uses += 1
+    local isNew = Intel.record(c, name, now - rtt * 0.6, now - rtt - 0.08, typeof(dir) == "Vector3" and flat(dir) or nil)
     Intel.count += 1
+    if not isNew then
+        return
+    end
     -- answering your lunge: how long it took to get here
     local m = Intel.mine
     if m and m.who == c and not m.answered and name ~= "slide" then
@@ -1754,7 +1845,7 @@ function Intel.readyIn(c, name)
     end
     -- stumbling after a lunge, or locked: nothing works
     t = math.max(t, (c:GetAttribute("StumbleUntil") or 0) - nowS, (c:GetAttribute("LockedUntil") or 0) - nowS)
-    if Intel.count == 0 and t <= 0 then
+    if Intel.count == 0 and Intel.seen == 0 and t <= 0 then
         return nil
     end
     return math.max(0, t)
@@ -1821,11 +1912,16 @@ task.spawn(function()
         if not alive() then
             return
         end
+        Intel.raw = (Intel.raw or 0) + 1
         local name = EVENT_ITEM[kind]
+        local ok, err = true, nil
         if name then
-            pcall(Intel.heard, a, name, b)
+            ok, err = pcall(Intel.heard, a, name, b)
         elseif kind == "Ability" and type(b) == "string" then
-            pcall(Intel.heard, a, b, c2)
+            ok, err = pcall(Intel.heard, a, b, c2)
+        end
+        if not ok then
+            Intel.status = "Error reading an event: " .. tostring(err):sub(1, 100)
         end
     end)
 end)
@@ -3125,7 +3221,7 @@ local function tag(c)
     end
     local bb = Instance.new("BillboardGui")
     bb.Name = "ctf_tag"
-    bb.Size = UDim2.fromOffset(170, 34)
+    bb.Size = UDim2.fromOffset(260, 46)
     bb.StudsOffset = V3(0, 3.6, 0)
     bb.AlwaysOnTop = true
     bb.MaxDistance = 600
@@ -3135,6 +3231,7 @@ local function tag(c)
     l.TextStrokeTransparency = 0.4
     l.Font = Enum.Font.GothamBold
     l.TextSize = 13
+    l.TextWrapped = true
     l.Parent = bb
     bb.Parent = Gui
     t = { gui = bb, label = l }
@@ -3167,11 +3264,16 @@ function Esp.step()
                 -- their dodge on your half, their lunge on theirs: green while it's spent (your moment)
                 if Settings.ShowCooldowns and not e.ally and not e.frozen then
                     local onMine = Game.halfOf(e.pos.X) == Game.myTeam()
-                    local t = onMine and Intel.dodgeIn(e) or (not onMine and Intel.lungeIn(e))
-                    local what = onMine and "DODGE" or "LUNGE"
-                    if t ~= nil and t ~= false then
-                        bits[#bits + 1] = t > 0.05 and ('<font color="#60ff90">%s %.1fs</font>'):format(what, t) or ('<font color="#ff9040">%s ready</font>'):format(what)
+                    local t
+                    if onMine then
+                        t = Intel.dodgeIn(e)
+                    else
+                        t = Intel.lungeIn(e)
                     end
+                    local what = onMine and "DODGE" or "LUNGE"
+                    -- nothing seen from them yet: as far as anyone can tell it's ready
+                    t = t or 0
+                    bits[#bits + 1] = t > 0.05 and ('<font color="#60ff90">%s %.1fs</font>'):format(what, t) or ('<font color="#ff9040">%s ready</font>'):format(what)
                 end
                 -- how late they're drawn: green fine, orange near the server's 0.25 s limit, red past it (tags
                 -- on them by touch get "too far"), with how far off they're drawn from where the server checks
@@ -3633,7 +3735,7 @@ do
                 end
             end
         end
-        return ("%s (%d heard)\nYour lunges: caught %d, dodged %d, missed %d%s"):format(Intel.status, Intel.count, Intel.caught, Intel.juked, Intel.missed,
+        return ("%s (%d events in)\nSeen: %d from the game's events, %d slides and %d dashes from movement\nYour lunges: caught %d, dodged %d, missed %d%s"):format(Intel.status, Intel.raw or 0, Intel.count, Intel.slides, Intel.dashes, Intel.caught, Intel.juked, Intel.missed,
             #bits > 0 and ("\n" .. table.concat(bits, "\n", 1, math.min(#bits, 4))) or "")
     end)
     local G = Tab:AddSection({ Title = "Lag", Description = "Beating \"too far\"", Side = "Left" })

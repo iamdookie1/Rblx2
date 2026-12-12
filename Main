@@ -394,8 +394,18 @@ local function runScript(entry)
         return
     end
 
-    local url = REPO_RAW_BASE .. entry.Script
-    Log:Log('fetching ' .. entry.Script)
+    -- the branch URL is cached up to 5 minutes (see above); the latest commit's own URL never is
+    local base = REPO_RAW_BASE
+    local okSha, sha = pcall(function()
+        return game:GetService("HttpService"):JSONDecode(game:HttpGet('https://api.github.com/repos/iamdookie1/Rblx2/commits/main')).sha
+    end)
+    if okSha and type(sha) == 'string' and #sha >= 7 then
+        base = ('https://raw.githubusercontent.com/iamdookie1/Rblx2/%s/'):format(sha)
+    else
+        Log:Warn('could not resolve the latest commit, using main (may be up to 5 minutes old)')
+    end
+    local url = base .. entry.Script
+    Log:Log('fetching ' .. entry.Script .. (base ~= REPO_RAW_BASE and (' @ ' .. sha:sub(1, 7)) or ''))
 
     local ok, source = pcall(game.HttpGet, game, url)
     if not ok then
