@@ -13,7 +13,8 @@
 --   Moving    CTF_Move reads Humanoid.MoveDirection every frame and does the rest itself: speed, turning,
 --             sprint (Shift), stamina, animations, the grab/catch/rescue checks. So everything here moves you
 --             by giving the game input (the PlayerModule's move), never by setting your position, and uses the
---             game's own action/sprint/stamina functions. It looks and plays exactly like a person.
+--             game's own action/sprint/stamina functions. It looks and plays exactly like a person. The one
+--             exception is Force tag, which steps you the last few studs onto a runner just out of touch.
 --   Events    The server tells every client the moment anyone lunges ("Catch"), backdashes ("Dash"), jumps or uses an
 --             ability ("Ability", name). With the game's cooldown rules that says exactly when each enemy's dodge and
 --             lunge are back (Intel): the auto lunge goes the moment a dodge is spent, the auto dodge ignores
@@ -74,7 +75,7 @@ local Settings = {
     Bot = false, BotMode = "Auto", Caution = 0.35, ThreatReach = 2,
     -- helpers while you play yourself
     AutoLunge = true, LungeAim = true, LungeSure = 70, AutoDodge = true, DodgeEarly = true, DodgeSteer = true, AntiBait = true, ReactGuess = 0.3,
-    SteerAssist = true, LeadLag = true, SendTags = true, RewindReach = true, GrabReach = true, GrabDist = 7, RescueReach = true, RescueDist = 6, NoSelfReport = true, TagReach = 4.5, ClaimMe = 5, ClaimThem = 3, ClaimLearn = true, ShowLag = true, ShowServerPos = false, ShowCooldowns = true,
+    SteerAssist = true, LeadLag = true, SendTags = true, ForceTag = true, ForceReach = 5, RewindReach = true, GrabReach = true, GrabDist = 7, RescueReach = true, RescueDist = 6, NoSelfReport = true, TagReach = 4.5, ClaimMe = 5, ClaimThem = 3, ClaimLearn = true, ShowLag = true, ShowServerPos = false, ShowCooldowns = true,
     -- movement
     InfStamina = true, AlwaysSprint = false, SpeedBoost = false, SpeedMult = 1.2, DashButton = IsTouch,
     -- view
@@ -3118,6 +3119,105 @@ function Tags.step(root, my)
     end
 end
 
+--// Force tag \\--
+-- Claims alone don't catch someone running 2-3 studs ahead: the game only sends a tag when your hitbox overlaps
+-- theirs, and the server checks a runner at most 0.25 s back and favours them by now (RunnerNowSlack), so a
+-- touch that isn't real by the time it lands is "too far". Force makes it real: your body steps the last few
+-- studs onto them in one frame (a few studs, far inside the anti-cheat's 25 stud margin, and spaced out so the
+-- average stays under its 48 studs/s), lands where the server checks them leaning toward where they are by now,
+-- the game's own position stream goes out with it, and the tag follows in the same frame with honest positions.
+local Force = { last = -math.huge, at = {}, used = 0, status = "Ready", gap = 0.45, each = 0.6 }
+-- Where you land: on the line from where the server checks them (q) to where they are by the time your tag
+-- lands (n), as near the middle as keeps both within 2.4 studs centre to centre. Boxes 1.6 deep, so that's well
+-- inside the server's 2 stud slack against either moment, whichever one it judges by.
+local function forceSpot(p, q, n)
+    local lean = flat(n - q)
+    local L = lean.Magnitude
+    local k = L > 0.05 and math.min(L / 2, 2.4) or 0
+    local A = L > 0.05 and q + lean.Unit * k or q
+    return V3(A.X, p.Y, A.Z)
+end
+function Force.sendOwn(root)
+    -- the game's own position report, right away, so the server has you there before the tag arrives
+    local sync = Lag.sync()
+    local syncIn = Game.remote("SyncIn")
+    if not (SyncShared and SyncShared.encodeOwn and syncIn and sync and sync.on) then
+        return
+    end
+    local okOn, on = pcall(sync.on)
+    if not (okOn and on) then
+        return
+    end
+    pcall(function()
+        local cf = root.CFrame
+        syncIn:FireServer(SyncShared.encodeOwn(Game.now(), cf.Position, SyncShared.yawOf(cf), root.AssemblyLinearVelocity, 0, nil))
+    end)
+end
+function Force.step(root, my)
+    if not Settings.ForceTag then
+        Force.status = "Off"
+        return
+    end
+    local c = LocalPlayer.Character
+    if not c or c:GetAttribute("Frozen") then
+        return
+    end
+    local now, nowS = os.clock(), Game.now()
+    if (c:GetAttribute("StumbleUntil") or 0) > nowS or (c:GetAttribute("LockedUntil") or 0) > nowS or now - Force.last < Force.gap then
+        return
+    end
+    local p = root.Position
+    if Game.halfOf(p.X) ~= my then
+        return
+    end
+    local sync = Lag.sync()
+    if not sync then
+        return
+    end
+    local myBox = boxOf(c)
+    local reach = Settings.ForceReach
+    local best, bestM, bestE, bestQ
+    for _, e in People.list do
+        if not e.ally and e.team and not e.frozen and not e.locked and e.root.Parent and not e.stale
+            and now - (Force.at[e.char] or -99) > Force.each and Game.halfOf(e.pos.X) == my then
+            local d = sync.data and sync.data[e.char]
+            if d and type(d.s) == "table" and #d.s > 0 and flat(e.pos - p).Magnitude < reach + 6 then
+                -- where the server checks them (as deep as its runner rewind goes) and where they are by the time it does
+                local checkAt = math.max(d.rt or 0, nowS - math.min(Lag.rewind, TAG_WINDOW) + 0.08)
+                local okQ, q = pcall(sync.at, d.s, checkAt)
+                local okN, n = pcall(sync.at, d.s, nowS)
+                if okQ and typeof(q) == "Vector3" then
+                    n = okN and typeof(n) == "Vector3" and n or q
+                    local theirCF = e.root.CFrame
+                    local gap = Tags.gap(p, root.CFrame, myBox, q, theirCF, boxOf(e.char))
+                    if gap > 0.2 and Game.halfOf(q.X) == my and not Game.safeIn(my, q, e.char) then
+                        -- (the server has them about as late as you do: their trip up is about yours)
+                        local spot = forceSpot(p, q, n)
+                        local move = spot and flat(spot - p)
+                        local m = move and move.Magnitude or math.huge
+                        if spot and m >= 0.3 and m <= reach and move:Dot(flat(n - p)) > 0 and Game.halfOf(spot.X) == my and (not bestM or m < bestM) then
+                            local wall = Game.wallAt(p, move.Unit, m + 0.6)
+                            if not wall then
+                                best, bestM, bestE, bestQ = spot, m, e, q
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if not best then
+        return
+    end
+    root.CFrame = root.CFrame + (best - p)
+    Force.last, Force.at[bestE.char] = now, now
+    Force.used += 1
+    Force.sendOwn(root)
+    -- the tag goes this frame, not after the usual spacing
+    Tags.at[bestE.char], Tags.last = nil, -math.huge
+    Force.status = ("Stepped %.1f studs onto %s"):format(bestM, bestE.char.Name)
+end
+
 --// Grab and rescue reach \\--
 -- Grabs and rescues are claimed the same way as tags: the game sends Action "Grab" (flag, server time, your
 -- position) when you're within PickupRadius (4) of a flag in their zone, and "Rescue" (teammate, server time,
@@ -3697,6 +3797,7 @@ function Steer.react()
         if Settings.AutoLunge or Bot.active then
             Assist.lunge(root, my)
         end
+        Force.step(root, my)
         Tags.step(root, my)
         Reach.step(root, my, enemy)
     end
@@ -3962,6 +4063,9 @@ do
     toggle(G, "LeadLag", "Lead for lag", "Aims lunges and chases (and judges walk-ups) at where they really are, not where they're drawn")
     toggle(G, "SendTags", "Send tags myself",
         "Sends the tag with the server's own timing the moment you're within reach of where it checks them. Gets past \"too far\"; it's the game's tag call sent by the script")
+    toggle(G, "ForceTag", "Force tag",
+        "Someone just out of touch (2-3 studs ahead): your body steps the last few studs onto where the server checks them and the tag goes the same frame, so the touch is real when it lands")
+    slider(G, "ForceReach", "Force tag up to", 1, 7, 1, " studs", "The furthest it steps you. Spaced out so the game's anti-cheat (25 stud margin, 48 studs/s average) never sees it")
     toggle(G, "RewindReach", "Rewind reach",
         "Stamps the tag with the moment, inside the server's own rewind window, when they were closest to you. Catches people running just ahead (they were where you are a split second ago)")
     slider(G, "TagReach", "Tag reach", 2.5, 7, 1, " studs", "How close to where the server checks them before claim reach. The server allows its 2 stud slack between hitboxes")
@@ -3974,6 +4078,7 @@ do
     status(G, function()
         local sc = Settings.ClaimLearn and ("\nClaim reach at %d%%, rewind up to %.2fs"):format(math.floor(Tags.scale * 100 + 0.5), math.min(Lag.rewind, TAG_WINDOW) - 0.08 - (1 - Tags.depth) * 0.15) or ""
         return Tags.status .. (Tags.sent > 0 and ("\nSent %d, caught %d, too far %d"):format(Tags.sent, Tags.caught, Tags.rejected) or "") .. sc
+            .. (Settings.ForceTag and ("\nForce: %s (%d steps)"):format(Force.status, Force.used) or "")
     end)
     local R = Tab:AddSection({ Title = "Reach", Description = "Grabs and rescues claimed early, like tags", Side = "Left" })
     toggle(R, "GrabReach", "Grab reach", "Grabs a flag before you reach it: claims your position up to the distance below closer (the server allows 14)")
