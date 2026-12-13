@@ -74,7 +74,7 @@ local Settings = {
     Bot = false, BotMode = "Auto", Caution = 0.35, ThreatReach = 2,
     -- helpers while you play yourself
     AutoLunge = true, LungeAim = true, LungeSure = 70, AutoDodge = true, DodgeEarly = true, DodgeSteer = true, AntiBait = true, ReactGuess = 0.3,
-    SteerAssist = true, LeadLag = true, SendTags = true, GrabReach = true, GrabDist = 7, RescueReach = true, RescueDist = 6, NoSelfReport = true, TagReach = 4.5, ClaimMe = 5, ClaimThem = 3, ClaimLearn = true, ShowLag = true, ShowServerPos = false, ShowCooldowns = true,
+    SteerAssist = true, LeadLag = true, SendTags = true, RewindReach = true, GrabReach = true, GrabDist = 7, RescueReach = true, RescueDist = 6, NoSelfReport = true, TagReach = 4.5, ClaimMe = 5, ClaimThem = 3, ClaimLearn = true, ShowLag = true, ShowServerPos = false, ShowCooldowns = true,
     -- movement
     InfStamina = true, AlwaysSprint = false, SpeedBoost = false, SpeedMult = 1.2, DashButton = IsTouch,
     -- view
@@ -2921,7 +2921,16 @@ end
 -- body: CTF_Shared.BoxGap) may be ClaimSlack (2) apart. So a claim can put you and them closer together than you
 -- are, inside those slacks: "Claim reach". How much it gets away with is learnt from the server's answers
 -- (ClaimNo = too far, Frozen = caught) when Learn is on.
-local Tags = { at = {}, last = -math.huge, sent = 0, caught = 0, rejected = 0, status = "Off", scale = 0.6, pending = {} }
+-- Rewind reach: the server checks them where they were at the time the tag is stamped with, as far back as its
+-- rewind allows (Tag.MaxRewind 0.3, for the runner RunnerRewindMax 0.2 + RunnerRewindExtra 0.05). The game stamps
+-- the moment it draws them; any moment in that window is just as valid. Someone running 2-3 studs ahead of you
+-- was standing where you are a tenth of a second ago, so the stamp goes on the moment in the window when they
+-- were closest to you. How deep into the window it goes is learnt too (a "too far" on a deep one backs it off).
+local Tags = { at = {}, last = -math.huge, sent = 0, caught = 0, rejected = 0, status = "Off", scale = 0.6, pending = {}, depth = 0.9 }
+local TAG_WINDOW = 0.25
+pcall(function()
+    TAG_WINDOW = math.min(Config.Tag.MaxRewind or 0.3, (Config.Tag.RunnerRewindMax or 0.2) + (Config.Tag.RunnerRewindExtra or 0.05))
+end)
 local TAG_SLACK, ME_SLACK, THEM_SLACK = 2, 14, 9
 pcall(function()
     TAG_SLACK = Config.Tag.ClaimSlack or TAG_SLACK
@@ -2978,6 +2987,12 @@ function Tags.listen()
                 Tags.status = ("Too far on quiet %s by %s: trying the other next"):format(who.Name, pend.guess == "body" and "their body" or "last heard")
                 return
             end
+            if (pend.rewound or 0) > 0.03 and Settings.ClaimLearn then
+                -- a deep stamp: back off how far into the window it goes first
+                Tags.depth = math.max(0.2, Tags.depth - 0.2)
+                Tags.status = ("Too far on %s (stamped %.2fs back): rewinding less"):format(who.Name, pend.rewound)
+                return
+            end
             if pend.extra > 0.5 and Settings.ClaimLearn then
                 Tags.scale = math.max(0, Tags.scale - 0.15)
             end
@@ -2993,8 +3008,12 @@ function Tags.settle()
             Tags.caught += 1
             if Settings.ClaimLearn then
                 Tags.scale = math.min(1, Tags.scale + 0.05)
+                if (pend.rewound or 0) > 0.03 then
+                    Tags.depth = math.min(1, Tags.depth + 0.05)
+                end
             end
-            Tags.status = ("Caught %s (claimed %.1f studs closer)"):format(who.Name, pend.extra)
+            Tags.status = ("Caught %s (claimed %.1f studs closer%s)"):format(who.Name, pend.extra,
+                (pend.rewound or 0) > 0.03 and (", stamped %.2fs back"):format(pend.rewound) or "")
         elseif now - pend.at > 0.8 then
             Tags.pending[who] = nil
         end
@@ -3030,6 +3049,7 @@ function Tags.step(root, my)
             local sync = Lag.sync()
             local d = sync and sync.data[e.char]
             local q, checkAt, sendAt
+            local rewound = 0
             if e.stale then
                 -- quiet: what the server last heard (with its time) or their body (no time, like the game's own)
                 q, checkAt = e.checked, nowS - Lag.rewind + 0.08
@@ -3042,6 +3062,30 @@ function Tags.step(root, my)
                     q, checkAt = e.checked, e.checkAt
                 end
                 sendAt = checkAt
+                -- Rewind reach: the moment in the server's window when they were closest to you
+                if Settings.RewindReach and d and type(d.s) == "table" and #d.s > 1 and flat(e.pos - p).Magnitude < 30 then
+                    -- as deep as the plain stamp may go (the same 0.08 s for the trip), less while it's learning
+                    local lo = math.max(nowS - math.min(Lag.rewind, TAG_WINDOW) + 0.08 + (1 - Tags.depth) * 0.15, d.s[1].t)
+                    local hi = math.min(nowS, d.s[#d.s].t)
+                    local baseD = flat(q - p).Magnitude
+                    local bestD, bestT, bestQ = baseD, checkAt, q
+                    local tau = lo
+                    while tau <= hi do
+                        local okT, qt = pcall(sync.at, d.s, tau)
+                        if okT and typeof(qt) == "Vector3" then
+                            local dd = flat(qt - p).Magnitude
+                            -- (only for a real gain; ties stay on the drawn moment)
+                            if dd < bestD - 0.3 then
+                                bestD, bestT, bestQ = dd, tau, qt
+                            end
+                        end
+                        tau += 0.01
+                    end
+                    if bestT ~= checkAt then
+                        q, checkAt, sendAt = bestQ, bestT, bestT
+                        rewound = math.max(0, (d.rt or bestT) - bestT)
+                    end
+                end
             end
             -- the server judges where it has them, not where they're drawn, so only that has to be on your half
             if Game.halfOf(q.X) == my and not Game.safeIn(my, q, e.char) and (e.stale or Game.halfOf(e.pos.X) == my or e.behind > 3)
@@ -3062,7 +3106,7 @@ function Tags.step(root, my)
                     if Game.halfOf(claimMe.X) == my and Game.halfOf(claimThem.X) == my and not Game.safeIn(my, claimThem, e.char) then
                         Tags.at[e.char], Tags.last = now, now
                         Tags.sent += 1
-                        Tags.pending[e.char] = { at = now, extra = meGo + themGo, guess = e.stale and e.guess or nil }
+                        Tags.pending[e.char] = { at = now, extra = meGo + themGo, guess = e.stale and e.guess or nil, rewound = rewound }
                         pcall(action.FireServer, action, "Hit", e.char, nowS, claimMe, claimThem, sendAt)
                         Tags.status = ("Sent a tag on %s (%.1f studs apart, claimed %.1f closer%s)"):format(e.char.Name, math.max(gap, 0), meGo + themGo,
                             e.stale and (", quiet %.1fs, by %s"):format(e.quiet or 0, e.guess == "body" and "their body" or "last heard") or "")
@@ -3918,6 +3962,8 @@ do
     toggle(G, "LeadLag", "Lead for lag", "Aims lunges and chases (and judges walk-ups) at where they really are, not where they're drawn")
     toggle(G, "SendTags", "Send tags myself",
         "Sends the tag with the server's own timing the moment you're within reach of where it checks them. Gets past \"too far\"; it's the game's tag call sent by the script")
+    toggle(G, "RewindReach", "Rewind reach",
+        "Stamps the tag with the moment, inside the server's own rewind window, when they were closest to you. Catches people running just ahead (they were where you are a split second ago)")
     slider(G, "TagReach", "Tag reach", 2.5, 7, 1, " studs", "How close to where the server checks them before claim reach. The server allows its 2 stud slack between hitboxes")
     slider(G, "ClaimMe", "Claim reach: you", 0, 11, 1, " studs",
         "Claims you're up to this much closer than you are (the server accepts your position up to 14 studs off)")
@@ -3926,7 +3972,7 @@ do
     toggle(G, "ClaimLearn", "Learn what works",
         "Backs off the claim reach after a \"too far\" and creeps it back up after catches, so it settles where this server accepts")
     status(G, function()
-        local sc = Settings.ClaimLearn and ("\nClaim reach at %d%%"):format(math.floor(Tags.scale * 100 + 0.5)) or ""
+        local sc = Settings.ClaimLearn and ("\nClaim reach at %d%%, rewind up to %.2fs"):format(math.floor(Tags.scale * 100 + 0.5), math.min(Lag.rewind, TAG_WINDOW) - 0.08 - (1 - Tags.depth) * 0.15) or ""
         return Tags.status .. (Tags.sent > 0 and ("\nSent %d, caught %d, too far %d"):format(Tags.sent, Tags.caught, Tags.rejected) or "") .. sc
     end)
     local R = Tab:AddSection({ Title = "Reach", Description = "Grabs and rescues claimed early, like tags", Side = "Left" })
