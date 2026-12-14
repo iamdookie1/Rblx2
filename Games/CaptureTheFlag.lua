@@ -74,7 +74,7 @@ local Settings = {
     -- bot
     Bot = false, BotMode = "Auto", Caution = 0.35, ThreatReach = 2,
     -- helpers while you play yourself
-    AutoLunge = true, LungeAim = true, LungeSure = 70, AutoDodge = true, DodgeEarly = true, DodgeSteer = true, AntiBait = true, ReactGuess = 0.3,
+    AutoLunge = true, LungeAim = true, LungeSure = 70, LungeHome = 220, WalkCatch = 0.25, AutoDodge = true, DodgeEarly = true, DodgeSteer = true, AntiBait = true, ReactGuess = 0.3,
     SteerAssist = true, LeadLag = true, SendTags = true, ForceTag = true, ForceReach = 5, RewindReach = true, GrabReach = true, GrabDist = 7, RescueReach = true, RescueDist = 6, NoSelfReport = true, TagReach = 4.5, ClaimMe = 5, ClaimThem = 3, ClaimLearn = true, ShowLag = true, ShowServerPos = false, ShowCooldowns = true,
     -- movement
     InfStamina = true, AlwaysSprint = false, SpeedBoost = false, SpeedMult = 1.2, DashButton = IsTouch,
@@ -2360,7 +2360,19 @@ function Dodge.check(root, why)
     elseif useMove and spec.kind == "guard" and not spec.safe and not lunging and hit > 0.5 then
         useMove, holding = false, true
     end
-    local E = Dodge.escape(p, threats, (useMove and spec.kind == "dash") and spec or run, nil, Dodge.goal(root, my, enemy), enemy)
+    local useSpec = (useMove and spec.kind == "dash") and spec or run
+    local goal = Dodge.goal(root, my, enemy)
+    local E = Dodge.escape(p, threats, useSpec, nil, goal, enemy)
+    -- A juke already going keeps its way: re-picked every frame, two near-equal ways (left / right of the lunge)
+    -- swap back and forth and you run straight down its line. Only a clearly better way replaces it.
+    if not useMove and Dodge.steerDir and now < Dodge.steerUntil and Dodge.juking then
+        local carrying = c:GetAttribute("Carrying") == true
+        local old = Dodge.score(Dodge.steerDir, p, threats, useSpec, nil, goal, enemy, Game.wallAt(p, Dodge.steerDir, Moves.dist(useSpec) + 2.5), carrying)
+        local new = Dodge.score(E, p, threats, useSpec, nil, goal, enemy, Game.wallAt(p, E, Moves.dist(useSpec) + 2.5), carrying)
+        if new < old + 4 then
+            E = Dodge.steerDir
+        end
+    end
     local fired = false
     if useMove then
         if spec.kind == "dash" then
@@ -2389,7 +2401,9 @@ function Dodge.check(root, why)
         Dodge.steerUntil = now + (fired and 0.4 or 0.3)
     elseif Settings.DodgeSteer and (fired or lunging) then
         Dodge.steerDir = E
-        Dodge.steerUntil = now + (fired and 0.2 or 0.25)
+        -- a juke lasts till the lunge has gone by (when it would have got you, and a bit), not a fixed blip
+        Dodge.steerUntil = now + (fired and 0.2 or math.clamp(hit + 0.2, 0.25, 0.6))
+        Dodge.juking = not fired
     end
 end
 -- every Sync batch (30 a second, the lunger's own report of a lunge in it): checked as it lands
@@ -2758,6 +2772,35 @@ function Assist.lunge(root, my)
                         end
                     end
                 end
+                -- Close enough to just run into: running gets there inside Run into them (they keep going as they
+                -- are; mid-slide, where it ends), so the lunge and the stumble after it are saved for when it's
+                -- needed. Only for a lunge (a dash or grow leaves you free), not on someone charging at you (a
+                -- lunge covers their dodge too), and not if they're about to be safe by then.
+                if meet and mul and Settings.WalkCatch > 0 then
+                    local mySp = math.max(speed, runSpeed())
+                    local target = tEnd > 0 and endPos or ep
+                    local tv = tEnd > 0 and Vector3.zero or flat(run)
+                    local rel = flat(target - p)
+                    local charging = rel.Magnitude > 0.01 and tv:Dot(-rel.Unit) > mySp * 0.5
+                    local tw
+                    if rel.Magnitude <= box then
+                        tw = 0
+                    elseif not charging then
+                        tw = Bot.intercept(rel - rel.Unit * box, tv, mySp)
+                    end
+                    if tw then
+                        tw = math.max(tw, tEnd)
+                    end
+                    if tw and tw <= Settings.WalkCatch then
+                        local q = at(tw + 0.1)
+                        if Game.halfOf(q.X) == my and not Game.safeIn(my, q, e.char) and math.abs(q.X) > 3 then
+                            meet = nil
+                            if not best then
+                                Assist.lungeStatus = ("Running into %s (%.2f s away): saving the lunge"):format(e.char.Name, tw)
+                            end
+                        end
+                    end
+                end
                 if meet then
                     local spot = at(meet)
                     local aim = flat(spot - p)
@@ -2824,10 +2867,100 @@ function Assist.lunge(root, my)
         Assist.lungeAt = now
         if mul then
             Intel.lunged(best.char)
+            Assist.homing = { char = best.char, untilT = now + Lunge.burst * tscale + windup + 0.1 }
         end
         Assist.lungeStatus = ("%s at %s (meets in %.2f s, %s)"):format(name, best.who, best.meet,
             best.slid and "end of their dash" or best.spent and ("their %s is spent"):format(best.spent)
             or ("%d%% of their ways out covered"):format((best.cover or 1) * 100))
+    end
+end
+-- Homing lunge. The game's slide goes dead straight along the way it started (CTF_Move reads burst.dir every
+-- frame and never turns it), so whatever they do after you go, you slide past where they were. This turns
+-- that same burst.dir each frame toward where the server checks them (their lag spot, led by how long the
+-- slide still needs to get there), at most Lunge homing degrees a second (a full-speed run turns 220). The
+-- game faces you along it and reports it in its own position stream, so it's an ordinary slide that bends.
+function Assist.home(root, my)
+    local now = os.clock()
+    local ctx = Game.ctx
+    local burst = ctx and rawget(ctx, "burst")
+    -- your own lunge (not the auto one): it homes on whoever's in front of it on your half
+    if not Assist.homing and type(burst) == "table" and burst.profile == "Slide" and burst ~= Assist.seenBurst
+        and typeof(burst.dir) == "Vector3" and Game.halfOf(root.Position.X) == my then
+        Assist.seenBurst = burst
+        local dir = flat(burst.dir)
+        local bestE, bestD
+        for _, e in People.list do
+            if not e.ally and e.team and not e.frozen and e.root.Parent then
+                local q = (Settings.LeadLag and e.checked) or e.root.Position
+                local rel = flat(q - root.Position)
+                local d = rel.Magnitude
+                if d < 26 and d > 0.5 and dir.Magnitude > 0.01 and dir.Unit:Dot(rel / d) > 0.5 and Game.halfOf(q.X) == my
+                    and not Game.safeIn(my, q, e.char) and (not bestD or d < bestD) then
+                    bestE, bestD = e, d
+                end
+            end
+        end
+        if bestE then
+            local left = type(burst.untilT) == "number" and math.max(0, burst.untilT - now) or Lunge.burst
+            Assist.homing = { char = bestE.char, untilT = now + left + 0.05 }
+        end
+    end
+    local h = Assist.homing
+    if not h then
+        return
+    end
+    if type(burst) == "table" then
+        Assist.seenBurst = burst
+    end
+    if now > h.untilT or Settings.LungeHome <= 0 or not (type(burst) == "table" and burst.profile == "Slide" and typeof(burst.dir) == "Vector3") then
+        if now > h.untilT then
+            Assist.homing = nil
+        end
+        return
+    end
+    local e = People.byChar and People.byChar[h.char]
+    if not e or e.frozen or not e.root.Parent then
+        Assist.homing = nil
+        return
+    end
+    local p = root.Position
+    -- where the server checks them (as Lead for lag aims), else where they're drawn
+    local q = (Settings.LeadLag and e.checked) or e.root.Position
+    local rel = flat(q - p)
+    local d = rel.Magnitude
+    local dir = flat(burst.dir)
+    if d < 0.5 or dir.Magnitude < 0.01 then
+        return
+    end
+    dir = dir.Unit
+    -- gone past them: leave the slide alone
+    if dir:Dot(rel / d) < -0.2 then
+        Assist.homing = nil
+        return
+    end
+    -- led by how long the slide takes to get there at its speed now
+    local sp = math.max(type(burst.speed) == "number" and burst.speed or 40, 20)
+    local lead = math.clamp(d / sp, 0, 0.35)
+    local T = q + flat(e.vel) * lead
+    -- not over the middle or into your own zone after them (they're safe there; you'd be stuck there)
+    if Game.halfOf(T.X) ~= my or Game.safeIn(my, T, e.char) then
+        T = q
+    end
+    local want = flat(T - p)
+    if want.Magnitude < 0.3 then
+        return
+    end
+    want = want.Unit
+    local ang = math.acos(math.clamp(dir:Dot(want), -1, 1))
+    local maxTurn = math.rad(Settings.LungeHome) * math.clamp(now - (h.at or now - 1 / 60), 1 / 240, 0.05)
+    h.at = now
+    if ang > 0.002 then
+        local k = math.min(1, maxTurn / ang)
+        local nd = dir:Lerp(want, k)
+        if nd.Magnitude > 0.001 then
+            burst.dir = nd.Unit
+            h.turned = (h.turned or 0) + math.deg(math.min(ang, maxTurn))
+        end
     end
 end
 -- the moment anyone uses anything: check straight away (a dodge spent is the time to go; a lunge coming, to dodge)
@@ -3791,6 +3924,7 @@ function Steer.react()
     local c, root = Game.char()
     local my, enemy = Game.myTeam(), Game.enemyTeam()
     if c and my and Game.phase() == "Playing" and not c:GetAttribute("Frozen") then
+        Assist.home(root, my)
         if Settings.AutoDodge or Bot.active then
             Dodge.check(root, "close")
         end
@@ -4038,6 +4172,10 @@ do
     toggle(H, "LungeAim", "Aim lunges", "Bends your lunge (up to 70 degrees) toward where they'll be. Off: only straight ahead")
     slider(H, "LungeSure", "Lunge when this sure", 40, 100, 0, "%",
         "Share of their ways out (keep running, stop, turn, their dodge if it's back in time) your lunge still catches. A flag carrier or someone about to get away needs at most 50%")
+    slider(H, "LungeHome", "Lunge homing", 0, 400, 0, " deg/s",
+        "Your lunge (auto or your own) bends toward where the server checks them for the whole slide, instead of going dead straight. 0: off. A full-speed run turns 220")
+    slider(H, "WalkCatch", "Run into them within", 0, 1, 2, " s",
+        "No lunge when just running gets you to them this soon (it saves the lunge and the stumble after it). 0: always lunge")
     toggle(H, "AutoDodge", "Auto dodge", "Your equipped dodge, aimed away from every lunge and defender, the moment a lunge starts")
     toggle(H, "DodgeEarly", "Dodge before they go", "Also dodges a defender lining up a lunge or walking up to tag you, not only a lunge already coming")
     toggle(H, "DodgeSteer", "Juke when nothing's ready", "Steers you out of a lunge's line for a moment when your dodge is on cooldown")
