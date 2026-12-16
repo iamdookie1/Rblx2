@@ -48,6 +48,7 @@ local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local ProximityPromptService = game:GetService("ProximityPromptService")
 local StarterPlayer = game:GetService("StarterPlayer")
+local GuiService = game:GetService("GuiService")
 local Workspace = workspace
 local LocalPlayer = Players.LocalPlayer
 
@@ -103,9 +104,10 @@ local Settings = {
     KillAura = false, AuraRange = 14, AuraAll = false, AuraEquip = true,
     GunAura = false, GunAuraRange = 200,
     -- targeting
+    FovOnCrosshair = true, FovOffsetX = 0, FovOffsetY = 0,
     TargetZombies = true, TargetPlayers = true, TargetPriority = "Closest to crosshair",
     -- weapon mods
-    NoRecoil = false, NoSpread = false, InfAmmo = false, FastReload = false,
+    NoRecoil = false, ReloadScale = 0.3, NoCameraShake = false, NoSpread = false, InfAmmo = false, FastReload = false,
     RapidFire = false, RapidScale = 1.5, FastMelee = false, MeleeScale = 1.5,
     -- farms
     -- hands-on: you move, these only act on what's in reach
@@ -114,6 +116,7 @@ local Settings = {
     NearResources = false, NearSwitchTool = true, MineReach = 10, NearRevive = false,
     LootContents = true,
     -- inventory helpers
+    FindItem = nil, FindEsp = true, FindAuto = false,
     AutoStack = false, AutoDropJunk = false, JunkItems = {}, AutoDrone = false,
     FarmLoot = false, LootKinds = { "Common", "Uncommon", "Rare", "Medical", "Present" },
     FarmAirdrops = false,
@@ -131,6 +134,9 @@ local Settings = {
     AutoCraft = false, CraftRecipe = nil, CraftDelay = 0.6,
     -- movement
     Speed = false, SpeedValue = 32, Fly = false, GameFlySpeed = 40, InfJump = false, Noclip = false,
+    JumpBoost = false, JumpPowerValue = 70, LowGravity = false, GravityValue = 100, TapTeleport = false,
+    CarSpeed = false, CarMaxSpeed = 150, CarAccel = 80, CarFly = false, CarFlySpeed = 120,
+    AntiDeath = false, AntiDeathAt = 25, AntiDeathResume = 60, AntiDeathHeight = 70, AntiDeathReturn = true,
     ThirdPerson = false,
     -- visuals
     ZombieEsp = false, ZombieChams = true, Tracers = false, EspHealth = true, EspDistance = true,
@@ -661,7 +667,7 @@ function Targets.best(o)
     if not c or not r then
         return nil
     end
-    local center = screenCenter()
+    local center = Targets.center and Targets.center() or screenCenter()
     local cands = {}
     for _, e in ipairs(Targets.refresh()) do
         local part = Targets.part(e, o.part)
@@ -928,7 +934,7 @@ local function applyPatch(p)
     if p.gun then
         p.gun.recoilIntensity = Settings.NoRecoil and 0 or p.recoil
         if p.reload then
-            p.gun.reloadTime = Settings.FastReload and p.reload * 0.3 or p.reload
+            p.gun.reloadTime = Settings.FastReload and p.reload * Settings.ReloadScale or p.reload
         end
     end
     if p.cfg and p.useRate then
@@ -961,6 +967,25 @@ local function patchHeld()
     end
     applyPatch(p)
 end
+-- the game's camera shake (explosions, hits): switch off its listener
+local function setNoShake(on)
+    local r = remote("Utils", "CameraShake")
+    if not r or typeof(getconnections) ~= "function" then
+        if on then
+            notify("Your executor can't switch off game listeners (no getconnections)", 3)
+        end
+        return
+    end
+    local ok, conns = pcall(getconnections, r.OnClientEvent)
+    for _, c in ipairs(ok and conns or {}) do
+        pcall(on and c.Disable or c.Enable, c)
+    end
+end
+onCleanup(function()
+    if Settings.NoCameraShake then
+        setNoShake(false)
+    end
+end)
 local function reapplyPatches()
     for _, p in pairs(Patched) do
         applyPatch(p)
@@ -1667,10 +1692,71 @@ function Survival.step()
     return false
 end
 
+--// Find an item: which crates (their contents are on your side), drops and airdrops have it \\--
+local Finder = { results = {}, at = 0, status = "Pick an item" }
+local function countIn(inv, want)
+    local n = 0
+    for _, it in ipairs(inv:GetChildren()) do
+        if it.Name == want then
+            local c = it:FindFirstChild("Count")
+            n += c and c.Value or 1
+        end
+    end
+    return n
+end
+function Finder.scan(force)
+    if not force and now() - Finder.at < 1 then
+        return Finder.results
+    end
+    Finder.at = now()
+    local want = Settings.FindItem
+    local out = {}
+    local r = root()
+    if not want or want == "" or not r then
+        Finder.results, Finder.status = out, want and "Waiting for your character" or "Pick an item"
+        return out
+    end
+    local my = r.Position
+    Index.scan(false)
+    for _, e in ipairs(Index.loot) do
+        local inv = e.model.Parent and e.model:FindFirstChild("Inventory")
+        local n = inv and countIn(inv, want) or 0
+        if n > 0 then
+            table.insert(out, { kind = "loot", e = e, pos = e.pos, count = n, where = e.label .. " crate", d = (e.pos - my).Magnitude })
+        end
+    end
+    for _, e in ipairs(Index.airdrops()) do
+        local inv = e.model:FindFirstChild("Inventory", true)
+        local n = inv and countIn(inv, want) or 0
+        if n > 0 then
+            table.insert(out, { kind = "airdrop", e = e, pos = e.pos, count = n, where = e.label, d = (e.pos - my).Magnitude })
+        end
+    end
+    for _, e in ipairs(Index.items()) do
+        if e.label == want then
+            table.insert(out, { kind = "item", e = e, pos = e.pos, count = 1, where = "on the ground", d = (e.pos - my).Magnitude })
+        end
+    end
+    table.sort(out, function(a, b)
+        return a.d < b.d
+    end)
+    Finder.results = out
+    if #out == 0 then
+        Finder.status = ("No %s anywhere loaded right now"):format(want)
+    else
+        local total = 0
+        for _, f in ipairs(out) do
+            total += f.count
+        end
+        Finder.status = ("%d %s in %d place%s; nearest: %s, %dm"):format(total, want, #out, #out == 1 and "" or "s", out[1].where, math.floor(out[1].d))
+    end
+    return out
+end
+
 --// Farms \\--
 local Farm = { status = "Idle", skip = setmetatable({}, { __mode = "k" }), forceAura = nil, camTarget = nil, manual = false, pausedUntil = {} }
 local function farmsOn()
-    return Settings.FarmLoot or Settings.FarmAirdrops or Settings.FarmPlants or Settings.FarmItems or Settings.FarmResources or Settings.FarmZombies or Settings.ReviveTeammates
+    return Settings.FarmLoot or Settings.FarmAirdrops or Settings.FarmPlants or Settings.FarmItems or Settings.FarmResources or Settings.FarmZombies or Settings.ReviveTeammates or Settings.FindAuto
 end
 local function skipped(obj)
     local t = obj and Farm.skip[obj]
@@ -1702,6 +1788,15 @@ function Farm.pick()
     end
     if Settings.FarmAirdrops or Settings.ReviveTeammates or Settings.FarmLoot or Settings.FarmResources or Settings.FarmPlants then
         Index.scan(false)
+    end
+    -- the item you're hunting for comes right after airdrops and revives
+    if Settings.FindAuto then
+        for _, f in ipairs(Finder.scan(false)) do
+            local obj = f.e.model
+            if obj and not skipped(obj) then
+                consider({ kind = f.kind, e = f.e, find = true }, f.d - 5e5)
+            end
+        end
     end
     -- airdrops and knocked teammates come first
     if Settings.FarmAirdrops then
@@ -1815,7 +1910,7 @@ function Jobs.loot(job)
     local pos = prompt and promptPos(prompt) or e.pos
     Farm.status = "Looting " .. e.label:lower() .. " crate"
     if not Mover.go(besideSpot(pos, 3, 1.5), function()
-        return not Settings.FarmLoot
+        return not Settings.FarmLoot and not (job.find and (Settings.FindAuto or job.once))
     end) then
         skipFor(m, 5)
         return
@@ -1863,7 +1958,7 @@ function Jobs.item(job)
     local e = job.e
     Farm.status = "Picking up " .. e.label
     if not Mover.go(e.pos + Vector3.new(0, 3, 0), function()
-        return not Settings.FarmItems
+        return not Settings.FarmItems and not (job.find and (Settings.FindAuto or job.once))
     end) then
         skipFor(e.model, 5)
         return
@@ -2489,24 +2584,147 @@ task.spawn(function()
 end)
 
 --// Aimbot (camera) and FOV circles \\--
-local HasDrawing = typeof(Drawing) == "table" and typeof(Drawing.new) == "function"
+-- Everything on screen (FOV circles, ESP labels, tracers) is drawn in our own ScreenGui that ignores
+-- the top bar inset, so a point from WorldToViewportPoint lands exactly where it should and the
+-- middle of the screen is the real middle (the executor's Drawing library is shifted on some phones).
+local OverlayGui
+pcall(function()
+    OverlayGui = Instance.new("ScreenGui")
+    OverlayGui.Name = HttpService:GenerateGUID(false)
+    OverlayGui.IgnoreGuiInset = true
+    OverlayGui.ResetOnSpawn = false
+    OverlayGui.DisplayOrder = 999
+    OverlayGui.Parent = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+end)
+onCleanup(function()
+    if OverlayGui then
+        OverlayGui:Destroy()
+    end
+end)
+local HasDrawing = OverlayGui ~= nil
+-- a small object that takes Drawing-style properties and moves a GUI element
+local function overlayObject(kind)
+    local inst, stroke
+    local v = { Visible = false }
+    if kind == "Text" then
+        inst = Instance.new("TextLabel")
+        inst.BackgroundTransparency = 1
+        inst.AnchorPoint = Vector2.new(0.5, 1)
+        inst.Font = Enum.Font.GothamBold
+        inst.TextStrokeTransparency = 0.35
+        inst.TextColor3 = Color3.fromRGB(255, 255, 255)
+        inst.Size = UDim2.fromOffset(400, 16)
+    elseif kind == "Line" then
+        inst = Instance.new("Frame")
+        inst.BorderSizePixel = 0
+        inst.AnchorPoint = Vector2.new(0.5, 0.5)
+        inst.BackgroundTransparency = 0.25
+    else -- Circle
+        inst = Instance.new("Frame")
+        inst.BackgroundTransparency = 1
+        inst.AnchorPoint = Vector2.new(0.5, 0.5)
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(1, 0)
+        corner.Parent = inst
+        stroke = Instance.new("UIStroke")
+        stroke.Thickness = 1.5
+        stroke.Transparency = 0.2
+        stroke.Parent = inst
+    end
+    inst.Visible = false
+    inst.Parent = OverlayGui
+    local function placeLine()
+        local a, b = v.From, v.To
+        if not a or not b then
+            return
+        end
+        local d = b - a
+        inst.Position = UDim2.fromOffset((a.X + b.X) / 2, (a.Y + b.Y) / 2)
+        inst.Size = UDim2.fromOffset(d.Magnitude, v.Thickness or 1)
+        inst.Rotation = math.deg(math.atan2(d.Y, d.X))
+    end
+    local obj = {}
+    function obj.Remove()
+        pcall(inst.Destroy, inst)
+    end
+    return setmetatable(obj, {
+        __index = v,
+        __newindex = function(_, k, val)
+            v[k] = val
+            if k == "Visible" then
+                inst.Visible = val
+            elseif k == "Color" then
+                if kind == "Text" then
+                    inst.TextColor3 = val
+                elseif stroke then
+                    stroke.Color = val
+                else
+                    inst.BackgroundColor3 = val
+                end
+            elseif k == "Text" then
+                inst.Text = val
+            elseif k == "Size" then
+                inst.TextSize = val
+                inst.Size = UDim2.fromOffset(400, val + 4)
+            elseif k == "Position" then
+                inst.Position = UDim2.fromOffset(val.X, val.Y)
+            elseif k == "Radius" then
+                inst.Size = UDim2.fromOffset(val * 2, val * 2)
+            elseif k == "Thickness" then
+                if stroke then
+                    stroke.Thickness = val
+                else
+                    placeLine()
+                end
+            elseif k == "From" or k == "To" then
+                placeLine()
+            end
+        end,
+    })
+end
 local function newDrawing(kind, props)
-    if not HasDrawing then
+    if not OverlayGui then
         return nil
     end
-    local ok, d = pcall(Drawing.new, kind)
+    local ok, d = pcall(overlayObject, kind)
     if not ok then
         return nil
     end
-    for k, v in pairs(props or {}) do
+    for k, val in pairs(props or {}) do
         pcall(function()
-            d[k] = v
+            d[k] = val
         end)
     end
     return d
 end
-local AimCircle = newDrawing("Circle", { Thickness = 1.5, NumSides = 48, Filled = false, Color = Color3.fromRGB(255, 255, 255), Transparency = 0.8, Visible = false })
-local SilentCircle = newDrawing("Circle", { Thickness = 1.5, NumSides = 48, Filled = false, Color = Color3.fromRGB(255, 90, 90), Transparency = 0.8, Visible = false })
+-- where the FOV circles sit and targets are measured from: the game's own crosshair when it shows
+-- (it's the real middle on phones), else the middle of the screen; plus your nudge
+local function aimCenter()
+    local c = cam()
+    local vp = c and c.ViewportSize or Vector2.new(800, 600)
+    local x, y = vp.X / 2, vp.Y / 2
+    if Settings.FovOnCrosshair then
+        local ok, pos = pcall(function()
+            local mg = LocalPlayer.PlayerGui:FindFirstChild("MouseGui")
+            local tm = mg and mg.Enabled and mg:FindFirstChild("TargetMouse")
+            if tm and tm.Visible then
+                local p = tm.AbsolutePosition + tm.AbsoluteSize / 2
+                if not mg.IgnoreGuiInset then
+                    p += GuiService:GetGuiInset()
+                end
+                return p
+            end
+            return nil
+        end)
+        if ok and pos then
+            x, y = pos.X, pos.Y
+        end
+    end
+    return Vector2.new(x + Settings.FovOffsetX, y + Settings.FovOffsetY)
+end
+Targets.center = aimCenter
+local AimCircle = newDrawing("Circle", { Thickness = 1.5, Color = Color3.fromRGB(255, 255, 255), Visible = false })
+local SilentCircle = newDrawing("Circle", { Thickness = 1.5, Color = Color3.fromRGB(255, 90, 90), Visible = false })
 onCleanup(function()
     for _, d in ipairs({ AimCircle, SilentCircle }) do
         pcall(function()
@@ -2548,7 +2766,7 @@ RunService:BindToRenderStep("TheGameAim", Enum.RenderPriority.Camera.Value + 1, 
     if not c then
         return
     end
-    local center = screenCenter()
+    local center = aimCenter()
     if AimCircle then
         AimCircle.Position = center
         AimCircle.Radius = Settings.AimFOV
@@ -2846,6 +3064,216 @@ onCleanup(function()
     end
 end)
 
+--// More player mods: jump power, gravity, tap to teleport \\--
+local PMod = { savedJump = nil, savedGravity = nil }
+bind(RunService.Heartbeat, function()
+    local h = hum()
+    if not h then
+        return
+    end
+    if Settings.JumpBoost then
+        if PMod.savedJump == nil then
+            PMod.savedJump = { use = h.UseJumpPower, power = h.JumpPower, height = h.JumpHeight }
+        end
+        if not h.UseJumpPower then
+            h.UseJumpPower = true
+        end
+        if h.JumpPower ~= Settings.JumpPowerValue then
+            h.JumpPower = Settings.JumpPowerValue
+        end
+    elseif PMod.savedJump then
+        local sv = PMod.savedJump
+        PMod.savedJump = nil
+        pcall(function()
+            h.UseJumpPower = sv.use
+            h.JumpPower = sv.power
+            h.JumpHeight = sv.height
+        end)
+    end
+    if Settings.LowGravity then
+        if PMod.savedGravity == nil then
+            PMod.savedGravity = Workspace.Gravity
+        end
+        if Workspace.Gravity ~= Settings.GravityValue then
+            Workspace.Gravity = Settings.GravityValue
+        end
+    elseif PMod.savedGravity then
+        Workspace.Gravity = PMod.savedGravity
+        PMod.savedGravity = nil
+    end
+end)
+onCleanup(function()
+    if PMod.savedGravity then
+        Workspace.Gravity = PMod.savedGravity
+    end
+end)
+-- tap the world (phone) or ctrl+click (PC) to teleport there
+local TapParams = RaycastParams.new()
+TapParams.FilterType = Enum.RaycastFilterType.Exclude
+local function tapTeleport(screenPos)
+    local c, r = cam(), root()
+    if not c or not r then
+        return
+    end
+    TapParams.FilterDescendantsInstances = { char(), c, Workspace:FindFirstChild("Temporal") }
+    local ray = c:ViewportPointToRay(screenPos.X, screenPos.Y)
+    local hit = Workspace:Raycast(ray.Origin, ray.Direction * 2000, TapParams)
+    if hit then
+        local p = hit.Position + hit.Normal * 1.5 + Vector3.new(0, 3, 0)
+        local lv = r.CFrame.LookVector
+        local flat = Vector3.new(lv.X, 0, lv.Z)
+        r.CFrame = flat.Magnitude > 1e-3 and CFrame.lookAt(p, p + flat.Unit) or CFrame.new(p)
+        r.AssemblyLinearVelocity = Vector3.zero
+    end
+end
+if UserInputService.TouchTapInWorld then
+    bind(UserInputService.TouchTapInWorld, function(pos, processed)
+        if Settings.TapTeleport and not processed then
+            tapTeleport(pos)
+        end
+    end)
+end
+bind(UserInputService.InputBegan, function(input, processed)
+    if Settings.TapTeleport and not processed and input.UserInputType == Enum.UserInputType.MouseButton1
+        and (UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)) then
+        tapTeleport(UserInputService:GetMouseLocation() - GuiService:GetGuiInset())
+    end
+end)
+
+--// Vehicles: whatever car you're driving (you own its physics while you drive) \\--
+local Car = {}
+function Car.seat()
+    local h = hum()
+    local seat = h and h.SeatPart
+    return seat
+end
+-- -1..1 from the seat (VehicleSeat) or your move input along the car
+local function carThrottle(seat)
+    if seat:IsA("VehicleSeat") then
+        local t = seat.ThrottleFloat
+        if t ~= 0 then
+            return t
+        end
+    end
+    local h = hum()
+    local md = h and h.MoveDirection or Vector3.zero
+    if md.Magnitude < 0.1 then
+        return 0
+    end
+    local fwd = Vector3.new(seat.CFrame.LookVector.X, 0, seat.CFrame.LookVector.Z)
+    if fwd.Magnitude < 1e-3 then
+        return 0
+    end
+    return md:Dot(fwd.Unit) >= 0 and 1 or -1
+end
+bind(RunService.Heartbeat, function(dt)
+    if not (Settings.CarSpeed or Settings.CarFly) then
+        return
+    end
+    local seat = Car.seat()
+    if not seat then
+        return
+    end
+    local body = seat.AssemblyRootPart or seat
+    local throttle = carThrottle(seat)
+    if Settings.CarFly then
+        -- flies where your camera looks while you hold forward / back, hovers otherwise
+        local c = cam()
+        if not c then
+            return
+        end
+        local look = c.CFrame.LookVector
+        body.AssemblyLinearVelocity = look * (Settings.CarFlySpeed * throttle)
+        body.AssemblyAngularVelocity = Vector3.zero
+        local flat = Vector3.new(look.X, 0, look.Z)
+        if flat.Magnitude > 1e-3 then
+            local pos = body.Position
+            body.CFrame = CFrame.lookAt(pos, pos + flat.Unit)
+        end
+        return
+    end
+    if throttle ~= 0 then
+        local lv = seat.CFrame.LookVector
+        local fwd = Vector3.new(lv.X, 0, lv.Z)
+        if fwd.Magnitude < 1e-3 then
+            return
+        end
+        fwd = fwd.Unit
+        local v = body.AssemblyLinearVelocity
+        local along = v:Dot(fwd)
+        local target = Settings.CarMaxSpeed * throttle
+        if (throttle > 0 and along < target) or (throttle < 0 and along > target * 0.5) then
+            body.AssemblyLinearVelocity = v + fwd * (Settings.CarAccel * dt * (throttle > 0 and 1 or -1))
+        end
+    end
+end)
+function Car.flip()
+    local seat = Car.seat()
+    if not seat then
+        notify("Get in a car first", 3)
+        return
+    end
+    local body = seat.AssemblyRootPart or seat
+    local lv = body.CFrame.LookVector
+    local flat = Vector3.new(lv.X, 0, lv.Z)
+    if flat.Magnitude < 1e-3 then
+        flat = Vector3.new(0, 0, -1)
+    end
+    local pos = body.Position + Vector3.new(0, 4, 0)
+    body.CFrame = CFrame.lookAt(pos, pos + flat.Unit)
+    body.AssemblyLinearVelocity = Vector3.zero
+    body.AssemblyAngularVelocity = Vector3.zero
+end
+
+--// Anti-death: low health gets you out of reach, heals you, then brings you back \\--
+-- (health is the server's, so nothing can make you unkillable; this gets you away in time)
+local Guard = { active = false, healAt = 0 }
+local function healthPct()
+    local h = hum()
+    if not h or h.MaxHealth <= 0 then
+        return 100
+    end
+    return h.Health / h.MaxHealth * 100
+end
+function Guard.run()
+    local r = root()
+    if not r then
+        return
+    end
+    Guard.active = true
+    local back = r.Position
+    Farm.manual = true
+    Mover.release()
+    notify("Low health: getting out of reach", 3)
+    task.spawn(function()
+        pcall(Mover.go, back + Vector3.new(0, Settings.AntiDeathHeight, 0))
+        while alive() and aliveChar() and Settings.AntiDeath and healthPct() < Settings.AntiDeathResume do
+            if now() - Guard.healAt > 2.5 then
+                Guard.healAt = now()
+                local med = Survival.best("health")
+                if med then
+                    pcall(Survival.use, med)
+                end
+            end
+            task.wait(0.2)
+        end
+        if alive() and aliveChar() and Settings.AntiDeathReturn then
+            pcall(Mover.go, back + Vector3.new(0, 3, 0))
+        end
+        Mover.release()
+        Farm.manual = false
+        Guard.active = false
+    end)
+end
+task.spawn(function()
+    while alive() do
+        if Settings.AntiDeath and not Guard.active and aliveChar() and healthPct() < Settings.AntiDeathAt then
+            pcall(Guard.run)
+        end
+        task.wait(0.1)
+    end
+end)
+
 --// World \\--
 local World = { saved = nil }
 local function saveLighting()
@@ -2940,12 +3368,12 @@ local Colors = {
     zombie = Color3.fromRGB(255, 70, 70), boss = Color3.fromRGB(255, 160, 0), player = Color3.fromRGB(255, 80, 220),
     loot = { Common = Color3.fromRGB(230, 230, 230), Uncommon = Color3.fromRGB(90, 220, 110), Rare = Color3.fromRGB(170, 110, 255), Medical = Color3.fromRGB(255, 120, 150), Present = Color3.fromRGB(255, 220, 90) },
     airdrop = Color3.fromRGB(255, 238, 0), plant = Color3.fromRGB(120, 230, 120), item = Color3.fromRGB(110, 200, 255),
-    resource = Color3.fromRGB(200, 170, 130),
+    resource = Color3.fromRGB(200, 170, 130), find = Color3.fromRGB(0, 255, 200),
 }
 local function espText(i)
     local t = Esp.texts[i]
     if not t then
-        t = newDrawing("Text", { Center = true, Outline = true, Size = Settings.EspTextSize, Visible = false })
+        t = newDrawing("Text", { Size = Settings.EspTextSize, Visible = false })
         Esp.texts[i] = t
     end
     return t
@@ -2953,7 +3381,7 @@ end
 local function espLine(i)
     local l = Esp.lines[i]
     if not l then
-        l = newDrawing("Line", { Thickness = 1, Transparency = 0.8, Visible = false })
+        l = newDrawing("Line", { Thickness = 1, Visible = false })
         Esp.lines[i] = l
     end
     return l
@@ -3129,6 +3557,15 @@ function Esp.buildWorld(my, range, tag, compact)
     for i = #list, Settings.EspMax + 1, -1 do
         list[i] = nil
     end
+    -- the item you're looking for: always shown, any distance
+    if Settings.FindEsp and Settings.FindItem then
+        for i, f in ipairs(Finder.scan(false)) do
+            if i > 10 then
+                break
+            end
+            list[#list + 1] = { pos = f.pos + Vector3.new(0, 4, 0), text = tag(("FOUND %s x%d"):format(Settings.FindItem, f.count), f.d), color = Colors.find, d = f.d, tracer = true, pin = true }
+        end
+    end
     return list
 end
 function Esp.frame()
@@ -3210,6 +3647,9 @@ function Esp.frame()
         items[#items + 1] = w
     end
     table.sort(items, function(a, b)
+        if a.pin ~= b.pin then
+            return a.pin == true
+        end
         return a.d < b.d
     end)
     local vp = c.ViewportSize
@@ -3403,16 +3843,21 @@ do
     toggle(Tg, "TargetZombies", "Zombies")
     toggle(Tg, "TargetPlayers", "Enemy players", "Players on another team (PVP)")
     dropdown(Tg, "TargetPriority", "Who first", { "Closest to crosshair", "Closest to you", "Lowest health", "Bosses first" })
+    toggle(Tg, "FovOnCrosshair", "FOV on the game's crosshair", "Centers the FOV circles on the crosshair the game draws (off: the middle of the screen)")
+    slider(Tg, "FovOffsetX", "Nudge FOV left / right", -100, 100, 1, "px")
+    slider(Tg, "FovOffsetY", "Nudge FOV up / down", -100, 100, 1, "px")
 
     local W = Tab:AddSection({ Title = "Weapon mods", Description = "Changes the copy of the weapon in your hand", Side = "Left" })
     toggle(W, "NoRecoil", "No recoil", nil, reapplyPatches)
     toggle(W, "NoSpread", "No spread", "Bullets go exactly to the middle of the screen")
     toggle(W, "InfAmmo", "Infinite ammo", "Keeps the gun's magazine full, so it never reloads")
     toggle(W, "FastReload", "Fast reload", nil, reapplyPatches)
+    slider(W, "ReloadScale", "Reload takes", 0.05, 1, 2, "x of normal", reapplyPatches)
     toggle(W, "RapidFire", "Rapid fire", nil, reapplyPatches)
-    slider(W, "RapidScale", "Fire rate", 1, 4, 1, "x", reapplyPatches)
+    slider(W, "RapidScale", "Fire rate", 1, 10, 1, "x", reapplyPatches)
     toggle(W, "FastMelee", "Fast swings", "Melee, axes and pickaxes", reapplyPatches)
-    slider(W, "MeleeScale", "Swing rate", 1, 4, 1, "x", reapplyPatches)
+    slider(W, "MeleeScale", "Swing rate", 1, 10, 1, "x", reapplyPatches)
+    toggle(W, "NoCameraShake", "No camera shake", "Turns off the game's shake from explosions and hits (needs getconnections)", setNoShake)
 end
 
 -- Farm
@@ -3477,6 +3922,48 @@ do
         goNearest(list)
     end)
 
+    local Fi = Tab:AddSection({ Title = "Find an item", Description = "Looks inside every loaded crate, airdrop and drop on the ground", Side = "Left" })
+    local allNames = {}
+    for _, it in ipairs(ReplicatedStorage:FindFirstChild("Items") and ReplicatedStorage.Items:GetChildren() or {}) do
+        table.insert(allNames, it.Name)
+    end
+    table.sort(allNames)
+    dropdown(Fi, "FindItem", "Item", #allNames > 0 and allNames or { "(no items found)" }, false, function()
+        Finder.scan(true)
+    end)
+    toggle(Fi, "FindEsp", "Show where it is", "Marks every place that has it, at any distance")
+    toggle(Fi, "FindAuto", "Keep collecting it", "Goes to each crate / drop that has it and takes it (uses the travel settings)")
+    button(Fi, "Go to the nearest", function()
+        local f = Finder.scan(true)[1]
+        if not f then
+            notify(Finder.status, 3)
+            return
+        end
+        travelTo(f.pos)
+    end)
+    button(Fi, "Go get the nearest", function()
+        local f = Finder.scan(true)[1]
+        if not f then
+            notify(Finder.status, 3)
+            return
+        end
+        local fn = Jobs[f.kind]
+        if not fn then
+            return
+        end
+        task.spawn(function()
+            Farm.manual = true
+            Mover.release()
+            pcall(fn, { kind = f.kind, e = f.e, find = true, once = true })
+            task.wait(0.2)
+            Mover.release()
+            Farm.manual = false
+        end)
+    end)
+    status(Fi, function()
+        return Finder.scan(false) and Finder.status
+    end)
+
     local Bg = Tab:AddSection({ Title = "Inventory", Side = "Right" })
     toggle(Bg, "AutoStack", "Stack items", "Merges part-stacks of the same item, like dragging one onto the other")
     local names = {}
@@ -3494,7 +3981,7 @@ do
 
     local Tr = Tab:AddSection({ Title = "Full auto: travel", Description = "The modules below move you on their own. Fly is smooth and walls don't stop it; teleport is instant (or in hops)", Side = "Left" })
     dropdown(Tr, "TravelMode", "Move by", { "Fly", "Teleport" })
-    slider(Tr, "FlySpeed", "Fly speed", 10, 200, 0, " studs/s")
+    slider(Tr, "FlySpeed", "Fly speed", 10, 500, 0, " studs/s")
     slider(Tr, "CruiseHeight", "Fly this high above", 0, 150, 0, " studs")
     slider(Tr, "TeleportStep", "Teleport hops of", 0, 300, 0, " studs")
     slider(Tr, "FarmRadius", "Only farm within", 50, 5000, 0, " studs")
@@ -3504,7 +3991,7 @@ do
         return "Farm: " .. Farm.status
     end)
     button(Tr, "Stop every farm", function()
-        for _, k in ipairs({ "FarmLoot", "FarmAirdrops", "FarmPlants", "FarmItems", "FarmResources", "FarmZombies", "ReviveTeammates" }) do
+        for _, k in ipairs({ "FarmLoot", "FarmAirdrops", "FarmPlants", "FarmItems", "FarmResources", "FarmZombies", "ReviveTeammates", "FindAuto" }) do
             Settings[k] = false
             local f = Library.Flags and Library.Flags[k]
             if f and f.SetValue then
@@ -3552,6 +4039,12 @@ do
     local H = module(Tab, "AutoHeal", "Auto heal", "Uses medicine when your health drops", "Right")
     slider(H, "HealBelow", "Heal below", 5, 95, 0, "% health")
 
+    local AD = module(Tab, "AntiDeath", "Anti-death", "Health is the server's, so nothing makes you unkillable. This gets you out of reach when you're low, heals you with what you carry and brings you back", "Left")
+    slider(AD, "AntiDeathAt", "Escape below", 5, 80, 0, "% health")
+    slider(AD, "AntiDeathResume", "Come back at", 20, 100, 0, "% health")
+    slider(AD, "AntiDeathHeight", "Go up", 20, 300, 0, " studs")
+    toggle(AD, "AntiDeathReturn", "Go back where I was")
+
     local C = Tab:AddSection({ Title = "Character", Side = "Left" })
     toggle(C, "InfStamina", "Infinite stamina", "Sprint forever: the game's drain is dropped and it refills like resting")
     toggle(C, "AutoSkipKnocked", "Skip the knocked timer", "Presses the game's Skip as soon as you're knocked")
@@ -3581,15 +4074,20 @@ end
 do
     local Tab = Window:AddTab("Movement", "footprints")
     local Sp = module(Tab, "Speed", "Speed", "Sets your walk speed (sprint included)", "Left", setSpeed)
-    slider(Sp, "SpeedValue", "Walk speed", 16, 120, 0, "")
+    slider(Sp, "SpeedValue", "Walk speed", 16, 250, 0, "")
     hotkey(Sp, "SpeedKey", Sp)
 
     local F = module(Tab, "Fly", "Fly", "The game's own fly: steer with the joystick / WASD, it follows your camera", "Right", setFly)
-    slider(F, "GameFlySpeed", "Speed", 5, 150, 0, "", setFlySpeed)
+    slider(F, "GameFlySpeed", "Speed", 5, 500, 0, "", setFlySpeed)
     hotkey(F, "FlyKey", F)
 
     local M = Tab:AddSection({ Title = "Movement", Side = "Left" })
     toggle(M, "InfJump", "Infinite jump")
+    toggle(M, "JumpBoost", "Jump power")
+    slider(M, "JumpPowerValue", "Jump power", 20, 300, 0, "")
+    toggle(M, "LowGravity", "Change gravity", "Only you feel it (the game's normal is about 196)")
+    slider(M, "GravityValue", "Gravity", 5, 196.2, 1, "")
+    toggle(M, "TapTeleport", "Tap to teleport", "Tap the ground (phone) or ctrl+click (PC) to teleport there")
     toggle(M, "Noclip", "Noclip", nil, function(v)
         if not v and not Mover.busy() then
             setNoclip(false)
@@ -3602,6 +4100,14 @@ do
             ev:Fire()
         end
     end)
+
+    local V = Tab:AddSection({ Title = "Vehicle", Description = "Works on the car you're driving. Car code isn't in the game's files, so these are general physics boosts", Side = "Left" })
+    toggle(V, "CarSpeed", "Faster car", "Pushes the car up to your top speed while you hold gas / reverse")
+    slider(V, "CarMaxSpeed", "Top speed", 30, 500, 0, " studs/s")
+    slider(V, "CarAccel", "Acceleration", 10, 400, 0, "")
+    toggle(V, "CarFly", "Car fly", "Hold gas to fly where your camera looks, back to reverse, let go to hover")
+    slider(V, "CarFlySpeed", "Fly speed", 20, 500, 0, " studs/s")
+    button(V, "Flip car upright", Car.flip)
 
     local Tp = Tab:AddSection({ Title = "Go to", Description = "Uses the travel settings from Farm", Side = "Right" })
     button(Tp, "Nearest airdrop", function()
@@ -3689,7 +4195,7 @@ do
     slider(S, "EspMinSize", "Smallest size", 4, 16, 1, "")
     toggle(S, "EspCompact", "Compact labels", "Short names and just the health number; drops crate contents")
     if not HasDrawing then
-        S:AddLabel({ Text = "Your executor has no Drawing library: labels can't show (chams still work)", Color = "SubText" })
+        S:AddLabel({ Text = "Couldn't make the overlay: labels can't show (chams still work)", Color = "SubText" })
     end
 
     local W = Tab:AddSection({ Title = "World", Side = "Right" })
@@ -3714,7 +4220,7 @@ do
     toggle(M, "AntiAfk", "Anti-AFK")
     status(M, function()
         local bits = {}
-        table.insert(bits, HasDrawing and "Drawing: yes" or "Drawing: no")
+        table.insert(bits, HasDrawing and "Overlay: yes" or "Overlay: no")
         table.insert(bits, typeof(fireproximityprompt) == "function" and "Prompts: direct" or "Prompts: hold")
         table.insert(bits, HookState.installed and "Stamina hook: yes" or "Stamina hook: no (refill only)")
         table.insert(bits, Ammo.tbl and "Ammo table: found" or "Ammo table: not yet (hold a gun)")
