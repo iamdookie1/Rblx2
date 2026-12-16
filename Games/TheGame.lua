@@ -108,6 +108,13 @@ local Settings = {
     NoRecoil = false, NoSpread = false, InfAmmo = false, FastReload = false,
     RapidFire = false, RapidScale = 1.5, FastMelee = false, MeleeScale = 1.5,
     -- farms
+    -- hands-on: you move, these only act on what's in reach
+    AutoTakeAll = true, LootClose = true, ReEquip = true,
+    NearLoot = false, NearAirdrops = false, NearPlants = false, NearItems = false, PickupRange = 15,
+    NearResources = false, NearSwitchTool = true, MineReach = 10, NearRevive = false,
+    LootContents = true,
+    -- inventory helpers
+    AutoStack = false, AutoDropJunk = false, JunkItems = {}, AutoDrone = false,
     FarmLoot = false, LootKinds = { "Common", "Uncommon", "Rare", "Medical", "Present" },
     FarmAirdrops = false,
     FarmPlants = false, PlantKinds = { "Blueberry", "Strawberry", "Potato", "Arctic Fruit", "Crimson" },
@@ -279,6 +286,9 @@ local ModPaths = {
     end,
     MenuHandler = function()
         return LocalPlayer.PlayerGui.Menu.MenuHandler
+    end,
+    ShopConfig = function()
+        return ReplicatedStorage.Modules.Shop.Config
     end,
 }
 local ModCache = {}
@@ -1288,20 +1298,101 @@ function Index.revivePrompts()
 end
 
 --// Loot window \\--
-local Loot = { opened = nil, page = nil }
+-- The game opens a crate with OpenItemUI("Loot", crate); opening its menu unequips your tool.
+local Loot = { opened = nil, page = nil, byScript = nil, lastSlot = 0, fullUntil = 0 }
+local function menu()
+    return mod("MenuHandler")
+end
+local function menuOpen()
+    local mh = menu()
+    return mh ~= nil and mh.enabled == true
+end
+-- close the page like the game's own back button (close, then disable so touch controls come back);
+-- with a page name it only closes when that page is the one showing
+local function closeMenu(page)
+    local mh = menu()
+    if not mh then
+        return
+    end
+    if page and mh.curPage ~= page then
+        return
+    end
+    if mh.close and mh.curPage ~= "" then
+        pcall(mh.close)
+    end
+    if mh.disable and mh.enabled and mh.curPage == "" then
+        pcall(mh.disable)
+    end
+end
+-- the game's Take All for one crate; false when nothing moved (full inventory)
+function Loot.take(m)
+    local inv = m and m.Parent and m:FindFirstChild("Inventory")
+    if not inv or #inv:GetChildren() == 0 then
+        return true
+    end
+    local before = #inv:GetChildren()
+    fire("Items", "TakeAll", m, inv)
+    waitFor(function()
+        return not inv.Parent or #inv:GetChildren() < before
+    end, 1.5)
+    local moved = not inv.Parent or #inv:GetChildren() < before
+    if not moved then
+        Loot.fullUntil = now() + 15
+    end
+    return moved
+end
+-- put back what you were holding before a crate's menu took it away
+function Loot.reEquip(slot)
+    if Settings.ReEquip and slot and slot > 0 then
+        Loot.pending = slot
+        task.delay(0.25, function()
+            if Loot.pending == slot then
+                Loot.pending = nil
+            end
+            if alive() and not menuOpen() and Inv.equipped() == 0 then
+                fire("Items", "EquipItem", slot)
+            end
+        end)
+    end
+end
 do
     local r = remote("Items", "OpenItemUI")
     if r then
         bind(r.OnClientEvent, function(page, obj)
             Loot.page, Loot.opened = page, obj
+            -- a crate you opened yourself: take everything
+            if page == "Loot" and Settings.AutoTakeAll and obj and Loot.byScript ~= obj then
+                local slot = Loot.lastSlot
+                task.spawn(function()
+                    task.wait(0.1)
+                    if not Loot.take(obj) then
+                        notify("Inventory full: the crate kept its items", 3)
+                        return
+                    end
+                    if Settings.LootClose then
+                        task.wait(0.1)
+                        closeMenu("Loot")
+                        Loot.reEquip(slot)
+                    end
+                end)
+            end
         end)
     end
 end
-local function closeMenu()
-    local mh = mod("MenuHandler")
-    if mh and mh.close then
-        pcall(mh.close)
+-- remember the slot in your hand while no menu is open
+task.spawn(function()
+    while alive() do
+        if not menuOpen() then
+            local e = Inv.equipped()
+            if e and e > 0 then
+                Loot.lastSlot = e
+            end
+        end
+        task.wait(0.2)
     end
+end)
+local function isJunk(name)
+    return Settings.JunkItems and table.find(Settings.JunkItems, name) ~= nil
 end
 
 --// Survival: eat, drink, heal \\--
@@ -1494,7 +1585,7 @@ function Farm.pick()
     end
     if Settings.FarmItems and not paused("items") then
         for _, e in ipairs(Index.items()) do
-            if not skipped(e.model) then
+            if not skipped(e.model) and not isJunk(e.label) then
                 consider({ kind = "item", e = e }, d(e.pos))
             end
         end
@@ -1541,20 +1632,21 @@ function Jobs.airdrop(job)
         skipFor(e.model, 4)
         return
     end
-    Loot.opened = nil
+    Loot.opened, Loot.byScript = nil, e.model
     triggerPrompt(e.prompt)
     waitFor(function()
         return not e.model.Parent or Loot.opened == e.model
     end, 1.5)
+    Loot.byScript = nil
     local inv = e.model.Parent and e.model:FindFirstChild("Inventory")
     if inv and #inv:GetChildren() > 0 then
         fire("Items", "TakeAll", e.model, inv)
         waitFor(function()
             return not inv.Parent or #inv:GetChildren() == 0
         end, 1.5)
-        closeMenu()
+        closeMenu("Loot")
     elseif Loot.opened == e.model then
-        closeMenu()
+        closeMenu("Loot")
     end
     skipFor(e.model, 3)
 end
@@ -1579,11 +1671,12 @@ function Jobs.loot(job)
         skipFor(m, 5)
         return
     end
-    Loot.opened = nil
+    Loot.opened, Loot.byScript = nil, m
     triggerPrompt(prompt)
     waitFor(function()
         return Loot.opened == m or not m.Parent
     end, 1.5)
+    Loot.byScript = nil
     local inv = m:FindFirstChild("Inventory")
     if inv and m.Parent then
         local before = #inv:GetChildren()
@@ -1598,7 +1691,7 @@ function Jobs.loot(job)
         end
     end
     if Loot.opened == m then
-        closeMenu()
+        closeMenu("Loot")
     end
     skipFor(m, 4)
 end
@@ -1612,7 +1705,7 @@ function Jobs.plant(job)
         triggerPrompt(prompt)
         task.wait(0.25)
         if Loot.opened == e.model then
-            closeMenu()
+            closeMenu("Loot")
         end
     end
     skipFor(e.model, 8)
@@ -1960,6 +2053,291 @@ function Trigger.step()
         Shoot.click(center)
     end
 end
+
+--// Hands-on farming: you walk around yourself, these only act on what's in reach (never move you) \\--
+local Near = { status = "Off", done = setmetatable({}, { __mode = "k" }), swingAt = 0, swapBack = nil, idleAt = 0, itemsUntil = 0, toolWarn = {} }
+local function nearAny()
+    return Settings.NearLoot or Settings.NearAirdrops or Settings.NearPlants or Settings.NearItems or Settings.NearResources or Settings.NearRevive
+end
+local function recently(obj)
+    local t = obj and Near.done[obj]
+    return t ~= nil and now() < t
+end
+local function inReach(prompt, my)
+    local pos = promptPos(prompt)
+    return pos ~= nil and (pos - my).Magnitude <= (prompt.MaxActivationDistance or 10) - 0.25
+end
+-- open a crate or airdrop in reach, take everything, close it and give your tool back
+function Near.open(m, prompt, what)
+    local slot = Inv.equipped()
+    if not slot or slot == 0 then
+        slot = Loot.lastSlot
+    end
+    Near.done[m] = now() + 4
+    Near.status = "Opening " .. what
+    Loot.opened, Loot.byScript = nil, m
+    triggerPrompt(prompt)
+    waitFor(function()
+        return Loot.opened == m or not m.Parent
+    end, 1.2)
+    Loot.byScript = nil
+    if m.Parent and Loot.opened == m then
+        if not Loot.take(m) then
+            notify("Inventory full: crates in reach wait 15 s", 3)
+        end
+        closeMenu("Loot")
+    elseif menuOpen() then
+        closeMenu("Loot")
+    end
+    Loot.reEquip(slot)
+end
+-- the extractor in your hand, if it can break this kind ("Tree" / "Ore")
+local function heldExtractor(kind)
+    local cfg, model = toolInfo()
+    if not cfg or cfg.toolType ~= "Extractor" or not model then
+        return nil
+    end
+    local ex = itemInfo(model.Name).extract
+    if ex and type(ex.allowedTypes) == "table" and not table.find(ex.allowedTypes, kind) then
+        return nil
+    end
+    return cfg
+end
+function Near.mine(my)
+    local target, td
+    for _, e in ipairs(Index.resources) do
+        if table.find(Settings.ResourceKinds, e.label) and e.model.Parent then
+            local d = (e.pos - my).Magnitude
+            if d <= Settings.MineReach and (not td or d < td) and Index.resourceHealth(e) > 0 then
+                target, td = e, d
+            end
+        end
+    end
+    if not target then
+        -- nothing left in reach: give back what you held before
+        if Near.swapBack ~= nil and now() - Near.idleAt > 1.5 then
+            local back = Near.swapBack
+            Near.swapBack = nil
+            if Inv.equipped() ~= back and not menuOpen() then
+                fire("Items", "EquipItem", back)
+            end
+        end
+        return false
+    end
+    Near.idleAt = now()
+    local cfg = heldExtractor(target.handler)
+    if not cfg then
+        if not Settings.NearSwitchTool or farmsOn() then
+            Near.status = ("Hold an %s for that %s"):format(target.handler == "Tree" and "axe" or "pickaxe", target.display or target.label)
+            return false
+        end
+        local tool = Inv.bestExtractor(target.handler)
+        if not tool then
+            if not Near.toolWarn[target.handler] or now() - Near.toolWarn[target.handler] > 60 then
+                Near.toolWarn[target.handler] = now()
+                notify(("No tool for %s in your inventory"):format(target.handler == "Tree" and "trees" or "ore"), 3)
+            end
+            return false
+        end
+        if Near.swapBack == nil then
+            -- a crate's window may have just taken your tool; remember the one coming back
+            Near.swapBack = Loot.pending or Inv.equipped() or 0
+        end
+        Near.status = "Taking out " .. tool.Name
+        Inv.hold(tool)
+        return true
+    end
+    if now() < Near.swingAt or now() < Aura.next then
+        return true
+    end
+    local rate = math.max(cfg.useRate or 0.85, 0.1) + 0.03
+    Near.swingAt = now() + rate
+    Aura.next = Near.swingAt
+    Near.status = ("Mining %s"):format(target.display or target.label)
+    playAnim("use")
+    ToolAction("click", target.model, false)
+    return true
+end
+function Near.step()
+    if not nearAny() then
+        Near.status = "Off"
+        return
+    end
+    if not aliveChar() or Farm.manual then
+        return
+    end
+    local r = root()
+    if not r then
+        return
+    end
+    local my = r.Position
+    Index.scan(false)
+    Near.status = "Nothing in reach"
+    local mine = menuOpen()
+    -- airdrops and knocked teammates first
+    if Settings.NearAirdrops and not mine then
+        for _, e in ipairs(Index.airdrops()) do
+            if e.prompt and e.prompt.Enabled and not recently(e.model) and inReach(e.prompt, my) then
+                Near.open(e.model, e.prompt, e.label:lower())
+                return
+            end
+        end
+    end
+    if Settings.NearRevive then
+        for _, e in ipairs(Index.revivePrompts()) do
+            if not recently(e.prompt) and inReach(e.prompt, my) then
+                Near.done[e.prompt] = now() + 5
+                Near.status = "Reviving " .. e.label
+                triggerPrompt(e.prompt)
+                return
+            end
+        end
+    end
+    if Settings.NearLoot and not mine and now() >= Loot.fullUntil then
+        for _, e in ipairs(Index.loot) do
+            if table.find(Settings.LootKinds, e.label) and not recently(e.model) and Index.lootReady(e) then
+                local prompt = findPrompt(e.model)
+                if prompt and inReach(prompt, my) then
+                    Near.open(e.model, prompt, e.label:lower() .. " crate")
+                    return
+                end
+            end
+        end
+    end
+    if Settings.NearPlants then
+        local n = 0
+        for _, e in ipairs(Index.plants) do
+            if table.find(Settings.PlantKinds, e.label) and not recently(e.model) and Index.plantReady(e) then
+                local prompt = findPrompt(e.model)
+                if prompt and inReach(prompt, my) then
+                    Near.done[e.model] = now() + 3
+                    Near.status = "Picking " .. e.label:lower()
+                    triggerPrompt(prompt)
+                    n += 1
+                    if n >= 3 then
+                        break
+                    end
+                end
+            end
+        end
+    end
+    if Settings.NearItems and now() >= Near.itemsUntil then
+        local n = 0
+        for _, e in ipairs(Index.items()) do
+            if not recently(e.model) and not isJunk(e.label) and (e.pos - my).Magnitude <= Settings.PickupRange then
+                Near.done[e.model] = now() + 2
+                Near.status = "Picking up " .. e.label
+                if invoke("Items", "PickupItem", e.model) == false then
+                    Near.itemsUntil = now() + 10
+                    notify("Inventory full: item pickup waits 10 s", 3)
+                    break
+                end
+                n += 1
+                if n >= 4 then
+                    break
+                end
+            end
+        end
+    end
+    if Settings.NearResources then
+        Near.mine(my)
+    elseif Near.swapBack ~= nil then
+        Near.swapBack = nil
+    end
+end
+task.spawn(function()
+    while alive() do
+        pcall(Near.step)
+        task.wait(0.12)
+    end
+end)
+
+--// Inventory helpers: stack, drop junk, call your drone \\--
+local Bag = { status = "", droneAt = 0 }
+-- merge two part-stacks of the same item, the way dragging one onto the other does
+function Bag.stackOnce()
+    local groups = {}
+    for _, it in ipairs(Inv.owned()) do
+        local cfg = itemInfo(it.Name).cfg
+        local max = cfg and tonumber(cfg.maxStack)
+        local c = it:FindFirstChild("Count")
+        if max and max > 1 and c and c.Value < max then
+            groups[it.Name] = groups[it.Name] or {}
+            table.insert(groups[it.Name], it)
+        end
+    end
+    for _, list in pairs(groups) do
+        if #list >= 2 then
+            table.sort(list, function(a, b)
+                return a.Count.Value > b.Count.Value
+            end)
+            fire("Items", "MergeItems", list[#list], list[1])
+            return true
+        end
+    end
+    return false
+end
+function Bag.dropJunkOnce()
+    for _, it in ipairs(Inv.owned()) do
+        if isJunk(it.Name) then
+            fire("Items", "DropItem", it)
+            return it.Name
+        end
+    end
+    return nil
+end
+-- the shop drone: once its timer is up and you have a kit equipped
+function Bag.droneReady()
+    local stats = LocalPlayer:FindFirstChild("Stats")
+    local last = stats and stats:FindFirstChild("LastDroneCall")
+    if not last then
+        return false, "No drone data"
+    end
+    local cfg = mod("ShopConfig")
+    local interval = (cfg and cfg.droneInterval) or 600
+    local left = last.Value + interval - os.time()
+    if left > 0 then
+        return false, ("Drone in %d:%02d"):format(math.floor(left / 60), math.floor(left % 60))
+    end
+    local kit = false
+    local shop = LocalPlayer:FindFirstChild("ShopItems")
+    for _, c in ipairs(shop and shop:GetChildren() or {}) do
+        local eq, ty = c:FindFirstChild("Equipped"), c:FindFirstChild("Type")
+        if eq and ty and eq.Value and ty.Value == "Kit" then
+            kit = true
+            break
+        end
+    end
+    if not kit then
+        return false, "Equip a kit in the shop first"
+    end
+    return true, "Drone ready"
+end
+task.spawn(function()
+    while alive() do
+        pcall(function()
+            if Settings.AutoDropJunk and not menuOpen() then
+                local name = Bag.dropJunkOnce()
+                if name then
+                    Bag.status = "Dropped " .. name
+                end
+            end
+            if Settings.AutoStack and not menuOpen() then
+                Bag.stackOnce()
+            end
+            if Settings.AutoDrone and now() >= Bag.droneAt then
+                local ok, why = Bag.droneReady()
+                Bag.status = why
+                if ok then
+                    Bag.droneAt = now() + 30
+                    fire("Shop", "CallDrone")
+                    notify("Called your drone: the drop gets marked like an airdrop", 4)
+                end
+            end
+        end)
+        task.wait(0.6)
+    end
+end)
 
 --// Aimbot (camera) and FOV circles \\--
 local HasDrawing = typeof(Drawing) == "table" and typeof(Drawing.new) == "function"
@@ -2475,6 +2853,37 @@ local function hideFrom(pool, n)
         end
     end
 end
+-- what's inside a crate (its Inventory folder is on your side): "AK 47, Apple x2 +3"
+local ContentCache = setmetatable({}, { __mode = "k" })
+function Esp.contents(m)
+    local c = ContentCache[m]
+    if c and now() - c.at < 0.5 then
+        return c.text
+    end
+    local text = Esp.readContents(m)
+    ContentCache[m] = { at = now(), text = text }
+    return text
+end
+function Esp.readContents(m)
+    local inv = m:FindFirstChild("Inventory")
+    if not inv then
+        return nil
+    end
+    local kids = inv:GetChildren()
+    if #kids == 0 then
+        return nil
+    end
+    local bits = {}
+    for i, it in ipairs(kids) do
+        if i > 3 then
+            table.insert(bits, ("+%d"):format(#kids - 3))
+            break
+        end
+        local c = it:FindFirstChild("Count")
+        table.insert(bits, (c and c.Value > 1) and ("%s x%d"):format(it.Name, c.Value) or it.Name)
+    end
+    return "(" .. table.concat(bits, ", ") .. ")"
+end
 function Esp.frame()
     local c, r = cam(), root()
     if not HasDrawing or not c or not r then
@@ -2540,7 +2949,9 @@ function Esp.frame()
     if Settings.LootEsp then
         for _, e in ipairs(Index.loot) do
             if Index.lootReady(e) then
-                add(e.pos + Vector3.new(0, 2, 0), tag(e.label .. " loot", (e.pos - my).Magnitude), Colors.loot[e.label] or Colors.loot.Common)
+                local d = (e.pos - my).Magnitude
+                local inside = Settings.LootContents and d <= 300 and Esp.contents(e.model) or nil
+                add(e.pos + Vector3.new(0, 2, 0), tag(e.label .. " loot", d, inside), Colors.loot[e.label] or Colors.loot.Common)
             end
         end
     end
@@ -2777,7 +3188,81 @@ end
 -- Farm
 do
     local Tab = Window:AddTab("Farm", "pickaxe")
-    local Tr = Tab:AddSection({ Title = "Travel", Description = "How the farms get around. Fly is smooth and walls don't stop it; teleport is instant (or in hops)", Side = "Left" })
+    local H = Tab:AddSection({ Title = "Hands-on", Description = "You walk around yourself. These only act on what's in reach and never move you", Side = "Left" })
+    toggle(H, "AutoTakeAll", "Take all from crates I open", "Any crate you open yourself gets emptied with the game's Take All")
+    toggle(H, "LootClose", "Close the crate after", "Shuts the loot window so you can keep moving")
+    toggle(H, "ReEquip", "Give my tool back", "Opening a crate's window unequips you; this re-equips what you held")
+    toggle(H, "NearLoot", "Open crates in reach", "Crate kinds come from Auto loot below")
+    toggle(H, "NearAirdrops", "Claim airdrops in reach")
+    toggle(H, "NearPlants", "Pick plants in reach", "Plant kinds come from Auto pick plants below")
+    toggle(H, "NearItems", "Pick up items in reach", "Skips anything in your junk list")
+    slider(H, "PickupRange", "Pick up within", 5, 60, 1, " studs")
+    toggle(H, "NearResources", "Mine and chop in reach", "Swings at the nearest tree / ore of the kinds picked in Auto mine and chop")
+    toggle(H, "NearSwitchTool", "Switch to the right tool", "Takes out your best axe or pickaxe, then gives back what you held")
+    slider(H, "MineReach", "Mine within", 4, 20, 1, " studs")
+    toggle(H, "NearRevive", "Revive teammates in reach")
+    status(H, function()
+        return "Hands-on: " .. Near.status
+    end)
+
+    local Gn = Tab:AddSection({ Title = "Go to nearest", Description = "One trip, then you're in control again (uses the travel settings)", Side = "Right" })
+    local function goNearest(list, ok)
+        local e = nearestOf(list, ok)
+        travelTo(e and (e.prompt and promptPos(e.prompt) or e.pos))
+    end
+    button(Gn, "Full loot crate", function()
+        Index.scan(true)
+        goNearest(Index.loot, function(e)
+            return table.find(Settings.LootKinds, e.label) ~= nil and Index.lootReady(e)
+        end)
+    end)
+    button(Gn, "Airdrop", function()
+        goNearest(Index.airdrops())
+    end)
+    button(Gn, "Ripe plant", function()
+        Index.scan(true)
+        goNearest(Index.plants, function(e)
+            return table.find(Settings.PlantKinds, e.label) ~= nil and Index.plantReady(e)
+        end)
+    end)
+    button(Gn, "Tree or ore", function()
+        Index.scan(true)
+        goNearest(Index.resources, function(e)
+            return table.find(Settings.ResourceKinds, e.label) ~= nil and Index.resourceHealth(e) > 0
+        end)
+    end)
+    button(Gn, "Dropped item", function()
+        goNearest(Index.items(), function(e)
+            return not isJunk(e.label)
+        end)
+    end)
+    button(Gn, "Zombie", function()
+        local list = {}
+        for _, z in ipairs(Zombies.refresh()) do
+            local pos = Targets.rootPos(z)
+            if pos then
+                table.insert(list, { pos = pos + Vector3.new(0, Settings.HoverHeight, 0) })
+            end
+        end
+        goNearest(list)
+    end)
+
+    local Bg = Tab:AddSection({ Title = "Inventory", Side = "Right" })
+    toggle(Bg, "AutoStack", "Stack items", "Merges part-stacks of the same item, like dragging one onto the other")
+    local names = {}
+    for _, it in ipairs(ReplicatedStorage:FindFirstChild("Items") and ReplicatedStorage.Items:GetChildren() or {}) do
+        table.insert(names, it.Name)
+    end
+    table.sort(names)
+    dropdown(Bg, "JunkItems", "Junk", #names > 0 and names or { "(no items found)" }, true)
+    toggle(Bg, "AutoDropJunk", "Drop junk", "Drops whatever is in the junk list; pick-ups skip it too")
+    toggle(Bg, "AutoDrone", "Call my drone", "Calls the shop drone with your kit whenever its timer is up; the drop shows up as an airdrop")
+    status(Bg, function()
+        local _, why = Bag.droneReady()
+        return (Bag.status ~= "" and Bag.status .. "\n" or "") .. why
+    end)
+
+    local Tr = Tab:AddSection({ Title = "Full auto: travel", Description = "The modules below move you on their own. Fly is smooth and walls don't stop it; teleport is instant (or in hops)", Side = "Left" })
     dropdown(Tr, "TravelMode", "Move by", { "Fly", "Teleport" })
     slider(Tr, "FlySpeed", "Fly speed", 10, 200, 0, " studs/s")
     slider(Tr, "CruiseHeight", "Fly this high above", 0, 150, 0, " studs")
@@ -2959,6 +3444,7 @@ do
 
     local O = Tab:AddSection({ Title = "World ESP", Side = "Right" })
     toggle(O, "LootEsp", "Loot crates", "Only crates that still have items")
+    toggle(O, "LootContents", "Show what's inside", "Lists a crate's items on its label (crates within 300 studs)")
     toggle(O, "AirdropEsp", "Airdrops")
     toggle(O, "PlantEsp", "Ripe plants")
     toggle(O, "ItemEsp", "Dropped items")
