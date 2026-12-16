@@ -4210,9 +4210,10 @@ local function needsGun(v)
         notify("Turn on Misc > Use the gun data for this", 4)
     end
 end
+-- every slider moves in tenths at least (finer where it says so)
 local function slider(box, key, text, min, max, rounding, suffix)
     return box:AddSlider(key, {
-        Text = text, Default = Settings[key], Min = min, Max = max, Increment = 1 / 10 ^ (rounding or 0), Suffix = suffix,
+        Text = text, Default = Settings[key], Min = min, Max = max, Increment = 1 / 10 ^ math.max(rounding or 0, 1), Suffix = suffix,
         Callback = function(v)
             Settings[key] = v
         end,
