@@ -1,5 +1,5 @@
 --// OPERATION ONE ------------------------------------------------------------------------------
--- place 72920620366355 (game 8307114974), built against version 2045. Built on Ui3.
+-- place 72920620366355 (game 8307114974), built against version 2045. Built on Vanta (Ui3 repo).
 -- Works with mouse and touch: nothing here needs a mouse, the shoot button or a key.
 --
 -- How the game works (as the client shows it, from the dump):
@@ -91,17 +91,27 @@ local function alive()
     return not Unloaded and Genv.__OperationOneRun == RUN
 end
 
---// Ui3 \\--
+--// Vanta \\--
 local Library
 do
     local ref = "main"
     local ok, sha = pcall(function()
         return HttpService:JSONDecode(game:HttpGet("https://api.github.com/repos/iamdookie1/Ui3/commits/main")).sha
     end)
-    if ok and sha then
+    if ok and type(sha) == "string" then
         ref = sha
     end
-    Library = loadstring(game:HttpGet(("https://raw.githubusercontent.com/iamdookie1/Ui3/%s/Ui.lua"):format(ref)))()
+    local base = ("https://raw.githubusercontent.com/iamdookie1/Ui3/%s/Vanta/"):format(ref)
+    local prev = Genv.VantaSource
+    Genv.VantaSource = base .. "src/"
+    local okL, lib = pcall(function()
+        return loadstring(game:HttpGet(base .. "init.lua"))()
+    end)
+    Genv.VantaSource = prev
+    if not okL then
+        error("Couldn't load Vanta: " .. tostring(lib), 0)
+    end
+    Library = lib
 end
 if not alive() then
     return
@@ -118,6 +128,7 @@ local Settings = {
     SilentMaxDistance = 250, SilentVisible = true, SilentLook = false, SilentNoSpread = true,
     -- targeting (aimbot, silent aim)
     PartlyVisible = true, AnyBodyPart = true, AimThroughWalls = false, GunRange = false, RangeScale = 2,
+    AimPriority = "Closest to crosshair",
     -- triggerbot
     Triggerbot = false, TriggerDelay = 60, TriggerHeadOnly = false, TriggerOnlyAiming = not IsTouch,
     TriggerMaxDistance = 250,
@@ -167,7 +178,7 @@ local function bind(signal, fn)
     return c
 end
 local function notify(text, seconds)
-    pcall(Library.Notify, Library, { Title = "OPERATION ONE", Description = text, Time = seconds or 3 })
+    pcall(Library.Notify, Library, { Title = "Operation One", Content = text, Duration = seconds or 3 })
 end
 local function camera()
     return Workspace.CurrentCamera
@@ -875,6 +886,29 @@ do
         send(agent, "cfg", t)
     end
 
+    -- A new round or map: the game's data is built fresh then, so every agent still looking scans right
+    -- away instead of waiting out its back-off (up to 15 s between scans).
+    function Game.nudge()
+        if Game.found then
+            return
+        end
+        for _, a in agents do
+            if not a.dead then
+                pcall(send, a, "rescan")
+            end
+        end
+    end
+    pcall(function()
+        for _, attr in { "Round", "CurrentMap", "Gamemode" } do
+            bind(Workspace:GetAttributeChangedSignal(attr), function()
+                task.delay(1, Game.nudge)
+            end)
+        end
+        bind(LocalPlayer.CharacterAdded, function()
+            task.delay(1, Game.nudge)
+        end)
+    end)
+
     -- Everything an agent says arrives here.
     function onUp(agent, seq, kind, a, b)
         if agent.dead or type(seq) ~= "number" or agent.seen[seq] then
@@ -1529,13 +1563,21 @@ do
             local sp, front = Targets.screen(pos)
             if front then
                 local d = (sp - centre).Magnitude
-                if d <= opts.fov and (pos - camPos).Magnitude <= opts.maxDist then
-                    table.insert(cands, { t = t, d = d })
+                local dist = (pos - camPos).Magnitude
+                if d <= opts.fov and dist <= opts.maxDist then
+                    -- what "best" means: nearest the crosshair, nearest you, or the weakest (ties: the crosshair)
+                    local key = d
+                    if Settings.AimPriority == "Closest to you" then
+                        key = dist * 10 + d / 100
+                    elseif Settings.AimPriority == "Lowest health" then
+                        key = (t.hum and t.hum.Health or 100) * 10 + d / 100
+                    end
+                    table.insert(cands, { t = t, d = d, key = key })
                 end
             end
         end
         table.sort(cands, function(a, b)
-            return a.d < b.d
+            return a.key < b.key
         end)
         for _, c in cands do
             local pos, part, idx = Targets.resolve(c.t, choice, opts, from)
@@ -2325,22 +2367,31 @@ do
         end
     end
 
-    -- Smoke clouds are parts called SmokePart dropped into Workspace. Hide them (and their
-    -- particles) the moment they appear.
+    -- Smoke clouds are parts called SmokePart dropped into Workspace. Hidden the moment they appear, and
+    -- the ones already there when you turn it on; turned off, they come back as they were.
+    local smokeSaved = setmetatable({}, { __mode = "k" })
     local function hideSmoke(part)
         if part.Name ~= "SmokePart" or not Settings.NoSmoke then
             return
         end
         task.defer(function()
-            if part:IsA("BasePart") then
-                part.Transparency = 1
+            if not part.Parent or smokeSaved[part] then
+                return
             end
-            for _, d in part:GetDescendants() do
+            local saved = {}
+            smokeSaved[part] = saved
+            local function hide(d)
                 if d:IsA("ParticleEmitter") then
+                    saved[d] = d.Enabled
                     d.Enabled = false
                 elseif d:IsA("BasePart") then
+                    saved[d] = d.Transparency
                     d.Transparency = 1
                 end
+            end
+            hide(part)
+            for _, d in part:GetDescendants() do
+                hide(d)
             end
         end)
     end
@@ -2349,6 +2400,28 @@ do
             hideSmoke(d)
         end
     end)
+    function World.smoke(on)
+        if on then
+            for _, d in Workspace:GetChildren() do
+                if d.Name == "SmokePart" then
+                    hideSmoke(d)
+                end
+            end
+            return
+        end
+        for part, saved in smokeSaved do
+            for d, v in saved do
+                pcall(function()
+                    if d:IsA("ParticleEmitter") then
+                        d.Enabled = v
+                    else
+                        d.Transparency = v
+                    end
+                end)
+            end
+            smokeSaved[part] = nil
+        end
+    end
 end
 
 --// Extra visuals \\--
@@ -4090,17 +4163,20 @@ bind(RunService.RenderStepped, function()
     guard("no flash", World.noFlash)
 end)
 
---// UI \\--
+--// UI (Vanta) \\--
+-- The big features are modules: the switch on the card is the feature, its settings sit under it. Long tuning
+-- lists fold into groups (closed to start), so the menu stays short on a phone. Vanta only shows a second line
+-- under toggles, so hints for sliders and lists sit in their card's description.
 local Window = Library:CreateWindow({
-    Title = "OPERATION ONE",
-    Footer = "dookie hub · Ui3",
-    Icon = "crosshair",
-    Size = IsTouch and UDim2.fromOffset(520, 340) or UDim2.fromOffset(640, 520),
-    ConfigFolder = "Ui3/OperationOne",
+    Title = "dookie hub",
+    Subtitle = "Operation One",
+    Size = IsTouch and Vector2.new(620, 400) or Vector2.new(860, 580),
+    Keybind = Enum.KeyCode.RightControl,
+    Search = true,
 })
 local function toggle(box, key, text, tip, after)
     return box:AddToggle(key, {
-        Text = text, Default = Settings[key], Tooltip = tip,
+        Text = text, Description = tip, Default = Settings[key],
         Callback = function(v)
             Settings[key] = v
             if after then
@@ -4109,43 +4185,68 @@ local function toggle(box, key, text, tip, after)
         end,
     })
 end
-local function slider(box, key, text, min, max, rounding, suffix, tip)
+local function module(tab, key, title, tip, side, after)
+    return tab:AddModule(key, {
+        Title = title, Description = tip, Side = side, Default = Settings[key],
+        Callback = function(v)
+            Settings[key] = v
+            if after then
+                after(v)
+            end
+        end,
+    })
+end
+-- a key that flips a module (PC; on a phone the card's switch does it)
+local function hotkey(box, key, bound)
+    return box:AddKeybind(key, { Text = "Key", Default = "None", Mode = "Toggle", Bind = bound })
+end
+-- Gun options work through the game's gun data: turned on before it's found, say so once.
+local warnedGun = false
+local function needsGun(v)
+    if v and not warnedGun and Settings.GunData and not Game.live() then
+        warnedGun = true
+        notify("This works once the game's gun data is found (Misc shows the search). It keeps looking, and looks again each round", 5)
+    elseif v and not Settings.GunData then
+        notify("Turn on Misc > Use the gun data for this", 4)
+    end
+end
+local function slider(box, key, text, min, max, rounding, suffix)
     return box:AddSlider(key, {
-        Text = text, Default = Settings[key], Min = min, Max = max, Rounding = rounding, Suffix = suffix, Tooltip = tip,
+        Text = text, Default = Settings[key], Min = min, Max = max, Increment = 1 / 10 ^ (rounding or 0), Suffix = suffix,
         Callback = function(v)
             Settings[key] = v
         end,
     })
 end
-local function dropdown(box, key, text, values, tip)
+local function dropdown(box, key, text, values)
     return box:AddDropdown(key, {
-        Text = text, Values = values, Default = Settings[key], Tooltip = tip,
+        Text = text, Values = values, Default = Settings[key],
         Callback = function(v)
             Settings[key] = v
         end,
     })
 end
 local function color(box, key, text)
-    local label = box:AddLabel(text)
-    pcall(function()
-        label:AddColorPicker(key .. "Pick", {
-            Default = Settings[key], Title = text,
-            Callback = function(c)
-                Settings[key] = c
-            end,
-        })
-    end)
-end
-local function input(box, key, text, placeholder, tip)
-    return box:AddInput(key, {
-        Text = text, Placeholder = placeholder or "", Default = Settings[key] or "", Finished = true, Tooltip = tip,
-        Callback = function(v)
-            Settings[key] = v
+    return box:AddColorPicker(key, {
+        Text = text, Default = Settings[key],
+        Callback = function(c)
+            Settings[key] = c
         end,
     })
 end
+local function input(box, key, text, placeholder)
+    return box:AddInput(key, {
+        Text = text, Placeholder = placeholder or "", Default = Settings[key] or "", Finished = true,
+        Callback = function(v)
+            Settings[key] = tostring(v or "")
+        end,
+    })
+end
+local function button(box, text, fn, confirm)
+    return box:AddButton({ Text = text, Callback = fn, Confirm = confirm })
+end
 local function status(box, fn)
-    local label = box:AddLabel("...", true)
+    local label = box:AddLabel({ Text = "...", Color = "SubText" })
     task.spawn(function()
         while alive() do
             pcall(function()
@@ -4157,41 +4258,41 @@ local function status(box, fn)
 end
 
 do
-    local Tab = Window:AddTab("Aim", "crosshair", "Aimbot, silent aim, trigger")
-    local A = Tab:AddLeftGroupbox("Aimbot", "crosshair")
-    toggle(A, "Aimbot", "Aimbot", "Turns your camera toward the enemy closest to your crosshair. Works with touch")
-    dropdown(A, "AimWhen", "Aim when", { "Aiming down sights", "While shooting", "Always", "Right mouse", "Left mouse" },
-        "Sights and shooting come from the gun itself, so they work on mobile")
-    dropdown(A, "AimPart", "Aim at", { "Head", "Torso" })
+    local Tab = Window:AddTab("Aim", "crosshair")
+    local A = module(Tab, "Aimbot", "Aimbot", "turns your camera to the enemy closest to your crosshair (touch too)", "Left")
+    dropdown(A, "AimWhen", "Aim when", { "Aiming down sights", "While shooting", "Always", "Right mouse", "Left mouse" })
+    dropdown(A, "AimPart", "Aim at", { "Head", "Torso", "Random" })
     slider(A, "AimFOV", "FOV", 30, 600, 0, " px")
-    slider(A, "Smoothness", "Smoothness", 1, 30, 0, "", "1 snaps to the target, higher is slower and smoother")
+    slider(A, "Smoothness", "Smoothness (1 snaps)", 1, 30, 0, "")
     slider(A, "AimMaxDistance", "Max distance", 50, 1000, 0, " studs")
-    toggle(A, "VisibleOnly", "Visible only", "Skips enemies a bullet can't reach. Uses the game's own bullet rules, so thin walls and soft cover that bullets pass don't count as hiding")
-    toggle(A, "StickyTarget", "Sticky target")
+    toggle(A, "VisibleOnly", "Visible only", "Skips enemies a bullet can't reach (the game's own bullet rules: soft cover bullets pass doesn't hide them)")
+    toggle(A, "StickyTarget", "Sticky target", "Keeps the one it's on until they're gone")
     toggle(A, "AimTeammates", "Include teammates")
-    toggle(A, "RecoilAware", "Aim with the gun", "Measures from where your gun really points, so recoil and sway are corrected too. Turn off if the view shakes")
+    toggle(A, "RecoilAware", "Aim with the gun", "Measures from where your gun really points, so recoil and sway are corrected too. Off if the view shakes")
     toggle(A, "ShowFOV", "Show FOV circle")
+    hotkey(A, "AimbotKey", A)
     status(A, function()
         return Aim.status
     end)
 
-    local G = Tab:AddLeftGroupbox("Targeting", "target")
-    toggle(G, "PartlyVisible", "Partly visible counts", "Checks the middle, top, bottom and sides of the part, so a player with only an edge showing is still a target")
-    toggle(G, "AnyBodyPart", "Fall back to other parts", "If the part you chose is hidden, aims at any other part of the body a bullet can reach")
-    toggle(G, "AimThroughWalls", "Aim through shootable walls", "Off: players behind soft or thin walls (the ones bullets pass through) count as hidden. On: they are targets too. Applies to the triggerbot, and to the aimbot and silent aim while their Visible only is on")
-    toggle(G, "GunRange", "Limit to gun range", "Caps distances at the gun's range stat times the scale below (the stat is a 0-100 score, so the scale is a guess to tune)")
+    local G = Tab:AddSection({ Title = "Targeting", Description = "For the aimbot, silent aim and trigger. Who first: nearest the crosshair, nearest you, or the weakest", Side = "Left" })
+    dropdown(G, "AimPriority", "Who first", { "Closest to crosshair", "Closest to you", "Lowest health" })
+    toggle(G, "PartlyVisible", "Partly visible counts", "Checks the middle, top, bottom and sides of the part: an edge showing is still a target")
+    toggle(G, "AnyBodyPart", "Fall back to other parts", "If the part you chose is hidden, any other part a bullet can reach")
+    toggle(G, "AimThroughWalls", "Aim through shootable walls", "On: players behind soft or thin walls (bullets pass them) are targets too")
+    toggle(G, "GunRange", "Limit to gun range", "Caps distances at the gun's range stat times the scale below (the stat is a 0-100 score)")
     slider(G, "RangeScale", "Range scale", 1, 5, 1, " studs/pt")
 
-    local S = Tab:AddRightGroupbox("Silent aim", "ghost")
-    toggle(S, "SilentAim", "Silent aim", "The shot goes at the target; your camera doesn't move")
+    local S = module(Tab, "SilentAim", "Silent aim", "the shot goes at the target, your camera doesn't move. FOV from the middle of the screen", "Right", needsGun)
     dropdown(S, "SilentPart", "Aim at", { "Head", "Torso", "Random" })
-    slider(S, "SilentFOV", "FOV", 30, 800, 0, " px", "Measured from the middle of the screen")
-    slider(S, "SilentHitChance", "Hit chance", 1, 100, 0, "%", "Chance per shot that it is redirected")
+    slider(S, "SilentFOV", "FOV", 30, 800, 0, " px")
+    slider(S, "SilentHitChance", "Hit chance", 1, 100, 0, "%")
     slider(S, "SilentMaxDistance", "Max distance", 50, 1000, 0, " studs")
-    toggle(S, "SilentVisible", "Visible only", "Skips players a bullet can't reach (the game's own bullet rules, from your muzzle), so shots don't just hit a wall")
-    toggle(S, "SilentNoSpread", "Cancel spread on redirect", "Zeroes the gun's spread for the shot it redirects, so hip-fired shots don't scatter around the target")
+    toggle(S, "SilentVisible", "Visible only", "Skips players a bullet from your muzzle can't reach, so shots don't just hit a wall")
+    toggle(S, "SilentNoSpread", "Cancel spread on redirect", "Zeroes spread for the redirected shot, so hip-fire doesn't scatter around them")
     toggle(S, "SilentLook", "Face target on shot", "Also sets your replicated look direction. Try it if shots don't register")
     toggle(S, "SilentShowFOV", "Show FOV circle")
+    hotkey(S, "SilentKey", S)
     status(S, function()
         local l = Silent.last
         if l and os.clock() - l.at < 3 then
@@ -4210,12 +4311,12 @@ do
         return gun and "Waiting for a shot" or "No gun in hand"
     end)
 
-    local T = Tab:AddRightGroupbox("Triggerbot", "mouse-pointer-click")
-    toggle(T, "Triggerbot", "Triggerbot", "Fires the game's own shoot when a bullet from your gun would hit an enemy (never a teammate). Works with touch")
+    local T = module(Tab, "Triggerbot", "Triggerbot", "fires the game's own shoot when a bullet would hit an enemy (never a teammate). Touch too", "Right")
     slider(T, "TriggerDelay", "Delay", 0, 300, 0, " ms")
     slider(T, "TriggerMaxDistance", "Max distance", 50, 1000, 0, " studs")
     toggle(T, "TriggerHeadOnly", "Head only")
-    toggle(T, "TriggerOnlyAiming", "Only while aiming", "Needs the sights up. Without the gun data on a phone it can't tell, so it doesn't hold anything back")
+    toggle(T, "TriggerOnlyAiming", "Only while aiming", "Needs the sights up. Without the gun data on a phone it can't tell, so it holds nothing back")
+    hotkey(T, "TriggerKey", T)
     status(T, function()
         local method
         if Game.live() and Game.gun() then
@@ -4229,16 +4330,16 @@ do
 end
 
 do
-    local Tab = Window:AddTab("Gun", "target", "Recoil, fire rate, reload")
-    local G = Tab:AddLeftGroupbox("Gun", "target")
-    toggle(G, "NoRecoil", "No recoil")
-    toggle(G, "NoSpread", "No spread")
-    toggle(G, "FastAds", "Fast aim", "Brings the sights up almost instantly")
-    toggle(G, "FastReload", "Fast reload", "Raises reload_speed. The server may still make you wait")
+    local Tab = Window:AddTab("Gun", "target")
+    local G = Tab:AddSection({ Title = "Gun", Description = "Local values the game's own client reads", Side = "Left" })
+    toggle(G, "NoRecoil", "No recoil", nil, needsGun)
+    toggle(G, "NoSpread", "No spread", nil, needsGun)
+    toggle(G, "FastAds", "Fast aim", "Brings the sights up almost instantly", needsGun)
+    toggle(G, "FastReload", "Fast reload", "Raises reload_speed. The server may still make you wait", needsGun)
     slider(G, "ReloadScale", "Reload speed", 1, 3, 1, "x")
-    toggle(G, "RapidFire", "Rapid fire", "Raises the fire rate your client allows. Risky: the server may cap it")
+    toggle(G, "RapidFire", "Rapid fire", "Raises the fire rate your client allows. Risky: the server may cap it", needsGun)
     slider(G, "RapidScale", "Fire rate", 1, 3, 1, "x")
-    toggle(G, "AutoReload", "Auto reload", "Reloads when the magazine is empty")
+    toggle(G, "AutoReload", "Auto reload", "Reloads when the magazine is empty", needsGun)
     status(G, function()
         if not Game.live() then
             return Game.statusText() .. "\nGun mods are off until it is found"
@@ -4251,15 +4352,13 @@ do
             item.name or "gun", item.recoil_up or 0, item.recoil_side or 0, item.spread or 0,
             math.floor(item.firerate or 0))
     end)
-    local P = Tab:AddRightGroupbox("Player", "user")
-    toggle(P, "SpeedHack", "Speed boost", "Multiplies your speed_multiplier. Risky: the server may pull you back")
+    local P = module(Tab, "SpeedHack", "Speed boost", "multiplies your speed_multiplier. Risky: the server may pull you back", "Right", needsGun)
     slider(P, "SpeedScale", "Speed", 1, 2, 2, "x")
 end
 
 do
-    local Tab = Window:AddTab("ESP", "eye", "Players, gear, bomb")
-    local E = Tab:AddLeftGroupbox("Players", "eye")
-    toggle(E, "Esp", "ESP")
+    local Tab = Window:AddTab("ESP", "eye")
+    local E = module(Tab, "Esp", "Players", "boxes, names, health and more on every enemy", "Left")
     toggle(E, "EspBox", "Boxes")
     toggle(E, "EspName", "Names")
     toggle(E, "EspHealth", "Health bar")
@@ -4272,7 +4371,21 @@ do
     toggle(E, "EspChams", "Chams", "A see-through-walls highlight on each body")
     toggle(E, "EspTeammates", "Teammates too")
     slider(E, "EspMax", "Max distance", 50, 1500, 0, " studs")
-    local B = Tab:AddRightGroupbox("Gear", "map")
+    hotkey(E, "EspKey", E)
+    local Rg = E:AddGroup({ Title = "Colour by reach", Collapsed = true })
+    toggle(Rg, "EspReachable", "Colour by reach", "Boxes, lines and arrows show whether a bullet from you can reach them: reachable, only through soft walls, or hidden")
+    color(Rg, "ReachVisible", "Reachable")
+    color(Rg, "ReachWall", "Through soft walls only")
+    color(Rg, "ReachHidden", "Hidden")
+
+    local A = module(Tab, "EspArrows", "Off-screen arrows", "points at players behind you or to the side, around an oval", "Left")
+    toggle(A, "ArrowAlways", "Even when on screen")
+    toggle(A, "ArrowDistance", "Show distance")
+    slider(A, "ArrowRadius", "Oval size", 0.2, 0.48, 2, "")
+    slider(A, "ArrowSize", "Arrow size", 8, 40, 0, " px")
+    slider(A, "ArrowMax", "Max distance", 50, 1500, 0, " studs")
+
+    local B = Tab:AddSection({ Title = "Gear", Description = "Traps, cameras, grenades and the bomb", Side = "Right" })
     toggle(B, "UtilTraps", "Traps and charges", "Claymores, mines, alarms, C4, breach charges, thermite, barbed wire...")
     toggle(B, "UtilCameras", "Cameras and drones")
     toggle(B, "UtilGrenades", "Grenades", "Thrown and launched ones")
@@ -4286,176 +4399,170 @@ do
             tostring(LocalPlayer:GetAttribute("Team") or "no team"))
     end)
 
-    local R = Tab:AddLeftGroupbox("Reachable", "crosshair")
-    toggle(R, "EspReachable", "Colour by reach", "Boxes, lines and arrows take a colour for whether a bullet from you can reach the player: reachable, only through soft walls, or hidden")
-    color(R, "ReachVisible", "Reachable")
-    color(R, "ReachWall", "Through soft walls only")
-    color(R, "ReachHidden", "Hidden")
+    local Bm = Tab:AddSection({ Title = "Bomb", Side = "Right" })
+    toggle(Bm, "BombTimer", "Timer", "Once the defuser is planted, counts down its 40 seconds (a ~ means you joined after it was planted)")
+    toggle(Bm, "BombCarrier", "Carrier and drop", "Who carries the defuser, where it was dropped, how far and which way")
 
-    local A = Tab:AddLeftGroupbox("Off-screen arrows", "navigation")
-    toggle(A, "EspArrows", "Arrows", "Points at players who are off screen (behind you, to the side), around an oval, the way they lie on the ground")
-    toggle(A, "ArrowAlways", "Even when on screen")
-    toggle(A, "ArrowDistance", "Show distance")
-    slider(A, "ArrowRadius", "Oval size", 0.2, 0.48, 2, "", "How far from the middle of the screen the arrows sit")
-    slider(A, "ArrowSize", "Arrow size", 8, 40, 0, " px")
-    slider(A, "ArrowMax", "Max distance", 50, 1500, 0, " studs")
-
-    local Wl = Tab:AddRightGroupbox("Walls", "brick-wall")
-    toggle(Wl, "WallEsp", "Wall ESP", "Highlights walls through walls: green ones bullets pass through, orange ones they break, red ones nothing passes")
+    local Wl = module(Tab, "WallEsp", "Walls", "through walls: green bullets pass, orange they break, red nothing passes. Keep Most shown low on a phone", "Right")
     toggle(Wl, "WallSoft", "Soft (bullets pass)")
     toggle(Wl, "WallBreakable", "Breakable")
     toggle(Wl, "WallHard", "Hard (nothing passes)")
     slider(Wl, "WallMax", "Max distance", 10, 200, 0, " studs")
-    slider(Wl, "WallCount", "Most shown", 5, 120, 0, "", "The nearest ones are drawn; each one is a see-through box, so keep it low on a phone")
+    slider(Wl, "WallCount", "Most shown", 5, 120, 0, "")
     slider(Wl, "WallAlpha", "Transparency", 0.3, 0.95, 2, "")
-    color(Wl, "WallSoftColor", "Soft colour")
-    color(Wl, "WallBreakColor", "Breakable colour")
-    color(Wl, "WallHardColor", "Hard colour")
-    Wl:AddButton({ Text = "Rescan walls", Func = function()
+    local Wc = Wl:AddGroup({ Title = "Colours", Collapsed = true })
+    color(Wc, "WallSoftColor", "Soft")
+    color(Wc, "WallBreakColor", "Breakable")
+    color(Wc, "WallHardColor", "Hard")
+    button(Wl, "Rescan walls", function()
         Walls.rescan()
-    end, Tooltip = "Looks through the map again (it is done once per map)" })
+    end)
     status(Wl, function()
         return ("Found: %d soft, %d breakable, %d hard"):format(Walls.counts.soft, Walls.counts.breakable, Walls.counts.hard)
     end)
 
-    local Bm = Tab:AddRightGroupbox("Bomb", "bomb")
-    toggle(Bm, "BombTimer", "Timer", "When the defuser is planted, counts down the 40 seconds from when you saw it planted (a ~ means you joined after it was planted)")
-    toggle(Bm, "BombCarrier", "Carrier and drop", "Marks who carries the defuser, where it was dropped, and says how far and which way")
-
-    local Ht = Tab:AddRightGroupbox("Hit feedback", "zap")
-    toggle(Ht, "HitMarkers", "Hit markers", "An X around the crosshair when you hit someone, red and bigger for a kill. Worked out from their health dropping right after one of your shots")
+    local Ht = Tab:AddSection({ Title = "Hit feedback", Description = "From their health dropping right after one of your shots. Sound ids: a Roblox asset id, blank for the game's own", Side = "Left" })
+    toggle(Ht, "HitMarkers", "Hit markers", "An X around the crosshair when you hit someone, red and bigger for a kill")
     toggle(Ht, "HitNumbers", "Damage numbers")
     toggle(Ht, "HitSounds", "Hit sound")
     toggle(Ht, "KillSound", "Kill sound")
-    slider(Ht, "HitSize", "Marker size", 4, 24, 0, " px")
-    slider(Ht, "HitTime", "Marker time", 0.1, 1, 2, " s")
-    slider(Ht, "HitVolume", "Volume", 0.1, 3, 1, "")
-    input(Ht, "HitSoundId", "Hit sound id", "asset id (blank: the game's own)", "A Roblox asset id for the hit sound")
-    input(Ht, "KillSoundId", "Kill sound id", "asset id (blank: the game's own)", "A Roblox asset id for the kill sound")
+    local Hg = Ht:AddGroup({ Title = "Look and sound", Collapsed = true })
+    slider(Hg, "HitSize", "Marker size", 4, 24, 0, " px")
+    slider(Hg, "HitTime", "Marker time", 0.1, 1, 2, " s")
+    slider(Hg, "HitVolume", "Volume", 0.1, 3, 1, "")
+    input(Hg, "HitSoundId", "Hit sound id", "asset id")
+    input(Hg, "KillSoundId", "Kill sound id", "asset id")
 end
 
 do
-    local Tab = Window:AddTab("Help", "compass", "Route planner")
-    local N = Tab:AddLeftGroupbox("Route planner", "route")
-    toggle(N, "Nav", "Show best route", "Draws a suggested way to your goal, weighing speed against being seen and heard, using every player's position and facing. It only draws: it never moves you")
-    dropdown(N, "NavGoal", "Goal", { "Defuser", "Enemy (nearest)", "Enemy cluster", "Enemy (by name)", "Teammate", "Zone (by name)", "Crosshair point", "Marked point" },
-        "Defuser: where it was dropped or planted, or its carrier. Enemy goals end at a firing position at your chosen range instead of on top of them")
-    input(N, "NavTarget", "Name", "player or zone name", "Used by the goals that say (by name): part of a player's name or of a room's name")
-    N:AddButton({ Text = "Mark crosshair point", Func = function()
+    local Tab = Window:AddTab("Route", "route")
+    local N = module(Tab, "Nav", "Best route", "draws a way to your goal weighing speed against being seen and heard. It only draws, it never moves you", "Left")
+    dropdown(N, "NavGoal", "Goal", { "Defuser", "Enemy (nearest)", "Enemy cluster", "Enemy (by name)", "Teammate", "Zone (by name)", "Crosshair point", "Marked point" })
+    input(N, "NavTarget", "Name (for the by-name goals)", "player or zone name")
+    button(N, "Mark crosshair point", function()
         notify(Nav.mark() and "Marked. Set the goal to Marked point" or "Nothing under the crosshair", 3)
-    end, Tooltip = "Remembers where you are looking, for the Marked point goal" })
-    dropdown(N, "NavStyle", "Style", { "Fastest", "Balanced", "Stealth" }, "How much being seen or heard counts against time: barely, normally, a lot")
-    dropdown(N, "NavMoveStyle", "How you move", { "Run", "Walk", "Sneak" }, "Sets your speed and how far your footsteps carry. Crouching and going prone are slower and quieter still")
+    end)
+    dropdown(N, "NavStyle", "Style", { "Fastest", "Balanced", "Stealth" })
+    dropdown(N, "NavMoveStyle", "How you move", { "Run", "Walk", "Sneak" })
     toggle(N, "NavAlt", "Also show another route", "A second route that keeps away from the first (blue)")
     status(N, function()
         return Nav.status
     end)
-    N:AddButton({ Text = "Plan again now", Func = function()
-        Nav.force = true
-    end })
-    N:AddButton({ Text = "Forget the map cache", Func = function()
-        Nav.rebuild()
-    end, Tooltip = "The map is sampled once and remembered; use this if doors or walls changed" })
+    N:AddButtonRow({
+        { Text = "Plan again now", Callback = function()
+            Nav.force = true
+        end },
+        { Text = "Forget the map", Callback = function()
+            Nav.rebuild()
+        end },
+    })
 
-    local M = Tab:AddRightGroupbox("Movement", "footprints")
-    toggle(M, "NavVault", "Vault and climb up", "Go over obstacles low and thin enough, like the game's own vault")
+    local D = Tab:AddSection({ Title = "Display", Description = "Green is safe, yellow exposed, red badly exposed", Side = "Left" })
+    toggle(D, "NavDraw", "Draw the route")
+    toggle(D, "NavLabels", "Labels", "VAULT, JUMP, CROUCH and so on where they happen")
+    toggle(D, "NavHud", "Summary text")
+    slider(D, "NavThickness", "Line thickness", 1, 5, 0, " px")
+    slider(D, "NavHeight", "Draw height", 0, 4, 1, " studs")
+
+    local M = Tab:AddSection({ Title = "Movement", Description = "What you can do on the way, like the game's own vault", Side = "Right" })
+    toggle(M, "NavVault", "Vault and climb up", "Over obstacles low and thin enough")
     toggle(M, "NavJump", "Jump up ledges")
     toggle(M, "NavDrop", "Drop down")
     toggle(M, "NavCrouch", "Crouch under things")
     toggle(M, "NavProne", "Go prone under things")
     toggle(M, "NavBreach", "Breach barricades", "Counts a breakable barricade as passable, slowly and loudly")
-    slider(M, "NavBaseSpeed", "Base speed", 4, 14, 1, " studs/s", "Your walking speed: running is 1.5x, crouching 0.5x, prone 0.3x")
-    slider(M, "NavVaultMax", "Vault up to", 2, 6, 1, " studs")
-    slider(M, "NavVaultMin", "Vault from", 0.6, 3, 1, " studs", "Lower than this is just a step")
-    slider(M, "NavVaultDepth", "Vault depth", 1, 6, 1, " studs", "How thick an obstacle can be")
-    slider(M, "NavStep", "Step height", 0.5, 2.5, 1, " studs", "Steps and curbs this low are walked over")
-    slider(M, "NavJumpMax", "Jump up to", 1.5, 6, 1, " studs")
-    slider(M, "NavDropMax", "Drop down up to", 3, 25, 0, " studs")
-    slider(M, "NavBodyW", "Body width", 1, 3, 1, " studs")
-    slider(M, "NavStandH", "Standing height", 3.5, 7, 1, " studs")
-    slider(M, "NavCrouchH", "Crouching height", 2, 5, 1, " studs")
-    slider(M, "NavProneH", "Prone height", 0.8, 3, 1, " studs")
-    slider(M, "NavVaultTime", "Vault time", 0.2, 2.5, 1, " s")
-    slider(M, "NavJumpTime", "Jump time", 0.1, 2, 1, " s")
-    slider(M, "NavBreachTime", "Breach time", 0.5, 8, 1, " s")
+    local Mg = M:AddGroup({ Title = "Body and timings", Collapsed = true })
+    slider(Mg, "NavBaseSpeed", "Base walk speed", 4, 14, 1, " studs/s")
+    slider(Mg, "NavVaultMax", "Vault up to", 2, 6, 1, " studs")
+    slider(Mg, "NavVaultMin", "Vault from", 0.6, 3, 1, " studs")
+    slider(Mg, "NavVaultDepth", "Vault depth", 1, 6, 1, " studs")
+    slider(Mg, "NavStep", "Step height", 0.5, 2.5, 1, " studs")
+    slider(Mg, "NavJumpMax", "Jump up to", 1.5, 6, 1, " studs")
+    slider(Mg, "NavDropMax", "Drop down up to", 3, 25, 0, " studs")
+    slider(Mg, "NavBodyW", "Body width", 1, 3, 1, " studs")
+    slider(Mg, "NavStandH", "Standing height", 3.5, 7, 1, " studs")
+    slider(Mg, "NavCrouchH", "Crouching height", 2, 5, 1, " studs")
+    slider(Mg, "NavProneH", "Prone height", 0.8, 3, 1, " studs")
+    slider(Mg, "NavVaultTime", "Vault time", 0.2, 2.5, 1, " s")
+    slider(Mg, "NavJumpTime", "Jump time", 0.1, 2, 1, " s")
+    slider(Mg, "NavBreachTime", "Breach time", 0.5, 8, 1, " s")
 
-    local Pc = Tab:AddLeftGroupbox("What enemies notice", "eye")
+    local Pc = Tab:AddSection({ Title = "What enemies notice", Side = "Right" })
     toggle(Pc, "NavUseLook", "Use which way they face", "Off: every enemy is assumed to be looking at you")
     toggle(Pc, "NavWallbang", "Count shots through soft walls", "A spot an enemy could only hit through a soft wall is still risky, but less")
-    slider(Pc, "NavSight", "Sight range", 30, 300, 0, " studs")
-    slider(Pc, "NavFov", "Field of view", 40, 180, 0, " deg")
-    slider(Pc, "NavBehind", "Noticed from behind", 0, 1, 2, "", "How much an enemy notices you directly behind them: 0 never, 1 as if facing you")
-    slider(Pc, "NavWallbangW", "Through-wall weight", 0, 1, 2, "")
-    slider(Pc, "NavHear", "Hearing range (running)", 10, 120, 0, " studs", "How far a running player's footsteps carry; walking, crouching and sneaking scale down from it")
-    slider(Pc, "NavMuffle", "Walls muffle sound", 0, 1, 2, "", "How much of the noise gets through when there is no line to the enemy")
+    local Pg = Pc:AddGroup({ Title = "Sight and hearing", Collapsed = true })
+    slider(Pg, "NavSight", "Sight range", 30, 300, 0, " studs")
+    slider(Pg, "NavFov", "Field of view", 40, 180, 0, " deg")
+    slider(Pg, "NavBehind", "Noticed from behind (0-1)", 0, 1, 2, "")
+    slider(Pg, "NavWallbangW", "Through-wall weight", 0, 1, 2, "")
+    slider(Pg, "NavHear", "Hearing range (running)", 10, 120, 0, " studs")
+    slider(Pg, "NavMuffle", "Walls muffle sound", 0, 1, 2, "")
 
-    local Wg = Tab:AddRightGroupbox("What matters", "sliders-horizontal")
-    slider(Wg, "NavTimeW", "Time", 0, 3, 1, "x", "Weight of seconds spent travelling")
-    slider(Wg, "NavSightW", "Being seen", 0, 20, 1, "x", "Seconds of detour you will take to avoid one second in an enemy's view")
-    slider(Wg, "NavNoiseW", "Being heard", 0, 20, 1, "x")
-    slider(Wg, "NavDwell", "Time spent at the goal", 0, 15, 1, " s", "How long you will stand there, which makes exposed spots at the goal cost more (planting takes 5 s)")
-    slider(Wg, "NavTeamCover", "Teammates nearby", 0, 1, 2, "", "How much a teammate close by lowers the risk")
-    slider(Wg, "NavHighGround", "High ground", 0, 3, 1, "x", "Bonus for a firing position above the target")
-    slider(Wg, "NavFirstStrike", "Being in their sights", 0, 3, 1, "x", "Penalty for a firing position the target is looking at (they shoot first): flanks score best")
-    slider(Wg, "NavEngageMin", "Closest firing position", 3, 40, 0, " studs")
-    slider(Wg, "NavEngageMax", "Furthest firing position", 8, 80, 0, " studs")
-    slider(Wg, "NavArrive", "Arrive within", 1.5, 10, 1, " studs", "For goals that are a place")
+    local Wg = Tab:AddSection({ Title = "What matters", Description = "Being seen / heard: seconds of detour worth one second in view / earshot", Side = "Left" })
+    local Wgg = Wg:AddGroup({ Title = "Weights", Collapsed = true })
+    slider(Wgg, "NavTimeW", "Time", 0, 3, 1, "x")
+    slider(Wgg, "NavSightW", "Being seen", 0, 20, 1, "x")
+    slider(Wgg, "NavNoiseW", "Being heard", 0, 20, 1, "x")
+    slider(Wgg, "NavDwell", "Time at the goal", 0, 15, 1, " s")
+    slider(Wgg, "NavTeamCover", "Teammates nearby", 0, 1, 2, "")
+    slider(Wgg, "NavHighGround", "High ground", 0, 3, 1, "x")
+    slider(Wgg, "NavFirstStrike", "Being in their sights", 0, 3, 1, "x")
+    slider(Wgg, "NavEngageMin", "Closest firing position", 3, 40, 0, " studs")
+    slider(Wgg, "NavEngageMax", "Furthest firing position", 8, 80, 0, " studs")
+    slider(Wgg, "NavArrive", "Arrive within", 1.5, 10, 1, " studs")
 
-    local Sr = Tab:AddLeftGroupbox("Search", "cpu")
-    slider(Sr, "NavCell", "Grid cell", 2, 5, 1, " studs", "Smaller finds tighter gaps but searches more")
-    slider(Sr, "NavRadius", "Search radius", 40, 300, 0, " studs")
-    slider(Sr, "NavDetour", "Detour allowed", 1.1, 4, 1, "x", "How much longer than a straight line a route may be")
-    slider(Sr, "NavMaxNodes", "Most spots looked at", 500, 15000, 0, "", "If a plan says it hit the limit, raise this or Search greed")
-    slider(Sr, "NavGreed", "Search greed", 1, 4, 1, "x", "1 finds the best route; higher looks at far fewer spots and may pick a slightly worse one")
-    slider(Sr, "NavBudget", "Time per frame", 1, 12, 0, " ms", "How much work the planner may do each frame; lower keeps the game smooth")
-    slider(Sr, "NavReplan", "Plan again every", 0.5, 10, 1, " s")
-    slider(Sr, "NavDeviate", "Plan again if off by", 2, 20, 0, " studs")
-    toggle(Sr, "NavSmooth", "Merge straight runs")
-
-    local D = Tab:AddRightGroupbox("Display", "paintbrush")
-    toggle(D, "NavDraw", "Draw the route", "Green is safe, yellow exposed, red badly exposed")
-    toggle(D, "NavLabels", "Labels", "VAULT, JUMP, CROUCH and so on where they happen")
-    toggle(D, "NavHud", "Summary text")
-    slider(D, "NavThickness", "Line thickness", 1, 5, 0, " px")
-    slider(D, "NavHeight", "Draw height", 0, 4, 1, " studs")
+    local Sr = Tab:AddSection({ Title = "Search", Description = "If a plan hits the limit, raise Most spots or Search greed. Lower Time per frame keeps the game smooth", Side = "Right" })
+    local Srg = Sr:AddGroup({ Title = "Planner", Collapsed = true })
+    slider(Srg, "NavCell", "Grid cell", 2, 5, 1, " studs")
+    slider(Srg, "NavRadius", "Search radius", 40, 300, 0, " studs")
+    slider(Srg, "NavDetour", "Detour allowed", 1.1, 4, 1, "x")
+    slider(Srg, "NavMaxNodes", "Most spots looked at", 500, 15000, 0, "")
+    slider(Srg, "NavGreed", "Search greed", 1, 4, 1, "x")
+    slider(Srg, "NavBudget", "Time per frame", 1, 12, 0, " ms")
+    slider(Srg, "NavReplan", "Plan again every", 0.5, 10, 1, " s")
+    slider(Srg, "NavDeviate", "Plan again if off by", 2, 20, 0, " studs")
+    toggle(Srg, "NavSmooth", "Merge straight runs")
 end
 
 do
-    local Tab = Window:AddTab("Misc", "settings", "World and script")
-    local W = Tab:AddLeftGroupbox("World", "sun")
+    local Tab = Window:AddTab("Misc", "settings-2")
+    local W = Tab:AddSection({ Title = "World", Side = "Left" })
     toggle(W, "Fullbright", "Fullbright", nil, World.fullbright)
     toggle(W, "NoFlash", "No flashbang", "Hides the white-out frame (the ringing still plays)")
-    toggle(W, "NoSmoke", "No smoke", "Hides smoke clouds as they appear")
+    toggle(W, "NoSmoke", "No smoke", "Hides smoke clouds, the ones already out too. Off brings them back", World.smoke)
     toggle(W, "FovChanger", "FOV changer", "Changes the game's own base FOV; scopes still zoom")
     slider(W, "FovValue", "FOV", 60, 120, 0, "")
-    local M = Tab:AddRightGroupbox("Script", "settings")
+    local M = Tab:AddSection({ Title = "Script", Description = "Gun data is only needed for silent aim and the gun options; ESP and aimbot don't use it", Side = "Right" })
     toggle(M, "AntiAfk", "Anti-AFK")
-    toggle(M, "GunData", "Use the gun data", "Needed for the gun mods, silent aim and the trigger's precise shot. Turn it off to stop everything this script runs inside the game: if your guns misbehave, try that first")
+    toggle(M, "GunData", "Use the gun data", "Needed for the gun mods, silent aim and the trigger's precise shot. Off stops everything this script runs inside the game: if guns misbehave, try that first")
     status(M, function()
         return Game.statusText()
     end)
-    M:AddButton({ Text = "Search for gun data again", Func = function()
-        Game.start(function()
-            notify("Found the game's gun data", 3)
-        end)
-        notify("Searching for the game's gun data...", 2)
-    end, Tooltip = "Needed only for silent aim and the gun options; ESP and aimbot don't use it" })
-    M:AddButton({ Text = "Copy gun data report", Func = function()
-        local text = Game.report()
-        if typeof(setclipboard) == "function" then
-            pcall(setclipboard, text)
-            notify("Copied the gun data report", 3)
-        else
-            print(text)
-            notify("No clipboard here: the report is in the console", 4)
-        end
-    end, Tooltip = "Copies what the search tried and found, to work out why gun data isn't found" })
-    M:AddButton({ Text = "Unload", Func = function()
+    M:AddButtonRow({
+        { Text = "Search again", Callback = function()
+            Game.start(function()
+                notify("Found the game's gun data", 3)
+            end)
+            notify("Searching for the game's gun data...", 2)
+        end },
+        { Text = "Copy report", Callback = function()
+            local text = Game.report()
+            if typeof(setclipboard) == "function" then
+                pcall(setclipboard, text)
+                notify("Copied the gun data report", 3)
+            else
+                print(text)
+                notify("No clipboard here: the report is in the console", 4)
+            end
+        end },
+    })
+    button(M, "Unload", function()
         if Genv.__OperationOneUnload then
             Genv.__OperationOneUnload()
         end
-    end })
+    end, true)
 end
+Window:AddSettingsTab({ Title = "Settings", Icon = "settings" })
 
 --// Unload \\--
 local function cleanup()
