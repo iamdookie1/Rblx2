@@ -137,7 +137,7 @@ local Settings = {
     PlayerEsp = false,
     LootEsp = false, AirdropEsp = false, PlantEsp = false, ItemEsp = false,
     ResourceEsp = false, EspResourceKinds = { "Coal", "Copper Ore", "Iron Ore", "Charged Ore" },
-    EspRange = 600, EspMax = 60, EspTextSize = 14,
+    EspRange = 600, EspMax = 60, EspTextSize = 11, EspShrink = true, EspMinSize = 6, EspCompact = false,
     Fullbright = false, NoFog = false, NoBlur = false, InstantPrompts = false,
     -- misc
     AntiAfk = true,
@@ -2884,6 +2884,16 @@ function Esp.readContents(m)
     end
     return "(" .. table.concat(bits, ", ") .. ")"
 end
+-- text size: your setting up close, shrinking with distance down to the smallest size you allow
+function Esp.sizeFor(d)
+    local base = Settings.EspTextSize
+    if not Settings.EspShrink then
+        return base
+    end
+    local k = math.clamp(1.15 - d / 400, 0, 1)
+    local size = math.max(base * k, math.min(Settings.EspMinSize, base))
+    return math.floor(size * 2 + 0.5) / 2
+end
 function Esp.frame()
     local c, r = cam(), root()
     if not HasDrawing or not c or not r then
@@ -2900,8 +2910,19 @@ function Esp.frame()
             items[#items + 1] = { pos = pos, text = text, color = color, d = d, tracer = tracer }
         end
     end
+    local compact = Settings.EspCompact
     local function tag(name, d, extra)
         local s = name
+        if compact then
+            -- short: first word only, and only short extras (health), no crate contents
+            s = tostring(name):match("^(%S+)") or name
+            if #s > 10 then
+                s = s:sub(1, 10)
+            end
+            if extra and #extra > 12 then
+                extra = nil
+            end
+        end
         if extra then
             s ..= " " .. extra
         end
@@ -2925,7 +2946,7 @@ function Esp.frame()
         local sorted = {}
         for i, v in ipairs(zombies) do
             sorted[i] = v.z
-            add(v.part.Position + Vector3.new(0, 2, 0), tag(v.z.name, v.d, Settings.EspHealth and ("[%d/%d]"):format(math.floor(v.z.hp), math.floor(v.z.max)) or nil), v.z.boss and Colors.boss or Colors.zombie, true)
+            add(v.part.Position + Vector3.new(0, 2, 0), tag(v.z.name, v.d, Settings.EspHealth and (compact and ("%d"):format(math.floor(v.z.hp)) or ("[%d/%d]"):format(math.floor(v.z.hp), math.floor(v.z.max))) or nil), v.z.boss and Colors.boss or Colors.zombie, true)
         end
         Esp.chams(sorted)
     else
@@ -2951,7 +2972,7 @@ function Esp.frame()
             if Index.lootReady(e) then
                 local d = (e.pos - my).Magnitude
                 local inside = Settings.LootContents and d <= 300 and Esp.contents(e.model) or nil
-                add(e.pos + Vector3.new(0, 2, 0), tag(e.label .. " loot", d, inside), Colors.loot[e.label] or Colors.loot.Common)
+                add(e.pos + Vector3.new(0, 2, 0), tag(compact and e.label or (e.label .. " loot"), d, inside), Colors.loot[e.label] or Colors.loot.Common)
             end
         end
     end
@@ -2996,7 +3017,7 @@ function Esp.frame()
                 ti += 1
                 t.Text = it.text
                 t.Color = it.color
-                t.Size = Settings.EspTextSize
+                t.Size = Esp.sizeFor(it.d)
                 t.Position = Vector2.new(sp.X, sp.Y)
                 t.Visible = true
             end
@@ -3454,7 +3475,10 @@ do
     local S = Tab:AddSection({ Title = "ESP settings", Side = "Left" })
     slider(S, "EspRange", "Range", 50, 3000, 0, " studs")
     slider(S, "EspMax", "Labels at most", 10, 150, 0, "")
-    slider(S, "EspTextSize", "Text size", 10, 24, 0, "")
+    slider(S, "EspTextSize", "Text size", 4, 24, 1, "")
+    toggle(S, "EspShrink", "Smaller when far", "Labels shrink with distance, down to the smallest size below")
+    slider(S, "EspMinSize", "Smallest size", 4, 16, 1, "")
+    toggle(S, "EspCompact", "Compact labels", "Short names and just the health number; drops crate contents")
     if not HasDrawing then
         S:AddLabel({ Text = "Your executor has no Drawing library: labels can't show (chams still work)", Color = "SubText" })
     end
