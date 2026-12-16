@@ -791,7 +791,10 @@ local function installHooks()
         local original = Orig.getRandom
         D.getRandom = function(origin, aim, dist, speed, defl)
             if alive() then
-                local ok, t = pcall(Silent.target)
+                local ok, t = true, Silent.shot
+                if not t then
+                    ok, t = pcall(Silent.target)
+                end
                 if ok and t then
                     local part = Targets.part(t, Settings.AimPart)
                     if part and typeof(origin) == "Vector3" then
@@ -805,6 +808,39 @@ local function installHooks()
             return original(origin, aim, dist, speed, defl)
         end
         Hooked.getRandom = D.getRandom
+    end
+    -- The gun first casts a ray from the middle of the screen and cancels the shot when it hits
+    -- nothing (sky) or lands over 500 studs out. With a silent aim target, the camera faces the
+    -- target for just that call, then goes straight back (same frame, nothing visible), so the shot
+    -- always goes and the spread function above sends it at the target.
+    local G = mod("Gun")
+    if G and type(G.onClick) == "function" and G.onClick ~= Hooked.gunClick then
+        if not Orig.gunClick then
+            Orig.gunClick = G.onClick
+        end
+        local original = Orig.gunClick
+        G.onClick = function(p1, p2)
+            if not alive() then
+                return original(p1, p2)
+            end
+            local ok, t = pcall(Silent.target)
+            local part = ok and t and Targets.part(t, Settings.AimPart)
+            local c = Workspace.CurrentCamera
+            if not part or not c then
+                return original(p1, p2)
+            end
+            local saved = c.CFrame
+            Silent.shot = t
+            c.CFrame = CFrame.lookAt(saved.Position, part.Position)
+            local res = table.pack(pcall(original, p1, p2))
+            c.CFrame = saved
+            Silent.shot = nil
+            if not res[1] then
+                error(res[2], 0)
+            end
+            return table.unpack(res, 2, res.n)
+        end
+        Hooked.gunClick = G.onClick
     end
     local Mel = mod("Melee")
     if Mel and type(Mel.onClick) == "function" and Mel.onClick ~= Hooked.meleeClick then
@@ -835,6 +871,10 @@ local function removeHooks()
     if Mel and Orig.meleeClick then
         Mel.onClick = Orig.meleeClick
     end
+    local G = ModCache.Gun and ModCache.Gun.value
+    if G and Orig.gunClick then
+        G.onClick = Orig.gunClick
+    end
 end
 onCleanup(removeHooks)
 
@@ -851,7 +891,7 @@ function Ammo.find()
         return nil
     end
     for _, fname in ipairs({ "onClick", "onEquip" }) do
-        local fn = G[fname]
+        local fn = (fname == "onClick" and Orig.gunClick) or G[fname]
         if type(fn) == "function" then
             local ok, ups = pcall(getups, fn)
             if ok and type(ups) == "table" then
@@ -1146,7 +1186,7 @@ local function triggerPrompt(prompt)
 end
 
 --// What's around: loot, ores, plants, items, airdrops \\--
-local Index = { loot = {}, resources = {}, plants = {}, at = 0 }
+local Index = { loot = {}, resources = {}, plants = {}, at = 0, byModel = {}, grid = {}, pending = {}, dirty = true, started = false }
 local KindCache = setmetatable({}, { __mode = "k" })
 local NameCfg = {}
 local function title(s)
@@ -1161,6 +1201,9 @@ local function spawnedKind(m)
         return k or nil
     end
     local res = nil
+    if not m:FindFirstChild("LootConfig") and not m:FindFirstChild("Config") then
+        return nil -- not loaded yet; looked at again later
+    end
     if m:FindFirstChild("LootConfig") then
         local label = m.Name:gsub("Loot$", "")
         res = { kind = "loot", label = label ~= "" and label or "Loot" }
@@ -1194,34 +1237,128 @@ local function modelPos(m)
     local ok, cf = pcall(m.GetPivot, m)
     return ok and cf.Position or nil
 end
-function Index.scan(force)
-    if not force and now() - Index.at < 2 then
+-- The map's crates, ores and plants are kept in a live index: one scan at the start (spread over
+-- frames), then only what spawns or goes away. Entries sit in a 64-stud grid so "what's in reach"
+-- looks at a few squares instead of the whole map.
+local CELL = 64
+local function cellOf(pos)
+    return math.floor(pos.X / CELL) * 65536 + math.floor(pos.Z / CELL)
+end
+function Index.add(m)
+    if Index.byModel[m] or not m:IsA("Model") then
         return
     end
-    Index.at = now()
-    local loot, res, plants = {}, {}, {}
+    local k = spawnedKind(m)
+    local pos = k and modelPos(m)
+    if not k or not pos then
+        if KindCache[m] == nil or (k and not pos) then
+            Index.pending[m] = true -- streamed in without its parts yet
+        end
+        return
+    end
+    Index.pending[m] = nil
+    local e = { model = m, kind = k.kind, label = k.label, pos = pos, handler = k.handler, display = k.display, cell = cellOf(pos) }
+    Index.byModel[m] = e
+    local g = Index.grid[e.cell]
+    if not g then
+        g = {}
+        Index.grid[e.cell] = g
+    end
+    g[m] = e
+    Index.dirty = true
+end
+function Index.remove(m)
+    Index.pending[m] = nil
+    local e = Index.byModel[m]
+    if not e then
+        return
+    end
+    Index.byModel[m] = nil
+    local g = Index.grid[e.cell]
+    if g then
+        g[m] = nil
+    end
+    Index.dirty = true
+end
+function Index.start()
+    if Index.started then
+        return
+    end
     local sp = Workspace:FindFirstChild("Spawned")
-    if sp then
-        for _, m in ipairs(sp:GetChildren()) do
-            if m:IsA("Model") then
-                local k = spawnedKind(m)
-                if k then
-                    local pos = modelPos(m)
-                    if pos then
-                        local entry = { model = m, label = k.label, pos = pos, handler = k.handler, display = k.display }
-                        if k.kind == "loot" then
-                            table.insert(loot, entry)
-                        elseif k.kind == "resource" then
-                            table.insert(res, entry)
-                        elseif k.kind == "plant" then
-                            table.insert(plants, entry)
-                        end
+    if not sp then
+        return
+    end
+    Index.started = true
+    bind(sp.ChildAdded, function(m)
+        task.delay(0.3, function()
+            if m.Parent == sp then
+                Index.add(m)
+            end
+        end)
+    end)
+    bind(sp.ChildRemoved, Index.remove)
+    task.spawn(function()
+        for i, m in ipairs(sp:GetChildren()) do
+            if not alive() then
+                return
+            end
+            Index.add(m)
+            if i % 300 == 0 then
+                task.wait()
+            end
+        end
+        -- things that streamed in without their config or parts: try again now and then
+        while alive() do
+            task.wait(2)
+            for m in pairs(Index.pending) do
+                if m.Parent == sp then
+                    Index.add(m)
+                else
+                    Index.pending[m] = nil
+                end
+            end
+        end
+    end)
+end
+function Index.scan(_force)
+    Index.start()
+    if not Index.dirty then
+        return
+    end
+    Index.dirty = false
+    local loot, res, plants = {}, {}, {}
+    for m, e in pairs(Index.byModel) do
+        if m.Parent then
+            if e.kind == "loot" then
+                table.insert(loot, e)
+            elseif e.kind == "resource" then
+                table.insert(res, e)
+            elseif e.kind == "plant" then
+                table.insert(plants, e)
+            end
+        end
+    end
+    Index.loot, Index.resources, Index.plants = loot, res, plants
+end
+-- entries of one kind within radius of pos
+function Index.near(kind, pos, radius)
+    Index.start()
+    local out = {}
+    local x0, x1 = math.floor((pos.X - radius) / CELL), math.floor((pos.X + radius) / CELL)
+    local z0, z1 = math.floor((pos.Z - radius) / CELL), math.floor((pos.Z + radius) / CELL)
+    for cx = x0, x1 do
+        for cz = z0, z1 do
+            local g = Index.grid[cx * 65536 + cz]
+            if g then
+                for m, e in pairs(g) do
+                    if e.kind == kind and m.Parent and (e.pos - pos).Magnitude <= radius then
+                        table.insert(out, e)
                     end
                 end
             end
         end
     end
-    Index.loot, Index.resources, Index.plants = loot, res, plants
+    return out
 end
 function Index.lootReady(e)
     local m = e.model
@@ -1240,7 +1377,11 @@ function Index.resourceHealth(e)
     if not m.Parent then
         return 0
     end
-    local conf = m:FindFirstChildWhichIsA("Configuration")
+    local conf = e.conf
+    if not conf or conf.Parent ~= m then
+        conf = m:FindFirstChildWhichIsA("Configuration")
+        e.conf = conf
+    end
     return conf and conf:GetAttribute("Health") or 0
 end
 function Index.plantReady(e)
@@ -1268,6 +1409,9 @@ function Index.airdrops()
     return out
 end
 function Index.items()
+    if Index.itemsCache and now() - Index.itemsAt < 0.3 then
+        return Index.itemsCache
+    end
     local out = {}
     local folder = Workspace:FindFirstChild("Items")
     if folder then
@@ -1278,9 +1422,13 @@ function Index.items()
             end
         end
     end
+    Index.itemsCache, Index.itemsAt = out, now()
     return out
 end
 function Index.revivePrompts()
+    if Index.reviveCache and now() - Index.reviveAt < 0.5 then
+        return Index.reviveCache
+    end
     local out = {}
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer and p.Character then
@@ -1294,6 +1442,7 @@ function Index.revivePrompts()
             end
         end
     end
+    Index.reviveCache, Index.reviveAt = out, now()
     return out
 end
 
@@ -2105,10 +2254,10 @@ local function heldExtractor(kind)
 end
 function Near.mine(my)
     local target, td
-    for _, e in ipairs(Index.resources) do
-        if table.find(Settings.ResourceKinds, e.label) and e.model.Parent then
+    for _, e in ipairs(Index.near("resource", my, Settings.MineReach)) do
+        if table.find(Settings.ResourceKinds, e.label) then
             local d = (e.pos - my).Magnitude
-            if d <= Settings.MineReach and (not td or d < td) and Index.resourceHealth(e) > 0 then
+            if (not td or d < td) and Index.resourceHealth(e) > 0 then
                 target, td = e, d
             end
         end
@@ -2194,7 +2343,7 @@ function Near.step()
         end
     end
     if Settings.NearLoot and not mine and now() >= Loot.fullUntil then
-        for _, e in ipairs(Index.loot) do
+        for _, e in ipairs(Index.near("loot", my, 30)) do
             if table.find(Settings.LootKinds, e.label) and not recently(e.model) and Index.lootReady(e) then
                 local prompt = findPrompt(e.model)
                 if prompt and inReach(prompt, my) then
@@ -2206,7 +2355,7 @@ function Near.step()
     end
     if Settings.NearPlants then
         local n = 0
-        for _, e in ipairs(Index.plants) do
+        for _, e in ipairs(Index.near("plant", my, 30)) do
             if table.find(Settings.PlantKinds, e.label) and not recently(e.model) and Index.plantReady(e) then
                 local prompt = findPrompt(e.model)
                 if prompt and inReach(prompt, my) then
@@ -2415,9 +2564,21 @@ RunService:BindToRenderStep("TheGameAim", Enum.RenderPriority.Camera.Value + 1, 
     if Farm.camTarget and Targets.alive(Farm.camTarget) then
         target, smooth = Farm.camTarget, 1
     elseif Settings.Aimbot and aliveChar() and aimActive() then
-        if Settings.Sticky and Aim.lock and Targets.alive(Aim.lock) and Targets.dist(Aim.lock) <= Settings.AimDistance then
+        local keep = Settings.Sticky and Aim.lock and Targets.alive(Aim.lock) and Targets.dist(Aim.lock) <= Settings.AimDistance
+        if keep and Settings.AimVisible then
+            -- behind a wall: let go after a moment (a short grace so it doesn't flicker at edges)
+            local lp = Targets.part(Aim.lock, Settings.AimPart)
+            if lp and Targets.visible(Aim.lock, lp.Position, c.CFrame.Position) then
+                Aim.hiddenAt = nil
+            else
+                Aim.hiddenAt = Aim.hiddenAt or now()
+                keep = now() - Aim.hiddenAt < 0.15
+            end
+        end
+        if keep then
             target = Aim.lock
         else
+            Aim.hiddenAt = nil
             target = Targets.best({ fov = Settings.AimFOV, maxDist = Settings.AimDistance, visible = Settings.AimVisible, part = Settings.AimPart })
         end
     end
@@ -2845,11 +3006,24 @@ function Esp.chams(list)
         h.OutlineColor = color
     end
 end
+-- Drawing writes go through the executor, so only write what changed
+local DrawCache = setmetatable({}, { __mode = "k" })
+local function setd(d, k, v)
+    local c = DrawCache[d]
+    if not c then
+        c = {}
+        DrawCache[d] = c
+    end
+    if c[k] ~= v then
+        c[k] = v
+        d[k] = v
+    end
+end
 local function hideFrom(pool, n)
     for i = n, #pool do
         local d = pool[i]
-        if d and d.Visible then
-            d.Visible = false
+        if d then
+            setd(d, "Visible", false)
         end
     end
 end
@@ -2893,6 +3067,69 @@ function Esp.sizeFor(d)
     local k = math.clamp(1.15 - d / 400, 0, 1)
     local size = math.max(base * k, math.min(Settings.EspMinSize, base))
     return math.floor(size * 2 + 0.5) / 2
+end
+Esp.worldList, Esp.worldAt = {}, 0
+local function asSet(list)
+    local set = {}
+    for _, v in ipairs(list or {}) do
+        set[v] = true
+    end
+    return set
+end
+function Esp.buildWorld(my, range, tag, compact)
+    local list = {}
+    local function put(pos, text, color, d, tracer)
+        list[#list + 1] = { pos = pos, text = text, color = color, d = d, tracer = tracer }
+    end
+    if Settings.LootEsp then
+        for _, e in ipairs(Index.near("loot", my, range)) do
+            if Index.lootReady(e) then
+                local d = (e.pos - my).Magnitude
+                local inside = Settings.LootContents and d <= 300 and Esp.contents(e.model) or nil
+                put(e.pos + Vector3.new(0, 2, 0), tag(compact and e.label or (e.label .. " loot"), d, inside), Colors.loot[e.label] or Colors.loot.Common, d)
+            end
+        end
+    end
+    if Settings.AirdropEsp then
+        for _, e in ipairs(Index.airdrops()) do
+            local d = (e.pos - my).Magnitude
+            if d <= range then
+                put(e.pos + Vector3.new(0, 3, 0), tag(e.label, d), Colors.airdrop, d, true)
+            end
+        end
+    end
+    if Settings.PlantEsp then
+        for _, e in ipairs(Index.near("plant", my, range)) do
+            if Index.plantReady(e) then
+                local d = (e.pos - my).Magnitude
+                put(e.pos + Vector3.new(0, 2, 0), tag(e.label, d), Colors.plant, d)
+            end
+        end
+    end
+    if Settings.ResourceEsp then
+        local kinds = asSet(Settings.EspResourceKinds)
+        for _, e in ipairs(Index.near("resource", my, range)) do
+            if kinds[e.label] and Index.resourceHealth(e) > 0 then
+                local d = (e.pos - my).Magnitude
+                put(e.pos + Vector3.new(0, 2, 0), tag(e.display or e.label, d), Colors.resource, d)
+            end
+        end
+    end
+    if Settings.ItemEsp then
+        for _, e in ipairs(Index.items()) do
+            local d = (e.pos - my).Magnitude
+            if d <= range then
+                put(e.pos + Vector3.new(0, 1.5, 0), tag(e.label, d), Colors.item, d)
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        return a.d < b.d
+    end)
+    for i = #list, Settings.EspMax + 1, -1 do
+        list[i] = nil
+    end
+    return list
 end
 function Esp.frame()
     local c, r = cam(), root()
@@ -2964,41 +3201,13 @@ function Esp.frame()
             end
         end
     end
-    if Settings.LootEsp or Settings.ResourceEsp or Settings.PlantEsp then
-        Index.scan(false)
+    -- crates, ores, plants, items, airdrops: rebuilt 4 times a second, already cut to the nearest few
+    if now() - Esp.worldAt >= 0.25 then
+        Esp.worldAt = now()
+        Esp.worldList = Esp.buildWorld(my, range, tag, compact)
     end
-    if Settings.LootEsp then
-        for _, e in ipairs(Index.loot) do
-            if Index.lootReady(e) then
-                local d = (e.pos - my).Magnitude
-                local inside = Settings.LootContents and d <= 300 and Esp.contents(e.model) or nil
-                add(e.pos + Vector3.new(0, 2, 0), tag(compact and e.label or (e.label .. " loot"), d, inside), Colors.loot[e.label] or Colors.loot.Common)
-            end
-        end
-    end
-    if Settings.AirdropEsp then
-        for _, e in ipairs(Index.airdrops()) do
-            add(e.pos + Vector3.new(0, 3, 0), tag(e.label, (e.pos - my).Magnitude), Colors.airdrop, true)
-        end
-    end
-    if Settings.PlantEsp then
-        for _, e in ipairs(Index.plants) do
-            if Index.plantReady(e) then
-                add(e.pos + Vector3.new(0, 2, 0), tag(e.label, (e.pos - my).Magnitude), Colors.plant)
-            end
-        end
-    end
-    if Settings.ResourceEsp then
-        for _, e in ipairs(Index.resources) do
-            if table.find(Settings.EspResourceKinds, e.label) and Index.resourceHealth(e) > 0 then
-                add(e.pos + Vector3.new(0, 2, 0), tag(e.display or e.label, (e.pos - my).Magnitude), Colors.resource)
-            end
-        end
-    end
-    if Settings.ItemEsp then
-        for _, e in ipairs(Index.items()) do
-            add(e.pos + Vector3.new(0, 1.5, 0), tag(e.label, (e.pos - my).Magnitude), Colors.item)
-        end
+    for _, w in ipairs(Esp.worldList) do
+        items[#items + 1] = w
     end
     table.sort(items, function(a, b)
         return a.d < b.d
@@ -3015,20 +3224,20 @@ function Esp.frame()
             local t = espText(ti)
             if t then
                 ti += 1
-                t.Text = it.text
-                t.Color = it.color
-                t.Size = Esp.sizeFor(it.d)
+                setd(t, "Text", it.text)
+                setd(t, "Color", it.color)
+                setd(t, "Size", Esp.sizeFor(it.d))
                 t.Position = Vector2.new(sp.X, sp.Y)
-                t.Visible = true
+                setd(t, "Visible", true)
             end
             if it.tracer and Settings.Tracers then
                 local l = espLine(li)
                 if l then
                     li += 1
-                    l.From = bottom
+                    setd(l, "From", bottom)
                     l.To = Vector2.new(sp.X, sp.Y)
-                    l.Color = it.color
-                    l.Visible = true
+                    setd(l, "Color", it.color)
+                    setd(l, "Visible", true)
                 end
             end
         end
