@@ -1,7 +1,36 @@
+--// RoChess! (1 Elo Chess) ------------------------------------------------------------------------
+-- Both RoChess games: game 10768845402 and game 10773907070 (place 130878180532794, built against
+-- version 571 of its client). Built on Vanta (Ui3 repo). Works with touch and mouse.
+--
+-- How the game works (as the client shows it, from the dumps):
+--   App       ReplicatedStorage.ChessClient.App is the whole client. app.session is the game on the
+--             board (kind "bot", "online", "puzzle", "rush", "analysis", "idle", ...), app.board is the
+--             BoardView. A move you make with your finger goes board:commit(from, to, promo) ->
+--             board.onMove -> app.onBoardMove -> app.commitMove, which sends it to the server for
+--             online games (squares are 1..64 from a8, promo 5/4/3/2 = q/r/b/n).
+--   Session   ucis (moves so far), startFen, myColor (1 white / -1 black), viewPly, over, result,
+--             isMyTurn(), variant / vdef for variant games, pz for puzzles (sol, step, busy, done).
+--   Bots      app.startBotGame(id, "white"/"black"/nil). Bots from 1100 up think on the server
+--             (VortexBot -> VortexThink); the Analysis page asks the server's engine through
+--             VortexBot.analyse (VortexAnalyse).
+--   Online    app.startSearch(timeControl) queues, app.newGame() queues the same again.
+--   Requests  app.request({ type = ... }) -> Remotes.Request: claimTask, redeemCode, openCrate, ...
+--
+-- What the newer client reports about your online games (sent with every move, from ply 10, on
+-- your turn): how often the game's own Bot searched your live position, how often an arrow was
+-- drawn from one of your pieces through board:setArrow, how many times app.debug was called, how
+-- many moves went through app.onBoardMove without a board press, and how many inputs you made
+-- since your last move. So in online games this script only thinks with its own engine, draws its
+-- arrow with BoardView's own method (not the board's reporting copy), plays through board:commit
+-- like a finger does, counts a couple of inputs per move and never calls app.debug.
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
+local SCRIPT_URL = "https://raw.githubusercontent.com/iamdookie1/Rblx2/main/Games/RoChess.lua"
 
 local Brain = (function()
     local band, bxor = bit32.band, bit32.bxor
@@ -1217,406 +1246,1091 @@ local Brain = (function()
     }
 end)()
 
-local Genv = (typeof(getgenv) == "function" and getgenv()) or _G
-if type(Genv.__RoChessStop) == "function" then pcall(Genv.__RoChessStop) end
+--// Variant games (Chess960, three-check, atomic, giveaway, horde, ...): a small search that runs on
+-- the game's own variant rules (ReplicatedStorage.Chess.Variants), so every variant plays legally.
+local VBrain = {}
+do
+    local VAL = { 100, 315, 330, 500, 920, 0 }
+    -- a little positional sense: knights and bishops toward the middle, pawns forward
+    local CENTER, CW = {}, { 3, 6, 5, 1, 2, 0 }
+    for i = 1, 64 do
+        local f, r = (i - 1) % 8, (i - 1) // 8
+        CENTER[i] = 3.5 - math.max(math.abs(f - 3.5), math.abs(r - 3.5))
+    end
+    function VBrain.analyse(V, E, variant, startFen, ucis, seconds, maxDepth)
+        local okE, e = pcall(V.newEngine, variant, startFen or V.STANDARD_FEN)
+        if not okE or type(e) ~= "table" then
+            return nil
+        end
+        for _, u in ipairs(ucis) do
+            local m = e:moveFromUci(u)
+            if not m then
+                return nil
+            end
+            e:makeMove(m)
+        end
+        local anti = type(e.def) == "table" and e.def.royal == "none"
+        local deadline = os.clock() + (seconds or 1)
+        local slice = os.clock()
+        local stopped = false
+        local nodes = 0
+        local MATE = 90000
+        local function evalSide()
+            local b = e:boardArray()
+            local sc = 0
+            for i = 1, 64 do
+                local p = b[i]
+                if p ~= 0 then
+                    local a = math.abs(p)
+                    local v = (VAL[a] or 0) + CENTER[i] * (CW[a] or 0)
+                    if a == 1 then
+                        -- squares go from a8 (1) to h1 (64): row 0 is the 8th rank
+                        local row = (i - 1) // 8
+                        v += (p > 0 and (6 - row) or (row - 1)) * 4
+                    end
+                    if p > 0 then
+                        sc += v
+                    else
+                        sc -= v
+                    end
+                end
+            end
+            if anti then
+                sc = -sc
+            end
+            return sc * e.side
+        end
+        local function terminal()
+            local ok, st, winner = pcall(e.status, e)
+            if not ok or st == nil or st == "ongoing" then
+                return nil
+            end
+            if winner == nil or winner == 0 then
+                return 0
+            end
+            return winner == e.side and MATE or -MATE
+        end
+        local function ordered()
+            local list = e:legalMoves()
+            local caps, quiet = {}, {}
+            for _, m in ipairs(list) do
+                local okC, cap = pcall(V.isCapture, e, m)
+                if okC and cap then
+                    caps[#caps + 1] = m
+                else
+                    quiet[#quiet + 1] = m
+                end
+            end
+            for _, m in ipairs(quiet) do
+                caps[#caps + 1] = m
+            end
+            return caps
+        end
+        local function search(depth, alpha, beta, ply)
+            nodes += 1
+            if os.clock() - slice > 0.008 then
+                if os.clock() > deadline then
+                    stopped = true
+                    return 0
+                end
+                task.wait()
+                slice = os.clock()
+            end
+            local t = terminal()
+            if t then
+                if t > 0 then
+                    return t - ply
+                elseif t < 0 then
+                    return t + ply
+                end
+                return 0
+            end
+            if depth <= 0 then
+                return evalSide()
+            end
+            local best = -math.huge
+            for _, m in ipairs(ordered()) do
+                local before = e.side
+                e:makeMove(m)
+                local sc
+                if e.side == before then
+                    -- double-move variants: still my turn
+                    sc = search(depth - 1, alpha, beta, ply + 1)
+                else
+                    sc = -search(depth - 1, -beta, -alpha, ply + 1)
+                end
+                e:undoMove()
+                if stopped then
+                    return 0
+                end
+                if sc > best then
+                    best = sc
+                end
+                if sc > alpha then
+                    alpha = sc
+                end
+                if alpha >= beta then
+                    break
+                end
+            end
+            return best
+        end
+        local roots = {}
+        for _, m in ipairs(ordered()) do
+            if E.moveFlag(m) ~= V.F_DROP then
+                roots[#roots + 1] = m
+            end
+        end
+        if #roots == 0 then
+            return nil
+        end
+        local bestMove, bestScore, done = roots[1], 0, 0
+        for depth = 1, maxDepth or 4 do
+            local alpha, dBest, dScore = -math.huge, nil, nil
+            for _, m in ipairs(roots) do
+                local before = e.side
+                e:makeMove(m)
+                local sc
+                if e.side == before then
+                    sc = search(depth - 1, alpha, math.huge, 1)
+                else
+                    sc = -search(depth - 1, -math.huge, -alpha, 1)
+                end
+                e:undoMove()
+                if stopped then
+                    break
+                end
+                if not dScore or sc > dScore then
+                    dBest, dScore = m, sc
+                end
+                if sc > alpha then
+                    alpha = sc
+                end
+            end
+            if stopped then
+                break
+            end
+            bestMove, bestScore, done = dBest, dScore, depth
+            -- try the best move first next time
+            for i, m in ipairs(roots) do
+                if m == dBest then
+                    table.remove(roots, i)
+                    table.insert(roots, 1, m)
+                    break
+                end
+            end
+            if math.abs(dScore) > MATE - 200 or os.clock() > deadline then
+                break
+            end
+        end
+        local res = { best = e:moveToUci(bestMove), depth = done, nodes = nodes }
+        local white = bestScore * e.side
+        if math.abs(bestScore) > MATE - 200 then
+            local plies = MATE - math.abs(bestScore)
+            res.mate = ((plies + 1) // 2) * (white > 0 and 1 or -1)
+        end
+        res.score = math.clamp(white, -MATE, MATE)
+        return res
+    end
+end
 
+--// Script state \\--
+local Genv = (typeof(getgenv) == "function" and getgenv()) or _G
+for _, old in ipairs({ "__RoChessUnload", "__RoChessStop" }) do
+    if type(Genv[old]) == "function" then
+        pcall(Genv[old])
+    end
+end
+Genv.__RoChessRun = (Genv.__RoChessRun or 0) + 1
+local RUN = Genv.__RoChessRun
 local Unloaded = false
+local function alive()
+    return not Unloaded and Genv.__RoChessRun == RUN
+end
+
+local IsTouch = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
 
 local S = {
-    BotFarm = false,
-    Bot = "pebble",
-    Color = "random",
-    Engine = "Custom",
+    -- bots
+    BotFarm = false, Bot = "jasper", BotColor = "Random", BotEngine = "Built-in", BotThink = 0.8,
+    BotDelay = 0.3, Requeue = true, BotRequeueDelay = 2,
+    -- online
+    OnlinePlay = false, OnlineThink = 1.5, DelayMin = 0.8, DelayMax = 3, Accuracy = 92, ClockAware = true,
+    OnlineQueue = false, OnlineTc = "3+2", QueueDelay = 3, SkipVariants = false,
+    -- puzzles
+    SolvePuzzles = false, NextPuzzle = true, PuzzleThink = 0.6, PuzzleDelay = 0.4,
+    SolveRush = false, AutoRush = false, RushDelay = 0.1, RushRestart = 4,
+    -- assist
+    Arrow = false, ArrowThink = 0.6, ArrowTheirs = false, ArrowEngine = "Same as bots",
+    -- engine
     MaxDepth = 64,
-    ThinkTime = 0.5,
-    MoveDelay = 0,
-    Requeue = true,
-    SolvePuzzles = false,
-    NextPuzzle = true,
-    SolveRush = false,
-    PuzzleThink = 0.5,
-    Arrow = false,
-    ArrowThink = 0.5,
-    ClaimTasks = false,
-    AutoCrate = false,
-    Crate = "pieces",
-    AntiAfk = true,
-    OnlinePlay = false,
-    OnlineThink = 2,
-    OnlineDelayMin = 0.4,
-    OnlineDelayMax = 1.5,
-    OnlineQueue = false,
+    -- rewards
+    ClaimTasks = false, AutoCrate = false, Crate = "pieces", AntiAfk = true,
+    -- script
+    Resume = true,
 }
+local SETTINGS_FILE = "RoChessDookie.json"
+do
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfile(SETTINGS_FILE))
+    end)
+    if ok and type(data) == "table" then
+        for k, v in pairs(data) do
+            if S[k] ~= nil and type(S[k]) == type(v) then
+                S[k] = v
+            end
+        end
+    end
+end
+local saveQueued = false
+local function saveSettings()
+    if saveQueued then
+        return
+    end
+    saveQueued = true
+    task.delay(1, function()
+        saveQueued = false
+        pcall(function()
+            writefile(SETTINGS_FILE, HttpService:JSONEncode(S))
+        end)
+    end)
+end
 
-local Stats = { Games = 0, Wins = 0, Draws = 0, Losses = 0, Puzzles = 0, Status = "idle", Eval = "-" }
-local Library
+local Stats = { Games = 0, Wins = 0, Draws = 0, Losses = 0, Puzzles = 0, Missed = 0, Status = "Idle", Eval = "-" }
 
-local ChessFolder = ReplicatedStorage:WaitForChild("Chess", 30)
+local Connections, Cleanups = {}, {}
+local function bind(signal, fn)
+    local c = signal:Connect(fn)
+    table.insert(Connections, c)
+    return c
+end
+local function onCleanup(fn)
+    table.insert(Cleanups, fn)
+end
 
+--// The game's modules \\--
+local Chess = ReplicatedStorage:WaitForChild("Chess", 30)
+local ClientFolder = ReplicatedStorage:WaitForChild("ChessClient", 30)
 local function safeRequire(inst)
-    if not inst then return nil end
+    if not inst then
+        return nil
+    end
     local ok, result = pcall(require, inst)
     return ok and result or nil
 end
-
-local Engine = safeRequire(ChessFolder and ChessFolder:FindFirstChild("Engine"))
-local Bot = safeRequire(ChessFolder and ChessFolder:FindFirstChild("Bot"))
-local Config = safeRequire(ChessFolder and ChessFolder:FindFirstChild("Config"))
-local Levels = safeRequire(ChessFolder and ChessFolder:FindFirstChild("Levels"))
+local function child(parent, name)
+    return parent and parent:FindFirstChild(name)
+end
+local Mods = {
+    Engine = safeRequire(child(Chess, "Engine")),
+    Config = safeRequire(child(Chess, "Config")),
+    Levels = safeRequire(child(Chess, "Levels")),
+    Variants = safeRequire(child(Chess, "Variants")),
+    Cosmetics = safeRequire(child(Chess, "Cosmetics")),
+}
+-- the game's own engines: only for bot games, puzzles and analysis (never while an online game is on)
+local function gameBot()
+    Mods.Bot = Mods.Bot or safeRequire(child(Chess, "Bot"))
+    return Mods.Bot
+end
+local function vortexBot()
+    Mods.Vortex = Mods.Vortex or safeRequire(child(Chess, "VortexBot"))
+    return Mods.Vortex
+end
 
 local App
 local NextScan = 0
 local function isApp(t)
     return type(t) == "table" and type(rawget(t, "onBoardMove")) == "function"
         and type(rawget(t, "startBotGame")) == "function"
-        and type(rawget(t, "endLocalGame")) == "function"
 end
-
 local function findApp()
-    if isApp(App) then return App end
+    if isApp(App) then
+        return App
+    end
+    local t = safeRequire(child(ClientFolder, "App"))
+    if isApp(t) then
+        App = t
+        return App
+    end
     if typeof(getgc) == "function" and os.clock() >= NextScan then
         NextScan = os.clock() + 5
         local ok, list = pcall(getgc, true)
         if ok and type(list) == "table" then
             for _, v in ipairs(list) do
-                if isApp(v) then App = v return App end
+                if isApp(v) then
+                    App = v
+                    return App
+                end
             end
         end
     end
-    local client = ReplicatedStorage:FindFirstChild("ChessClient")
-    local t = safeRequire(client and client:FindFirstChild("App"))
-    if isApp(t) then App = t end
-    return App
+    return nil
 end
-
 local function session()
-    local app = findApp()
-    return app and app.session or nil
+    local a = findApp()
+    return a and a.session or nil
+end
+-- an online game that isn't over (the client reports on these)
+local function onlineLive()
+    local s = session()
+    return s ~= nil and s.kind == "online" and not s.over
+end
+local function ready(s)
+    return s ~= nil and not s.over and type(s.ucis) == "table"
+        and type(s.isMyTurn) == "function" and s:isMyTurn()
 end
 
-local function onlineLive(s)
-    return s ~= nil and s.kind == "online" and not s.over
+--// Moves the way a finger makes them \\--
+local Guard = { fn = nil, nextLook = 0 }
+-- The client counts your inputs between moves (an InputBegan handler in App with one number in it).
+-- A move with none at all is easy to spot, so each script move counts a tap or two first.
+function Guard.find()
+    if Guard.fn then
+        return Guard.fn
+    end
+    if os.clock() < Guard.nextLook or typeof(getconnections) ~= "function" then
+        return nil
+    end
+    Guard.nextLook = os.clock() + 10
+    local ok, list = pcall(getconnections, UserInputService.InputBegan)
+    if not ok or type(list) ~= "table" then
+        return nil
+    end
+    for _, c in ipairs(list) do
+        local okF, f = pcall(function()
+            return c.Function
+        end)
+        if okF and type(f) == "function" then
+            local okS, src = pcall(debug.info, f, "s")
+            local okA, nparams = pcall(debug.info, f, "a")
+            if okS and type(src) == "string" and src:find("ChessClient%.App$") and okA and nparams == 0 then
+                local okU, ups = pcall(debug.getupvalues, f)
+                local count, num = 0, nil
+                if okU and type(ups) == "table" then
+                    for _, v in pairs(ups) do
+                        count += 1
+                        num = v
+                    end
+                end
+                if count == 1 and type(num) == "number" then
+                    Guard.fn = f
+                    return f
+                end
+            end
+        end
+    end
+    return nil
+end
+function Guard.touch()
+    local f = Guard.find()
+    if not f then
+        return false
+    end
+    for _ = 1, math.random(2, 4) do
+        pcall(f)
+    end
+    return true
 end
 
 local PROMO = { q = 5, r = 4, b = 3, n = 2 }
-
-local function engineYield()
-    task.wait()
-end
-
-local function yielderFor()
-    return engineYield
-end
-
-local function bestFor(s, seconds)
-    if not s or not s.ucis then return nil end
-    if S.Engine == "Custom" then
-        local res = Brain.analyse(s.startFen, table.clone(s.ucis), seconds, S.MaxDepth, yielderFor(seconds))
-        if type(res) == "table" and res.best then return res.best, res end
+local function squares(uci)
+    local E = Mods.Engine
+    if not E or type(uci) ~= "string" or #uci < 4 then
+        return nil
     end
-    if not (Bot and Bot.analyse) then return nil end
-    local ok, res = pcall(Bot.analyse, s.startFen, table.clone(s.ucis), seconds, 30)
-    if ok and type(res) == "table" then return res.best, res end
-    return nil
+    local okF, from = pcall(E.algToIndex64, uci:sub(1, 2))
+    local okT, to = pcall(E.algToIndex64, uci:sub(3, 4))
+    if not okF or not okT or not from or not to then
+        return nil
+    end
+    return from, to, PROMO[uci:sub(5, 5)] or 0
+end
+local function playUci(s, uci)
+    local a = findApp()
+    if not a or a.session ~= s or s.over then
+        return false
+    end
+    local from, to, promo = squares(uci)
+    if not from then
+        return false
+    end
+    local before = #s.ucis
+    if s.viewPly ~= #s.ucis and type(a.navigate) == "function" then
+        -- looking back through the moves: the board only takes a move on the live position
+        pcall(a.navigate, #s.ucis)
+    end
+    if s.kind == "online" then
+        Guard.touch()
+    end
+    local board = a.board
+    if board and type(board.commit) == "function" then
+        -- the same call a finger ends in: the client sees a board press
+        pcall(board.commit, board, from, to, promo, false)
+    else
+        pcall(a.onBoardMove, from, to, promo ~= 0 and promo or nil)
+    end
+    return #s.ucis > before or a.session ~= s or s.over
 end
 
-local function playUci(uci)
-    local app = findApp()
-    if not app or not Engine or type(uci) ~= "string" or #uci < 4 then return false end
-    local from = Engine.algToIndex64(uci:sub(1, 2))
-    local to = Engine.algToIndex64(uci:sub(3, 4))
-    if not from or not to then return false end
-    local promo = PROMO[uci:sub(5, 5)]
-    local ok, result = pcall(app.onBoardMove, from, to, promo)
-    return ok and result ~= false
+--// Arrows: BoardView's own method (the board's copy reports arrows from your pieces online) \\--
+local function rawSetArrow(board, name, from, to, color, alpha)
+    local f
+    local mt = getmetatable(board)
+    if type(mt) == "table" then
+        local cls = type(mt.__index) == "table" and mt.__index or mt
+        f = rawget(cls, "setArrow")
+    end
+    if type(f) ~= "function" then
+        if rawget(board, "setArrow") and onlineLive() then
+            return false
+        end
+        f = board.setArrow
+    end
+    if type(f) ~= "function" then
+        return false
+    end
+    return (pcall(f, board, name, from, to, color, alpha))
 end
-
-local function myMoveReady(s)
-    return s and not s.over and s.viewPly == #s.ucis and type(s.isMyTurn) == "function" and s:isMyTurn()
+local Arrows = {}
+local function showArrow(name, uci, color, alpha)
+    local a = findApp()
+    local board = a and a.board
+    if not board then
+        return
+    end
+    if not uci then
+        if Arrows[name] then
+            rawSetArrow(board, name, nil)
+            Arrows[name] = nil
+        end
+        return
+    end
+    local from, to = squares(uci)
+    if from and rawSetArrow(board, name, from, to, color, alpha) then
+        Arrows[name] = uci
+    end
 end
+local function arrowGone(name)
+    local a = findApp()
+    local board = a and a.board
+    return Arrows[name] ~= nil and type(board) == "table" and type(board.arrows) == "table" and board.arrows[name] == nil
+end
+local function clearArrows()
+    for name in pairs(Arrows) do
+        showArrow(name, nil)
+    end
+end
+onCleanup(clearArrows)
 
-local function describeScore(res)
-    if type(res) ~= "table" then return "-" end
-    if res.mate then return ("%smate in %d"):format(res.mate < 0 and "-" or "", math.abs(res.mate)) end
-    if type(res.score) == "number" then return ("%+.2f"):format(res.score / 100) end
+--// Thinking \\--
+local function fenSide(fen)
+    local side = type(fen) == "string" and fen:match("^%S+%s+([wb])") or "w"
+    return side == "b" and -1 or 1
+end
+local function searchArgs(s, ply)
+    if ply == nil and type(s.searchArgs) == "function" then
+        local ok, fen, ucis = pcall(s.searchArgs, s)
+        if ok and type(ucis) == "table" then
+            return fen, ucis
+        end
+    end
+    return s.startFen, table.move(s.ucis, 1, ply or #s.ucis, 1, {})
+end
+local function describe(res)
+    if type(res) ~= "table" then
+        return "-"
+    end
+    if res.mate then
+        return ("%sM%d"):format(res.mate > 0 and "+" or "-", math.abs(res.mate))
+    end
+    if type(res.score) == "number" then
+        return ("%+.2f"):format(res.score / 100)
+    end
     return "-"
 end
-
-local Counted = setmetatable({}, { __mode = "k" })
-
-local function countResult(s)
-    if Counted[s] or not s.over or not s.result then return end
-    Counted[s] = true
-    Stats.Games += 1
-    if s.result == "1/2-1/2" then
-        Stats.Draws += 1
-    elseif (s.result == "1-0") == (s.myColor == 1) then
-        Stats.Wins += 1
-    else
-        Stats.Losses += 1
+local function sanOf(s, ucis, uci)
+    if s.variant then
+        return uci
     end
+    local E = Mods.Engine
+    local ok, san = pcall(function()
+        local e = E.new(s.startFen)
+        for _, u in ipairs(ucis) do
+            e:makeMove(e:moveFromUci(u))
+        end
+        return e:moveToSan(e:moveFromUci(uci))
+    end)
+    return ok and type(san) == "string" and san or uci
 end
 
+local Think = { cache = {}, order = {}, busy = {} }
+local function yielder()
+    task.wait()
+end
+-- engine: "Built-in", "Vortex (server)" or "Game bot". Online games always use the built-in one.
+local function analyse(s, seconds, opts)
+    opts = opts or {}
+    local fen, ucis = searchArgs(s, opts.ply)
+    local engine = opts.engine or "Built-in"
+    if s.kind == "online" or onlineLive() then
+        engine = "Built-in"
+    end
+    if s.variant then
+        engine = "Variant"
+    end
+    local key = ("%s|%d|%s|%s|%s|%s"):format(tostring(s), #ucis, tostring(fen), engine, tostring(opts.maxDepth), tostring(seconds))
+    while Think.busy[key] and alive() do
+        task.wait(0.05)
+    end
+    if Think.cache[key] then
+        return Think.cache[key]
+    end
+    Think.busy[key] = true
+    local res
+    local ok, err = pcall(function()
+        if engine == "Variant" then
+            if s.fog or (s.vdef and s.vdef.duck) or not Mods.Variants or not Mods.Engine then
+                return
+            end
+            res = VBrain.analyse(Mods.Variants, Mods.Engine, s.variant, fen, ucis, seconds, opts.maxDepth or 4)
+            if res then
+                res.src = "variant"
+            end
+            return
+        end
+        if engine == "Vortex (server)" then
+            local V = vortexBot()
+            if V and V.analyse then
+                local okV, r = pcall(V.analyse, fen, table.clone(ucis), seconds, 22)
+                if okV and type(r) == "table" and r.best then
+                    res = { best = r.best, score = r.score, mate = r.mate, depth = r.depth, src = "vortex" }
+                    return
+                end
+            end
+        elseif engine == "Game bot" then
+            local B = gameBot()
+            if B and B.analyse then
+                local okB, r = pcall(B.analyse, fen, table.clone(ucis), seconds, 30)
+                if okB and type(r) == "table" and r.best then
+                    res = { best = r.best, score = r.score, mate = r.mate, depth = r.depth, src = "game" }
+                    return
+                end
+            end
+        end
+        local r = Brain.analyse(fen, table.clone(ucis), seconds, opts.maxDepth or S.MaxDepth, yielder)
+        if type(r) == "table" and r.best then
+            -- the built-in engine scores for the side to move; show it from White's side like the game
+            local stm = fenSide(fen) * ((#ucis % 2 == 0) and 1 or -1)
+            res = { best = r.best, score = (r.score or 0) * stm, mate = r.mate and r.mate * stm, depth = r.depth, src = "built-in" }
+        end
+    end)
+    Think.busy[key] = nil
+    if not ok then
+        warn("[RoChess] think: " .. tostring(err))
+    end
+    if res then
+        Think.cache[key] = res
+        table.insert(Think.order, key)
+        if #Think.order > 24 then
+            Think.cache[table.remove(Think.order, 1)] = nil
+        end
+    end
+    return res
+end
+
+local function countResult(s)
+    if s.__dookieCounted or not s.over or not s.result or s.result == "*" then
+        return
+    end
+    s.__dookieCounted = true
+    Stats.Games += 1
+    local outcome
+    if s.result == "1/2-1/2" then
+        Stats.Draws += 1
+        outcome = "Draw"
+    elseif (s.result == "1-0") == (s.myColor == 1) then
+        Stats.Wins += 1
+        outcome = "Win"
+    else
+        Stats.Losses += 1
+        outcome = "Loss"
+    end
+    return outcome
+end
+
+--// Bot farm \\--
+local BOT_IDS, BOT_LABELS, BOT_BY_LABEL = {}, {}, {}
+for _, b in ipairs(Mods.Config and Mods.Config.BOTS or {}) do
+    local label = ("%s (%d)"):format(b.name or b.id, b.rating or 0)
+    table.insert(BOT_IDS, b.id)
+    table.insert(BOT_LABELS, label)
+    BOT_BY_LABEL[label] = b.id
+end
+local function botLabel(id)
+    for i, b in ipairs(BOT_IDS) do
+        if b == id then
+            return BOT_LABELS[i]
+        end
+    end
+    return BOT_LABELS[1]
+end
 local function startBotGame()
-    local app = findApp()
-    if not app then return end
-    local s = app.session
-    if onlineLive(s) or app.searching then return end
-    local color = S.Color ~= "random" and S.Color or nil
-    pcall(app.startBotGame, S.Bot, color)
+    local a = findApp()
+    if not a or onlineLive() or a.joining then
+        return
+    end
+    local color = S.BotColor == "White" and "white" or S.BotColor == "Black" and "black" or nil
+    pcall(a.startBotGame, S.Bot, color)
 end
 
 task.spawn(function()
-    local lastEnd
-    while not Unloaded do
+    local overAt
+    while alive() do
         if S.BotFarm then
-            local s = session()
-            if s and s.kind == "bot" then
+            local a = findApp()
+            local s = a and a.session
+            if not a then
+                Stats.Status = "Waiting for the game to load"
+            elseif onlineLive() then
+                Stats.Status = "Online game on: bot farm waits"
+            elseif s and s.kind == "bot" then
                 if s.over then
                     countResult(s)
-                    lastEnd = lastEnd or os.clock()
-                    if S.Requeue and os.clock() - lastEnd > 2 then
-                        lastEnd = nil
-                        Stats.Status = "starting next game"
+                    overAt = overAt or os.clock()
+                    if S.Requeue and os.clock() - overAt >= S.BotRequeueDelay then
+                        overAt = nil
+                        Stats.Status = "Starting the next game"
                         startBotGame()
+                        task.wait(1)
                     end
-                elseif myMoveReady(s) then
-                    Stats.Status = "thinking"
-                    local best = bestFor(s, S.ThinkTime)
-                    if best and session() == s and myMoveReady(s) then
-                        if S.MoveDelay > 0 then task.wait(S.MoveDelay) end
-                        if session() == s and myMoveReady(s) then
-                            playUci(best)
-                            Stats.Status = "played " .. best
+                elseif ready(s) then
+                    overAt = nil
+                    Stats.Status = "Thinking"
+                    local started = os.clock()
+                    local plyAt = #s.ucis
+                    local res = analyse(s, S.BotThink, { engine = S.BotEngine })
+                    if res and res.best and a.session == s and #s.ucis == plyAt and ready(s) then
+                        local wait = S.BotDelay - (os.clock() - started)
+                        if wait > 0 then
+                            task.wait(wait)
+                        end
+                        if a.session == s and #s.ucis == plyAt and ready(s) then
+                            playUci(s, res.best)
+                            Stats.Status = "Played " .. res.best
+                            Stats.Eval = res.best .. "  " .. describe(res)
                         end
                     end
                 else
-                    Stats.Status = "bot is thinking"
+                    Stats.Status = "Bot's turn"
                 end
-            elseif not onlineLive(s) then
-                Stats.Status = "starting a bot game"
+            elseif not a.searching and not a.joining then
+                Stats.Status = "Starting a bot game"
                 startBotGame()
                 task.wait(1.5)
-            else
-                Stats.Status = "online game open: farm paused"
             end
         end
         task.wait(0.05)
     end
 end)
 
-local function puzzleMove(s)
-    local pz = s.pz
-    local known = pz and pz.sol and pz.sol[pz.step]
-    if type(known) == "string" and Engine then
-        local probe = Engine.new(s.startFen)
-        local legal = true
-        for _, u in ipairs(s.ucis) do
-            local mv = probe:moveFromUci(u)
-            if not mv then legal = false break end
-            probe:makeMove(mv)
-        end
-        if legal and probe:moveFromUci(known) then return known end
-    end
-    return (bestFor(s, S.PuzzleThink))
+--// Online \\--
+local TC_IDS, TC_LABELS, TC_BY_LABEL = {}, {}, {}
+for _, tc in ipairs(Mods.Config and Mods.Config.TIME_CONTROLS or {}) do
+    local label = ("%s (%s)"):format(tc.label or tc.id, tc.class or "?")
+    table.insert(TC_IDS, tc.id)
+    table.insert(TC_LABELS, label)
+    TC_BY_LABEL[label] = tc.id
 end
-
-local function nextPuzzle()
-    local app = findApp()
-    if not app or app.inLiveGame() then return end
-    pcall(app.goHome)
-    task.wait(0.3)
-    pcall(app.openPuzzles)
+-- variant queues (the game only lets you in after enough rated games; duck and fog are left out)
+for _, v in ipairs(Mods.Variants and Mods.Variants.LIST or {}) do
+    if type(v) == "table" and v.tc and v.id ~= "fog" and not v.duck then
+        local label = ("%s (variant)"):format(v.name or v.id)
+        table.insert(TC_IDS, v.tc)
+        table.insert(TC_LABELS, label)
+        TC_BY_LABEL[label] = v.tc
+    end
 end
-
-task.spawn(function()
-    local solvedAt
-    while not Unloaded do
-        local s = session()
-        local kind = s and s.kind
-        if (kind == "puzzle" and S.SolvePuzzles) or (kind == "rush" and S.SolveRush) then
-            local pz = s.pz
-            if pz and (pz.done or pz.wrong) then
-                if not pz.__counted then
-                    pz.__counted = true
-                    if pz.outcome == "solved" then Stats.Puzzles += 1 end
-                end
-                if kind == "puzzle" and S.NextPuzzle then
-                    solvedAt = solvedAt or os.clock()
-                    if os.clock() - solvedAt > 1.2 then
-                        solvedAt = nil
-                        nextPuzzle()
-                    end
-                end
-            elseif pz and not pz.busy and not pz.wrong and myMoveReady(s) then
-                local mv = puzzleMove(s)
-                if mv and session() == s and not pz.busy and myMoveReady(s) then
-                    playUci(mv)
-                end
-            end
-        elseif kind ~= "puzzle" then
-            solvedAt = nil
+local function tcLabel(id)
+    for i, t in ipairs(TC_IDS) do
+        if t == id then
+            return TC_LABELS[i]
         end
-        task.wait(0.05)
     end
-end)
-
-local QUEUE_NAMES = { "findMatch", "startOnlineGame", "playOnline", "joinQueue", "queueOnline", "startSearch", "startMatchmaking", "quickPlay", "search" }
-local QUEUE_SKIP = { "leave", "cancel", "stop", "end", "exit", "quit" }
-
-local function findQueueFn()
-    local app = findApp()
-    if not app then return nil end
-    for _, name in ipairs(QUEUE_NAMES) do
-        if type(rawget(app, name)) == "function" then return app[name], name end
+    return TC_LABELS[1]
+end
+-- seconds left on my clock right now (nil for untimed games)
+local function myClock(s)
+    local c = type(s.clocks) == "table" and s.clocks[s.myColor]
+    if type(c) ~= "number" then
+        return nil
     end
-    for k, v in pairs(app) do
-        if type(k) == "string" and type(v) == "function" then
-            local low = k:lower()
-            if low:find("queue") or low:find("online") or low:find("match") or low:find("search") then
-                local skip = false
-                for _, w in ipairs(QUEUE_SKIP) do
-                    if low:find(w) then skip = true break end
-                end
-                if not skip then return v, k end
-            end
+    local left = c / 1000
+    if type(s.turnStart) == "number" and s.turnStart > 0 and #s.ucis >= 2 then
+        left -= math.max(0, workspace:GetServerTimeNow() - s.turnStart)
+    end
+    return math.max(0, left)
+end
+-- older client: find its queue function by name
+local function legacyQueue(a)
+    for _, name in ipairs({ "findMatch", "startOnlineGame", "playOnline", "joinQueue", "queueOnline", "quickPlay" }) do
+        if type(rawget(a, name)) == "function" then
+            return rawget(a, name)
         end
     end
     return nil
 end
-
-local function queueOnline()
-    local app = findApp()
-    if not app or app.searching or onlineLive(app.session) then return false end
-    local fn = findQueueFn()
-    if not fn then return false end
-    return (pcall(fn))
+local function queueOnline(fresh)
+    local a = findApp()
+    if not a or a.searching or a.joining or (a.inLiveGame and a.inLiveGame()) then
+        return false
+    end
+    local s = a.session
+    if not fresh and s and s.kind == "online" and s.over and type(a.newGame) == "function" then
+        return (pcall(a.newGame))
+    end
+    if type(a.startSearch) == "function" then
+        return (pcall(a.startSearch, S.OnlineTc))
+    end
+    local f = legacyQueue(a)
+    return f ~= nil and (pcall(f))
 end
-
+local function onlineMove(a, s)
+    local started = os.clock()
+    local plyAt = #s.ucis
+    local think = S.OnlineThink
+    local dmin, dmax = S.DelayMin, math.max(S.DelayMin, S.DelayMax)
+    local left = myClock(s)
+    if S.ClockAware and left then
+        -- about 30 moves to go: never spend more than a fair share of what's left
+        local share = left / 30
+        think = math.max(0.05, math.min(think, share * 0.6))
+        dmin = math.min(dmin, share * 0.4)
+        dmax = math.min(dmax, math.max(dmin, share * 0.8))
+    end
+    local weak = math.random() * 100 >= S.Accuracy
+    local res = analyse(s, think, { maxDepth = weak and math.random(1, 3) or nil })
+    if not res or not res.best or a.session ~= s or #s.ucis ~= plyAt or not ready(s) then
+        return
+    end
+    local wait = dmin + math.random() * (dmax - dmin) - (os.clock() - started)
+    if wait > 0 then
+        task.wait(wait)
+    end
+    if a.session == s and #s.ucis == plyAt and ready(s) then
+        playUci(s, res.best)
+        Stats.Status = ("Played %s (online%s)"):format(res.best, weak and ", human move" or "")
+    end
+end
 task.spawn(function()
-    local lastEnd
-    while not Unloaded do
-        local s = session()
-        if S.OnlinePlay and s and s.kind == "online" then
-            if s.over then
-                countResult(s)
-                lastEnd = lastEnd or os.clock()
-                if S.OnlineQueue and not S.BotFarm and os.clock() - lastEnd > 3 then
-                    lastEnd = nil
-                    Stats.Status = "queueing online"
-                    queueOnline()
-                end
-            elseif myMoveReady(s) then
-                lastEnd = nil
-                Stats.Status = "thinking (online)"
-                local started = os.clock()
-                local best = bestFor(s, S.OnlineThink)
-                if best and session() == s and myMoveReady(s) then
-                    local lo, hi = S.OnlineDelayMin, math.max(S.OnlineDelayMin, S.OnlineDelayMax)
-                    local pause = lo + math.random() * (hi - lo) - (os.clock() - started)
-                    if pause > 0 then task.wait(pause) end
-                    if session() == s and myMoveReady(s) then
-                        playUci(best)
-                        Stats.Status = "played " .. best .. " (online)"
+    local overAt
+    while alive() do
+        if S.OnlinePlay then
+            local a = findApp()
+            local s = a and a.session
+            if s and s.kind == "online" then
+                if s.over then
+                    local outcome = countResult(s)
+                    if outcome then
+                        Stats.Status = "Game over: " .. outcome
                     end
+                    if S.OnlineQueue and not S.BotFarm then
+                        overAt = overAt or os.clock()
+                        if os.clock() - overAt >= S.QueueDelay then
+                            overAt = nil
+                            Stats.Status = "Looking for the next game"
+                            queueOnline(false)
+                            task.wait(3)
+                        end
+                    end
+                elseif S.SkipVariants and s.variant then
+                    Stats.Status = "Variant game: playing it yourself"
+                elseif s.fog or (s.vdef and s.vdef.duck) then
+                    Stats.Status = "Fog / duck games: play these yourself"
+                elseif ready(s) then
+                    overAt = nil
+                    Stats.Status = "Thinking (online)"
+                    onlineMove(a, s)
+                else
+                    Stats.Status = "Opponent's turn"
                 end
-            else
-                Stats.Status = "opponent is thinking"
-            end
-        elseif S.OnlinePlay and S.OnlineQueue and not S.BotFarm and not (s and s.kind ~= "online" and not s.over) then
-            local app = findApp()
-            if app and not app.searching then
-                Stats.Status = "queueing online"
-                queueOnline()
+            elseif a and S.OnlineQueue and not S.BotFarm and not a.searching and not a.joining
+                and (not s or s.kind == "idle") then
+                Stats.Status = "Queueing " .. tostring(S.OnlineTc)
+                queueOnline(true)
                 task.wait(3)
+            elseif a and a.searching then
+                Stats.Status = "Searching for an opponent"
             end
         end
         task.wait(0.05)
     end
 end)
 
-local ARROW_KINDS = { bot = true, puzzle = true, rush = true, analysis = true, online = true }
-local ArrowShown = false
-
-local function clearArrow()
-    local app = findApp()
-    if ArrowShown and app and app.board then pcall(app.board.setArrow, app.board, "hint", nil) end
-    ArrowShown = false
+--// Puzzles and puzzle sprint \\--
+local function puzzleMove(s)
+    local pz = s.pz
+    local known = pz and pz.sol and pz.sol[pz.step]
+    local E = Mods.Engine
+    if type(known) == "string" and E then
+        local ok, legal = pcall(function()
+            local e = E.new(s.startFen)
+            for _, u in ipairs(s.ucis) do
+                local m = e:moveFromUci(u)
+                if not m then
+                    return false
+                end
+                e:makeMove(m)
+            end
+            return e:moveFromUci(known) ~= nil
+        end)
+        if ok and legal then
+            return known
+        end
+    end
+    local res = analyse(s, S.PuzzleThink, { engine = S.BotEngine })
+    return res and res.best
 end
-
+local function findPage(a, name)
+    local gui = a and a.gui
+    if typeof(gui) ~= "Instance" then
+        gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        gui = gui and gui:FindFirstChild("ChessUI")
+    end
+    return gui and gui:FindFirstChild(name, true)
+end
+-- presses one of the game's buttons (ui.button: a "Face" TextButton with a "Label") by its text
+local function pressButton(root, text)
+    if not root then
+        return false
+    end
+    for _, d in ipairs(root:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Name == "Label" and d.Text == text then
+            local face = d:FindFirstAncestor("Face")
+            if face and face:IsA("GuiButton") and face.AbsoluteSize.X > 0 then
+                if typeof(firesignal) == "function" and pcall(firesignal, face.Activated) then
+                    return true
+                end
+                if typeof(getconnections) == "function" then
+                    local ok, list = pcall(getconnections, face.Activated)
+                    if ok and type(list) == "table" and #list > 0 then
+                        for _, c in ipairs(list) do
+                            pcall(function()
+                                if c.Function then
+                                    c.Function()
+                                else
+                                    c:Fire()
+                                end
+                            end)
+                        end
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+local function nextPuzzle(a)
+    if not a or (a.inLiveGame and a.inLiveGame()) then
+        return
+    end
+    pcall(a.goHome)
+    task.wait(0.3)
+    pcall(a.openPuzzles)
+end
 task.spawn(function()
-    local lastKey
-    while not Unloaded do
-        local s = session()
-        if S.Arrow and s and ARROW_KINDS[s.kind] and not s.over and Engine then
-            local key = tostring(s) .. ":" .. #s.ucis
-            if key ~= lastKey then
-                lastKey = key
-                local best, res = bestFor(s, S.ArrowThink)
-                local app = findApp()
-                if best and app and app.board and session() == s and #s.ucis == tonumber(key:match(":(%d+)$")) then
-                    local from = Engine.algToIndex64(best:sub(1, 2))
-                    local to = Engine.algToIndex64(best:sub(3, 4))
-                    pcall(app.board.setArrow, app.board, "hint", from, to, Color3.fromRGB(90, 170, 255), 0.15)
-                    ArrowShown = true
-                    Stats.Eval = best .. "  (" .. describeScore(res) .. ")"
+    local doneAt, rushIdleAt
+    while alive() do
+        local a = findApp()
+        local s = a and a.session
+        local kind = s and s.kind
+        if (kind == "puzzle" and S.SolvePuzzles) or (kind == "rush" and S.SolveRush) then
+            local pz = s.pz
+            if pz and (pz.done or pz.wrong or s.over) then
+                if not pz.__dookie then
+                    pz.__dookie = true
+                    if pz.outcome == "solved" and not pz.missed then
+                        Stats.Puzzles += 1
+                    elseif pz.wrong or pz.missed then
+                        Stats.Missed += 1
+                    end
+                end
+                if kind == "puzzle" and S.NextPuzzle then
+                    doneAt = doneAt or os.clock()
+                    if os.clock() - doneAt > 1.2 then
+                        doneAt = nil
+                        nextPuzzle(a)
+                    end
+                end
+            elseif pz and not pz.busy and ready(s) then
+                doneAt = nil
+                local plyAt = #s.ucis
+                local mv = puzzleMove(s)
+                local delay = kind == "rush" and S.RushDelay or S.PuzzleDelay
+                if delay > 0 then
+                    task.wait(delay)
+                end
+                if mv and a.session == s and #s.ucis == plyAt and not pz.busy and ready(s) then
+                    playUci(s, mv)
                 end
             end
         else
-            lastKey = nil
-            if ArrowShown then clearArrow() end
+            doneAt = nil
+        end
+        -- sprint: start the next run by itself
+        if S.SolveRush and S.AutoRush and a and a.pages and a.pages.current == "rush" and not (kind == "rush" and not s.over) then
+            rushIdleAt = rushIdleAt or os.clock()
+            if os.clock() - rushIdleAt >= S.RushRestart then
+                rushIdleAt = os.clock()
+                pcall(a.openRush)
+                task.wait(0.4)
+                pressButton(findPage(a, "rush"), "Start")
+            end
+        else
+            rushIdleAt = nil
         end
         task.wait(0.05)
     end
 end)
 
-local TASK_IDS = { "play", "win", "capture" }
-if Config and type(Config.DAILY_TASKS) == "table" then
-    TASK_IDS = {}
-    for _, t in ipairs(Config.DAILY_TASKS) do TASK_IDS[#TASK_IDS + 1] = t.id end
-end
-
-local function request(payload)
-    local app = findApp()
-    if not app or type(app.request) ~= "function" then return nil end
-    local ok, res = pcall(app.request, payload)
-    return ok and res or nil
-end
-
-local function claimTasks()
-    for _, id in ipairs(TASK_IDS) do request({ type = "claimTask", id = id }) end
-end
-
+--// Best-move arrow \\--
+local ARROW_KINDS = { bot = true, online = true, puzzle = true, rush = true, analysis = true }
 task.spawn(function()
-    while not Unloaded do
-        if S.ClaimTasks then claimTasks() end
-        task.wait(30)
+    local lastKey
+    while alive() do
+        local a = findApp()
+        local s = a and a.session
+        if S.Arrow and s and ARROW_KINDS[s.kind] and not s.over and type(s.ucis) == "table" then
+            local ply = s.kind == "analysis" and s.viewPly or #s.ucis
+            local key = ("%s:%d:%d:%s"):format(tostring(s), #s.ucis, ply, tostring(S.ArrowTheirs))
+            if key ~= lastKey then
+                lastKey = key
+                showArrow("dookieBest", nil)
+                local mine = s.kind == "analysis" or (type(s.isMyTurn) == "function" and s:isMyTurn())
+                if mine or S.ArrowTheirs then
+                    local engine = S.ArrowEngine == "Same as bots" and S.BotEngine or S.ArrowEngine
+                    local res = analyse(s, S.ArrowThink, { engine = engine, ply = s.kind == "analysis" and ply or nil })
+                    local now = findApp()
+                    if res and res.best and now and now.session == s and lastKey == key and S.Arrow then
+                        local color = mine and Color3.fromRGB(90, 170, 255) or Color3.fromRGB(255, 95, 95)
+                        showArrow("dookieBest", res.best, color, mine and 0.15 or 0.25)
+                        local ucis = table.move(s.ucis, 1, ply, 1, {})
+                        Stats.Eval = ("%s%s  %s  (%s, depth %s)"):format(mine and "" or "they: ", sanOf(s, ucis, res.best), describe(res), res.src or "?", tostring(res.depth or "?"))
+                    end
+                end
+            elseif arrowGone("dookieBest") then
+                -- the board cleared its arrows (a redraw): put ours back
+                local uci = Arrows.dookieBest
+                Arrows.dookieBest = nil
+                showArrow("dookieBest", uci, Color3.fromRGB(90, 170, 255), 0.15)
+            end
+        else
+            lastKey = nil
+            if Arrows.dookieBest then
+                showArrow("dookieBest", nil)
+            end
+        end
+        task.wait(0.1)
     end
 end)
 
+--// Rewards \\--
+local function request(payload)
+    local a = findApp()
+    if not a or type(a.request) ~= "function" then
+        return nil
+    end
+    local ok, res = pcall(a.request, payload)
+    return ok and res or nil
+end
+local function claimTasks()
+    local a = findApp()
+    if not a then
+        return
+    end
+    local ids = {}
+    for _, t in ipairs(Mods.Config and Mods.Config.DAILY_TASKS or {}) do
+        table.insert(ids, t.id)
+    end
+    if #ids == 0 then
+        ids = { "play", "win", "capture" }
+    end
+    local page = a.pages and a.pages.tasks
+    if type(page) == "table" and type(page.claim) == "function" then
+        -- the game's own claim button: it checks what's finished and shows the reward
+        local fresh = request({ type = "tasks" })
+        if type(fresh) == "table" and type(page.apply) == "function" then
+            pcall(page.apply, fresh, true)
+        end
+        for _, id in ipairs(ids) do
+            pcall(page.claim, id)
+        end
+        pcall(page.claim, "weekly")
+        return
+    end
+    for _, id in ipairs(ids) do
+        request({ type = "claimTask", id = id })
+    end
+end
+task.spawn(function()
+    while alive() do
+        if S.ClaimTasks then
+            claimTasks()
+        end
+        for _ = 1, 30 do
+            if not alive() then
+                break
+            end
+            task.wait(1)
+        end
+    end
+end)
 local function codesFromNote()
-    local note = ChessFolder and ChessFolder:GetAttribute("CodesNote")
+    local note = Chess and Chess:GetAttribute("CodesNote")
     local found = {}
     if type(note) == "string" then
         for word in note:gmatch("%f[%w][%u%d]+%f[%W]") do
-            if #word >= 5 and word:find("%u") then found[#found + 1] = word end
+            if #word >= 5 and word:find("%u") then
+                table.insert(found, word)
+            end
         end
     end
     return found
 end
-
 local function redeem(code)
-    if type(code) ~= "string" or code == "" then return nil end
-    return request({ type = "redeemCode", code = code })
+    if type(code) ~= "string" or code == "" then
+        return "empty"
+    end
+    local res = request({ type = "redeemCode", code = code })
+    if type(res) ~= "table" then
+        return "no answer"
+    end
+    return res.ok and "ok" or tostring(res.reason or res.error or res.msg or "refused")
 end
-
-local CRATES = { "pieces", "board", "effect", "background", "accessory", "halloween" }
-
+local CRATES = {}
+for _, c in ipairs(Mods.Cosmetics and Mods.Cosmetics.CRATES or {}) do
+    if type(c) == "table" and c.id then
+        table.insert(CRATES, c.id)
+    end
+end
+if #CRATES == 0 then
+    CRATES = { "pieces", "board", "effect", "background", "accessory" }
+end
+local CrateLog = "-"
 task.spawn(function()
-    while not Unloaded do
+    while alive() do
         if S.AutoCrate then
             local res = request({ type = "openCrate", crate = S.Crate })
-            if type(res) ~= "table" or not res.ok then S.AutoCrate = false end
+            if type(res) ~= "table" or not res.ok then
+                local why = type(res) == "table" and (res.reason or res.error) or "no answer"
+                if why ~= "busy" then
+                    S.AutoCrate = false
+                    CrateLog = "Stopped: " .. tostring(why)
+                end
+            else
+                CrateLog = "Opened a " .. S.Crate .. " crate" .. (res.item and (": " .. tostring(res.item)) or "")
+            end
         end
         task.wait(3)
     end
@@ -1624,244 +2338,348 @@ end)
 
 local IdleOff = {}
 local function setAntiAfk(on)
-    if typeof(getconnections) ~= "function" then return false end
+    if typeof(getconnections) ~= "function" then
+        return false
+    end
     local ok, list = pcall(getconnections, LocalPlayer.Idled)
-    if not ok or type(list) ~= "table" then return false end
+    if not ok or type(list) ~= "table" then
+        return false
+    end
     if on then
-        for _, c in ipairs(list) do pcall(function() c:Disable() IdleOff[#IdleOff + 1] = c end) end
+        for _, c in ipairs(list) do
+            pcall(function()
+                c:Disable()
+                table.insert(IdleOff, c)
+            end)
+        end
     else
-        for _, c in ipairs(IdleOff) do pcall(function() c:Enable() end) end
+        for _, c in ipairs(IdleOff) do
+            pcall(function()
+                c:Enable()
+            end)
+        end
         table.clear(IdleOff)
     end
     return true
 end
-task.delay(3, function() if S.AntiAfk and not Unloaded then setAntiAfk(true) end end)
-
-local function unload()
-    if Unloaded then return end
-    Unloaded = true
-    pcall(setAntiAfk, false)
-    pcall(clearArrow)
-end
-
-Genv.__RoChessStop = function()
-    unload()
-    if Library then pcall(function() Library:Unload() end) end
-end
-
-local okLib, lib = pcall(function()
-    return loadstring(game:HttpGet('https://raw.githubusercontent.com/iamdookie1/Ui3/main/Ui.lua'))()
+task.delay(3, function()
+    if S.AntiAfk and alive() then
+        setAntiAfk(true)
+    end
 end)
-if not okLib or type(lib) ~= "table" then return end
-Library = lib
+onCleanup(function()
+    setAntiAfk(false)
+end)
+
+-- matches can move you to another server: run again when you get there
+local Queued = false
+local function queueResume()
+    if Queued or not S.Resume then
+        return
+    end
+    local q = (typeof(queue_on_teleport) == "function" and queue_on_teleport)
+        or (typeof(queueonteleport) == "function" and queueonteleport)
+        or (typeof(syn) == "table" and syn.queue_on_teleport)
+        or (typeof(fluxus) == "table" and fluxus.queue_on_teleport)
+    if q and pcall(q, ("loadstring(game:HttpGet(%q))()"):format(SCRIPT_URL)) then
+        Queued = true
+    end
+end
+bind(LocalPlayer.OnTeleport, function(state)
+    if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
+        pcall(writefile, SETTINGS_FILE, HttpService:JSONEncode(S))
+        queueResume()
+    end
+end)
+
+--// Vanta \\--
+local Library
+do
+    local ref = "main"
+    local ok, sha = pcall(function()
+        return HttpService:JSONDecode(game:HttpGet("https://api.github.com/repos/iamdookie1/Ui3/commits/main")).sha
+    end)
+    if ok and type(sha) == "string" then
+        ref = sha
+    end
+    local base = ("https://raw.githubusercontent.com/iamdookie1/Ui3/%s/Vanta/"):format(ref)
+    local prev = Genv.VantaSource
+    Genv.VantaSource = base .. "src/"
+    local okL, lib = pcall(function()
+        return loadstring(game:HttpGet(base .. "init.lua"))()
+    end)
+    Genv.VantaSource = prev
+    if not okL then
+        Unloaded = true
+        error("Couldn't load Vanta: " .. tostring(lib), 0)
+    end
+    Library = lib
+end
+if not alive() then
+    return
+end
+local function notify(text, dur)
+    pcall(Library.Notify, Library, { Title = "RoChess", Content = text, Duration = dur or 4 })
+end
 
 local Window = Library:CreateWindow({
-    Title = 'RoChess',
-    Footer = 'custom engine vs bots and online',
-    Icon = 'crown',
-    ToggleKeybind = Enum.KeyCode.RightShift,
-    Theme = 'Ember',
-    ConfigFolder = 'RoChess',
+    Title = "dookie hub",
+    Subtitle = "RoChess",
+    Size = IsTouch and Vector2.new(620, 400) or Vector2.new(860, 580),
+    Keybind = Enum.KeyCode.RightControl,
+    Search = true,
 })
-
-Library:OnUnload(unload)
-
-local function every(interval, fn)
-    task.spawn(function()
-        while not Unloaded and not Library.Unloaded do
-            pcall(fn)
-            task.wait(interval)
-        end
-    end)
+local function set(key, v)
+    S[key] = v
+    saveSettings()
 end
-
-local function toggle(box, id, text, key, tooltip, onChange)
-    return box:AddToggle(id, {
-        Text = text,
-        Tooltip = tooltip,
-        Default = S[key],
+local function toggle(box, key, text, tip, after)
+    return box:AddToggle(key, {
+        Text = text, Description = tip, Default = S[key],
         Callback = function(v)
-            S[key] = v
-            if onChange then onChange(v) end
+            set(key, v)
+            if after then
+                after(v)
+            end
         end,
     })
 end
-
-local BOT_NAMES, BOT_BY_LABEL, BOT_DEFAULT = {}, {}, nil
-for _, b in ipairs(Config and Config.BOTS or {}) do
-    local label = ("%s (%d)"):format(b.name or b.id, b.rating or 0)
-    BOT_NAMES[#BOT_NAMES + 1] = label
-    BOT_BY_LABEL[label] = b.id
-    if b.id == S.Bot then BOT_DEFAULT = label end
-end
-
-do
-    local Tab = Window:AddTab('Bots', 'bot', 'Engine plays the bots for XP')
-
-    local overview = Tab:AddBigGroupbox('Overview', 'gauge')
-    local cards = overview:AddStatCards('rc_cards', {
-        Cards = {
-            { Title = 'Level', Value = '-', Icon = 'star' },
-            { Title = 'Wins', Value = '0', Icon = 'trophy' },
-            { Title = 'Games', Value = '0', Icon = 'swords' },
-            { Title = 'Puzzles', Value = '0', Icon = 'puzzle' },
-        },
+local function module(tab, key, title, tip, side, after)
+    return tab:AddModule(key, {
+        Title = title, Description = tip, Side = side, Default = S[key],
+        Callback = function(v)
+            set(key, v)
+            if after then
+                after(v)
+            end
+        end,
     })
-    local info = overview:AddLabel('-', true)
-    every(0.5, function()
-        local app = findApp()
-        local profile = app and app.profile
-        local xp = profile and tonumber(profile.xp)
-        if xp and Levels and Levels.of then
-            local level, into, need = Levels.of(xp)
-            cards:SetValue('Level', ("%d  (%d/%d)"):format(level, into, need))
+end
+-- every slider moves in tenths at least
+local function slider(box, key, text, min, max, rounding, suffix, after)
+    return box:AddSlider(key, {
+        Text = text, Default = S[key], Min = min, Max = max, Increment = 1 / 10 ^ math.max(rounding or 0, 1), Suffix = suffix,
+        Callback = function(v)
+            set(key, v)
+            if after then
+                after(v)
+            end
+        end,
+    })
+end
+local function dropdown(box, key, text, values, default, map)
+    return box:AddDropdown(key, {
+        Text = text, Values = values, Default = default or S[key], Searchable = #values > 8,
+        Callback = function(v)
+            set(key, map and map[v] or v)
+        end,
+    })
+end
+local function button(box, text, fn)
+    return box:AddButton({ Text = text, Callback = function()
+        task.spawn(fn)
+    end })
+end
+local function status(box, fn)
+    local label = box:AddLabel({ Text = "...", Color = "SubText" })
+    task.spawn(function()
+        while alive() do
+            pcall(function()
+                label:SetText(fn())
+            end)
+            task.wait(0.5)
         end
-        cards:SetValue('Wins', tostring(Stats.Wins))
-        cards:SetValue('Games', ("%d  (%dW %dD %dL)"):format(Stats.Games, Stats.Wins, Stats.Draws, Stats.Losses))
-        cards:SetValue('Puzzles', tostring(Stats.Puzzles))
-        local s = app and app.session
-        info:SetText(("%s\nsession: %s\nengine: %s"):format(
-            app and Stats.Status or "waiting for the game to load",
-            s and (s.kind .. (s.over and " (over)" or "")) or "none", Stats.Eval))
+    end)
+    return label
+end
+local ENGINES = { "Built-in", "Vortex (server)", "Game bot" }
+
+-- Play (bots)
+do
+    local Tab = Window:AddTab("Bots", "bot")
+    local F = module(Tab, "BotFarm", "Bot farm", "Plays real games against the bot you pick, then starts the next one. Wins pay 30 XP; levels pay tokens", "Left")
+    dropdown(F, "Bot", "Opponent", #BOT_LABELS > 0 and BOT_LABELS or { "jasper" }, botLabel(S.Bot), BOT_BY_LABEL)
+    dropdown(F, "BotColor", "Play as", { "Random", "White", "Black" })
+    dropdown(F, "BotEngine", "Engine", ENGINES)
+    slider(F, "BotThink", "Think time", 0.1, 10, 1, "s")
+    slider(F, "BotDelay", "Move delay", 0, 5, 1, "s")
+    toggle(F, "Requeue", "Start the next game by itself")
+    slider(F, "BotRequeueDelay", "Wait before the next game", 0.5, 10, 1, "s")
+
+    local E = Tab:AddSection({ Title = "Engines", Description = "Built-in: this script's engine, runs on your device. Vortex (server): the game's 2800 engine the Analysis page uses, very strong. Game bot: the game's own Bot module. Online games always use the built-in one", Side = "Right" })
+    slider(E, "MaxDepth", "Built-in max depth", 1, 64, 0, "")
+    button(E, "Start a bot game now", startBotGame)
+    button(E, "Play the best move once", function()
+        local s = session()
+        if ready(s) and s.kind ~= "online" then
+            local res = analyse(s, S.BotThink, { engine = S.BotEngine })
+            if res and res.best then
+                playUci(s, res.best)
+            end
+        elseif s and s.kind == "online" then
+            notify("Online: turn on Auto play online instead (it plays like a finger)", 4)
+        end
     end)
 
-    local farm = Tab:AddLeftGroupbox('Bot farm', 'cpu')
-    farm:AddLabel('Plays real games against the bot you pick with the engine you choose, then starts the next one. Wins pay 30 XP; levels pay tokens. Give the custom engine more think time for the 1600+ bots.', true)
-    toggle(farm, 'rc_farm', 'Auto play vs bot', 'BotFarm', 'starts a bot game, plays your moves, and requeues when it ends')
-        :AddKeyPicker('rc_farm_key', { Default = 'None', Mode = 'Toggle', SyncToggleState = true, Text = 'Bot farm' })
-    farm:AddDropdown('rc_bot', {
-        Values = BOT_NAMES,
-        Default = BOT_DEFAULT or BOT_NAMES[1],
-        Text = 'Opponent',
-        Callback = function(v) S.Bot = BOT_BY_LABEL[v] or S.Bot end,
-    })
-    farm:AddDropdown('rc_color', {
-        Values = { 'random', 'white', 'black' },
-        Default = S.Color,
-        Text = 'Play as',
-        Callback = function(v) S.Color = v end,
-    })
-    toggle(farm, 'rc_requeue', 'Start the next game automatically', 'Requeue')
-
-    local engine = Tab:AddRightGroupbox('Engine', 'brain')
-    engine:AddDropdown('rc_engine', {
-        Values = { 'Custom', 'Game' },
-        Default = S.Engine,
-        Text = 'Engine',
-        Tooltip = 'Custom: built-in alpha-beta engine (PVS, transposition table, null move, LMR, quiescence, tapered eval). Game: the game\'s own Bot.analyse',
-        Callback = function(v) S.Engine = v end,
-    })
-    engine:AddSlider('rc_depth', { Text = 'Max depth (custom)', Min = 1, Max = 64, Default = S.MaxDepth, Rounding = 0, Callback = function(v) S.MaxDepth = v end })
-    engine:AddSlider('rc_think', { Text = 'Think time', Tooltip = 'longer is stronger; weak bots need very little', Min = 0.05, Max = 10, Default = S.ThinkTime, Rounding = 2, Suffix = 's', Callback = function(v) S.ThinkTime = v end })
-    engine:AddSlider('rc_delay', { Text = 'Extra delay per move', Min = 0, Max = 3, Default = S.MoveDelay, Rounding = 2, Suffix = 's', Callback = function(v) S.MoveDelay = v end })
-    engine:AddButton({ Text = 'Start bot game now', Func = function() task.spawn(startBotGame) end })
-    engine:AddButton({
-        Text = 'Play best move once',
-        Func = function()
-            task.spawn(function()
-                local s = session()
-                if s and myMoveReady(s) then
-                    local best = bestFor(s, S.ThinkTime)
-                    if best then playUci(best) end
-                end
-            end)
-        end,
-    })
-end
-
-do
-    local Tab = Window:AddTab('Online', 'globe', 'Engine plays your online games')
-
-    local play = Tab:AddLeftGroupbox('Online play', 'swords')
-    play:AddLabel('Plays your moves in live online games with the engine. A random delay between the min and max makes the timing look human.', true)
-    toggle(play, 'rc_online', 'Auto play online', 'OnlinePlay', 'plays the engine\'s move whenever it is your turn in an online game')
-        :AddKeyPicker('rc_online_key', { Default = 'None', Mode = 'Toggle', SyncToggleState = true, Text = 'Online play' })
-    toggle(play, 'rc_onlinequeue', 'Queue the next online game', 'OnlineQueue', 'searches for a new online match when the last one ends (pauses while the bot farm is on)')
-    local queueInfo = play:AddLabel('-', true)
-    every(1, function()
-        local _, name = findQueueFn()
-        queueInfo:SetText('queue function: ' .. (name or 'not found yet'))
+    local St = Tab:AddSection({ Title = "Stats", Side = "Right" })
+    status(St, function()
+        local a = findApp()
+        local p = a and a.profile
+        local lines = {}
+        local xp = p and tonumber(p.xp)
+        if xp and Mods.Levels and Mods.Levels.of then
+            local okL, level, into, need = pcall(Mods.Levels.of, xp)
+            if okL then
+                table.insert(lines, ("Level %s (%s / %s XP)"):format(tostring(level), tostring(into), tostring(need)))
+            end
+        end
+        if p then
+            local r = type(p.ratings) == "table" and p.ratings or {}
+            local function rt(c)
+                return r[c] and r[c].r and tostring(math.floor(r[c].r)) or "-"
+            end
+            table.insert(lines, ("Tokens %s   Bullet %s  Blitz %s  Rapid %s  Puzzles %s"):format(tostring(p.tokens or "-"), rt("bullet"), rt("blitz"), rt("rapid"),
+                type(p.puzzle) == "table" and p.puzzle.r and tostring(math.floor(p.puzzle.r)) or "-"))
+        end
+        table.insert(lines, ("This run: %d games  %dW %dD %dL   puzzles %d solved, %d missed"):format(Stats.Games, Stats.Wins, Stats.Draws, Stats.Losses, Stats.Puzzles, Stats.Missed))
+        local s = a and a.session
+        table.insert(lines, (a and Stats.Status or "Waiting for the game to load") .. "   (" .. (s and (tostring(s.kind) .. (s.over and ", over" or "")) or "no game") .. ")")
+        return table.concat(lines, "\n")
     end)
-    play:AddButton({ Text = 'Queue online now', Func = function() task.spawn(queueOnline) end })
-
-    local tune = Tab:AddRightGroupbox('Timing', 'timer')
-    tune:AddSlider('rc_onthink', { Text = 'Think time', Min = 0.05, Max = 10, Default = S.OnlineThink, Rounding = 2, Suffix = 's', Callback = function(v) S.OnlineThink = v end })
-    tune:AddSlider('rc_ondmin', { Text = 'Min move delay', Min = 0, Max = 10, Default = S.OnlineDelayMin, Rounding = 2, Suffix = 's', Callback = function(v) S.OnlineDelayMin = v end })
-    tune:AddSlider('rc_ondmax', { Text = 'Max move delay', Min = 0, Max = 15, Default = S.OnlineDelayMax, Rounding = 2, Suffix = 's', Callback = function(v) S.OnlineDelayMax = v end })
 end
 
+-- Online
 do
-    local Tab = Window:AddTab('Puzzles', 'puzzle', 'Puzzle and sprint solver')
+    local Tab = Window:AddTab("Online", "globe")
+    local O = module(Tab, "OnlinePlay", "Auto play online", "Plays your moves in live online games with the built-in engine, timed like a person", "Left")
+    slider(O, "OnlineThink", "Think time", 0.1, 10, 1, "s")
+    slider(O, "DelayMin", "Shortest move time", 0, 10, 1, "s")
+    slider(O, "DelayMax", "Longest move time", 0, 15, 1, "s")
+    slider(O, "Accuracy", "Accuracy", 50, 100, 0, "%")
+    toggle(O, "ClockAware", "Play faster when the clock is low", "Never spends more than a fair share of your time left")
+    toggle(O, "SkipVariants", "Leave variant games to me")
 
-    local pz = Tab:AddLeftGroupbox('Puzzles', 'puzzle')
-    toggle(pz, 'rc_puzzles', 'Auto solve puzzles', 'SolvePuzzles', 'plays the puzzle\'s solution, or the engine\'s move where the server hasn\'t sent it yet')
-    toggle(pz, 'rc_nextpz', 'Load the next puzzle', 'NextPuzzle')
-    pz:AddButton({ Text = 'Open puzzles', Func = function() local app = findApp() if app then pcall(app.openPuzzles) end end })
-    pz:AddSlider('rc_pzthink', { Text = 'Engine time (rated puzzles)', Min = 0.05, Max = 10, Default = S.PuzzleThink, Rounding = 2, Suffix = 's', Callback = function(v) S.PuzzleThink = v end })
+    local Q = Tab:AddSection({ Title = "Queue", Side = "Right" })
+    toggle(Q, "OnlineQueue", "Queue the next game", "Finds a new game when one ends (waits while the bot farm is on)")
+    dropdown(Q, "OnlineTc", "Time control", #TC_LABELS > 0 and TC_LABELS or { "3+2" }, tcLabel(S.OnlineTc), TC_BY_LABEL)
+    slider(Q, "QueueDelay", "Wait after a game", 0.5, 15, 1, "s")
+    button(Q, "Queue now", function()
+        queueOnline(true)
+    end)
 
-    local rush = Tab:AddRightGroupbox('Puzzle sprint', 'zap')
-    rush:AddLabel('Open the sprint page and press Start; this solves each puzzle as it appears.', true)
-    toggle(rush, 'rc_rush', 'Auto solve sprint', 'SolveRush')
-    rush:AddButton({ Text = 'Open sprint', Func = function() local app = findApp() if app then pcall(app.openRush) end end })
+    local G = Tab:AddSection({ Title = "Staying hidden", Description = "The client reports some things about your online moves to the server. This keeps them looking like yours", Side = "Right" })
+    G:AddLabel({ Text = "Moves go through the board like a finger, with a tap or two counted first. Only the built-in engine thinks (the game's engines report your position). The arrow is drawn without the board's reporting copy. Accuracy below 100% sometimes plays a quick, shallow move like a person would.", Color = "SubText" })
+    status(G, function()
+        return ("Input counter: %s"):format(Guard.find() and "found" or "not found (older client, or not loaded yet)")
+    end)
 end
 
+-- Puzzles
 do
-    local Tab = Window:AddTab('Assist', 'lightbulb', 'Best-move arrow')
+    local Tab = Window:AddTab("Puzzles", "puzzle")
+    local P = module(Tab, "SolvePuzzles", "Auto solve puzzles", "Plays the puzzle's solution, or the engine's move when the server keeps it hidden", "Left")
+    toggle(P, "NextPuzzle", "Load the next puzzle")
+    slider(P, "PuzzleThink", "Engine time", 0.1, 10, 1, "s")
+    slider(P, "PuzzleDelay", "Move delay", 0, 5, 1, "s")
+    button(P, "Open puzzles", function()
+        local a = findApp()
+        if a then
+            pcall(a.openPuzzles)
+        end
+    end)
 
-    local box = Tab:AddLeftGroupbox('Best move', 'arrow-up-right')
-    box:AddLabel('Draws the engine\'s best move on the board in bot games, online games, puzzles and the analysis board.', true)
-    toggle(box, 'rc_arrow', 'Best-move arrow', 'Arrow', nil, function(v) if not v then clearArrow() end end)
-    box:AddSlider('rc_arrowthink', { Text = 'Think time', Min = 0.05, Max = 10, Default = S.ArrowThink, Rounding = 2, Suffix = 's', Callback = function(v) S.ArrowThink = v end })
-    local eval = box:AddLabel('-', true)
-    every(0.5, function() eval:SetText('best: ' .. Stats.Eval) end)
+    local R = module(Tab, "SolveRush", "Auto solve sprint", "Solves each Puzzle Sprint puzzle as it shows up", "Right")
+    toggle(R, "AutoRush", "Start runs by itself", "Presses the sprint page's Start button when a run ends (open the page first)")
+    slider(R, "RushDelay", "Move delay", 0, 3, 1, "s")
+    slider(R, "RushRestart", "Wait between runs", 1, 30, 1, "s")
+    button(R, "Open sprint", function()
+        local a = findApp()
+        if a then
+            pcall(a.openRush)
+        end
+    end)
 end
 
+-- Assist
 do
-    local Tab = Window:AddTab('Rewards', 'gift', 'Tasks, codes, crates')
-
-    local tasks = Tab:AddLeftGroupbox('Daily tasks', 'list-checks')
-    toggle(tasks, 'rc_tasks', 'Auto claim tasks', 'ClaimTasks', 'claims play / win / capture rewards as they finish (the bot farm completes them)', function(v) if v then task.spawn(claimTasks) end end)
-    tasks:AddButton({ Text = 'Claim now', Func = function() task.spawn(claimTasks) end })
-
-    local codes = Tab:AddRightGroupbox('Codes', 'ticket')
-    local codeResult = codes:AddLabel('', true)
-    codes:AddButton({
-        Text = 'Redeem codes from the game',
-        Func = function()
-            task.spawn(function()
-                local list = codesFromNote()
-                if #list == 0 then codeResult:SetText('no code in the game\'s note right now') return end
-                local out = {}
-                for _, c in ipairs(list) do
-                    local res = redeem(c)
-                    out[#out + 1] = c .. ': ' .. (type(res) == "table" and (res.ok and 'ok' or tostring(res.error or res.msg or 'refused')) or 'no reply')
-                end
-                codeResult:SetText(table.concat(out, '\n'))
-            end)
-        end,
-    })
-    local typed = ''
-    codes:AddInput('rc_code', { Text = 'Code', Default = '', Placeholder = 'type a code', Callback = function(v) typed = v end })
-    codes:AddButton({
-        Text = 'Redeem typed code',
-        Func = function()
-            task.spawn(function()
-                local res = redeem(typed)
-                codeResult:SetText(typed .. ': ' .. (type(res) == "table" and (res.ok and 'ok' or tostring(res.error or res.msg or 'refused')) or 'no reply'))
-            end)
-        end,
-    })
-
-    local crates = Tab:AddLeftGroupbox('Crates', 'package')
-    crates:AddLabel('Spends tokens (10 per crate). Stops on its own when you run out.', true)
-    crates:AddDropdown('rc_crate', { Values = CRATES, Default = S.Crate, Text = 'Crate', Callback = function(v) S.Crate = v end })
-    toggle(crates, 'rc_autocrate', 'Auto open crates', 'AutoCrate')
-
-    local idle = Tab:AddRightGroupbox('Idle', 'clock')
-    idle:AddToggle('rc_afk', {
-        Text = 'Anti-AFK',
-        Tooltip = 'stops the 20 minute idle kick while the farm runs',
-        Default = S.AntiAfk,
-        Callback = function(v) S.AntiAfk = v setAntiAfk(v) end,
-    })
+    local Tab = Window:AddTab("Assist", "lightbulb")
+    local A = module(Tab, "Arrow", "Best-move arrow", "Draws the best move on the board in bot games, online games, puzzles and analysis", "Left", function(v)
+        if not v then
+            clearArrows()
+        end
+    end)
+    slider(A, "ArrowThink", "Think time", 0.1, 10, 1, "s")
+    toggle(A, "ArrowTheirs", "Show their best move too", "A red arrow on the opponent's turn: what they'll probably play")
+    dropdown(A, "ArrowEngine", "Engine", { "Same as bots", "Built-in", "Vortex (server)", "Game bot" })
+    local Ev = Tab:AddSection({ Title = "Engine says", Side = "Right" })
+    status(Ev, function()
+        return "Best: " .. Stats.Eval
+    end)
 end
+
+-- Rewards
+do
+    local Tab = Window:AddTab("Rewards", "gift")
+    local T = Tab:AddSection({ Title = "Daily tasks", Side = "Left" })
+    toggle(T, "ClaimTasks", "Claim finished tasks", "Daily and weekly rewards, through the game's own claim button", function(v)
+        if v then
+            task.spawn(claimTasks)
+        end
+    end)
+    button(T, "Claim now", claimTasks)
+
+    local C = Tab:AddSection({ Title = "Codes", Description = "Codes need you to be in the game's group", Side = "Right" })
+    local codeLabel = C:AddLabel({ Text = "", Color = "SubText" })
+    button(C, "Redeem the game's codes", function()
+        local list = codesFromNote()
+        if #list == 0 then
+            codeLabel:SetText("No code in the game's note right now")
+            return
+        end
+        local out = {}
+        for _, c in ipairs(list) do
+            table.insert(out, c .. ": " .. redeem(c))
+        end
+        codeLabel:SetText(table.concat(out, "\n"))
+    end)
+    local typed = ""
+    C:AddInput("TypedCode", { Text = "Code", Placeholder = "type a code", Default = "", Callback = function(v)
+        typed = v
+    end })
+    button(C, "Redeem typed code", function()
+        codeLabel:SetText(typed .. ": " .. redeem(typed))
+    end)
+
+    local K = Tab:AddSection({ Title = "Crates", Description = "10 tokens each. Stops by itself when you run out", Side = "Left" })
+    dropdown(K, "Crate", "Crate", CRATES)
+    toggle(K, "AutoCrate", "Open crates")
+    status(K, function()
+        return CrateLog
+    end)
+
+    local I = Tab:AddSection({ Title = "Script", Side = "Right" })
+    toggle(I, "AntiAfk", "Anti-AFK", "Stops the 20 minute idle kick", setAntiAfk)
+    toggle(I, "Resume", "Run again after a teleport", "Matches can move you to another server; this starts the script there with your settings")
+end
+Window:AddSettingsTab({ Title = "Settings", Icon = "settings" })
+
+--// Unload \\--
+local function cleanup()
+    if Unloaded then
+        return
+    end
+    Unloaded = true
+    for _, c in ipairs(Connections) do
+        pcall(c.Disconnect, c)
+    end
+    for i = #Cleanups, 1, -1 do
+        pcall(Cleanups[i])
+    end
+end
+Library:OnUnload(cleanup)
+Genv.__RoChessUnload = function()
+    cleanup()
+    pcall(Library.Unload, Library)
+end
+
+notify(findApp() and "Loaded. Bot farm, online play, puzzles and the arrow are in the tabs" or "Loaded. Waiting for the chess client...", 5)
