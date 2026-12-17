@@ -165,6 +165,10 @@ local Games = {
     [101878803733802] = { Name = 'OVERKILL (match)', Script = 'Games/Overkill.lua', AutoLoad = true },
     -- The Game by Per Games (game 7009714292): the match place from its dump.
     [122160128185618] = { Name = 'The Game', Script = 'Games/TheGame.lua' },
+    -- Airsoft FE by Jetshark Studios (game 2577700536), from its dump's own place id,
+    -- and its mobile place (from the game's own LoadScript).
+    [6792057800] = { Name = 'Airsoft FE', Script = 'Games/AirsoftFE.lua' },
+    [18419341625] = { Name = 'Airsoft FE', Script = 'Games/AirsoftFE.lua' },
 }
 
 -- Whole games by GameId (universe id), for ones whose every place, private
@@ -204,6 +208,8 @@ local GameIds = {
     [10768845402] = { Name = 'RoChess', Script = 'Games/RoChess.lua' },
     -- RoChess! (1 Elo Chess), the newer game.
     [10773907070] = { Name = 'RoChess', Script = 'Games/RoChess.lua' },
+    -- Airsoft FE (game 2577700536): every place and private server alike.
+    [2577700536] = { Name = 'Airsoft FE', Script = 'Games/AirsoftFE.lua' },
     [1335695570] = { Name = 'Ninja Legends', Script = 'Games/NinjaLegends.lua' },
     [10769958564] = { Name = 'Math Wars', Script = 'Games/MathWars.lua' },
     [10774204862] = { Name = 'Volley Bomb', Script = 'Games/VolleyBomb.lua' },
