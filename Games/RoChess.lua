@@ -34,7 +34,8 @@ local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
 local SCRIPT_URL = "https://raw.githubusercontent.com/iamdookie1/Rblx2/main/Games/RoChess.lua"
 
-local Brain = (function()
+local BRAIN_SRC = [==========[return (function(cfg)
+    cfg = type(cfg) == "table" and cfg or {}
     local band, bxor = bit32.band, bit32.bxor
     local clock = os.clock
     local abs, min, max, floor, log = math.abs, math.min, math.max, math.floor, math.log
@@ -255,7 +256,7 @@ local Brain = (function()
     local STM, SCap, SC, SE, SH, S1, S2, SP1, SP2 = {}, {}, {}, {}, {}, {}, {}, {}, {}
     local HH1, HH2 = {}, {}
 
-    local TBITS = 2 ^ 18
+    local TBITS = cfg.ttBits or 2 ^ 18
     local TMASK = TBITS - 1
     local TK1 = table.create(TBITS, -1)
     local TK2 = table.create(TBITS, -1)
@@ -284,13 +285,17 @@ local Brain = (function()
     end
 
     local nodes, deadline, hardDeadline, sliceStart, stopped, canStop = 0, 0, 0, 0, false, false
-    local yieldFn, SLICE = nil, 0.01
+    local yieldFn, SLICE = nil, cfg.slice or 0.01
     local abortReq = false
     local stopFn = nil
     local depthFn = nil
     -- a per-game style: a small, fixed nudge per position in the opening, so each game plays differently
     local noiseSeed, noiseAmp, noiseOn = 0, 0, false
     local MIN_DEPTH = 6
+    -- strict: stop right at the think time (the move from the last finished depth)
+    local strict = false
+    -- searching only some root moves (a helper thread's share)
+    local rootFilter = nil
     local rootBest, rootScore = 0, 0
 
     local function addPiece(sq, p)
@@ -1089,6 +1094,9 @@ local Brain = (function()
                 msc = scores[i]
                 if m == ttMove then break end
             end
+            if ply == 0 and rootFilter and not rootFilter[m] then
+                continue
+            end
             local from = m % 128
             local to = (m // 128) % 128
             local p = board[from]
@@ -1334,7 +1342,7 @@ local Brain = (function()
     local function think(seconds, maxDepth, yielder)
         local start = clock()
         deadline = start + (seconds or 1)
-        hardDeadline = start + max((seconds or 1) * 4, 1.5)
+        hardDeadline = strict and (start + (seconds or 1) + 0.02) or (start + max((seconds or 1) * 4, 1.5))
         sliceStart = start
         yieldFn = yielder
         stopped, canStop, nodes = false, false, 0
@@ -1350,9 +1358,16 @@ local Brain = (function()
             K1[p], K2[p] = 0, 0
         end
         local moves = legalMoves()
+        if rootFilter then
+            local kept = {}
+            for _, m in moves do
+                if rootFilter[m] then kept[#kept + 1] = m end
+            end
+            moves = kept
+        end
         if #moves == 0 then return nil end
         local bestMove, bestScore, doneDepth = moves[1], evaluate(), 0
-        if #moves == 1 then
+        if #moves == 1 and not rootFilter then
             return { best = toUci(bestMove), score = bestScore, depth = 0, nodes = 0 }
         end
         local prev = 0
@@ -1387,7 +1402,7 @@ local Brain = (function()
             if depthFn then
                 pcall(depthFn, toUci(bestMove), sc, d)
             end
-            if d >= MIN_DEPTH then canStop = true end
+            if d >= (strict and 1 or MIN_DEPTH) then canStop = true end
             if abs(sc) > MATE_BOUND and d >= (MATE - abs(sc)) + 1 then break end
             if canStop and clock() - start > (seconds or 1) * 0.6 then break end
         end
@@ -1403,7 +1418,7 @@ local Brain = (function()
 
     local busy = false
 
-    local function analyse(fen, ucis, seconds, maxDepth, yielder, shouldStop, onDepth)
+    local function analyse(fen, ucis, seconds, maxDepth, yielder, shouldStop, onDepth, only)
         while busy do
             if shouldStop and shouldStop() then return nil end
             if yielder then yielder() else return nil end
@@ -1413,8 +1428,15 @@ local Brain = (function()
         stopFn, depthFn = shouldStop, onDepth
         local ok, res = pcall(function()
             if not setPosition(fen, ucis) then return nil end
+            if only then
+                rootFilter = {}
+                for _, m in legalMoves() do
+                    if only[toUci(m)] then rootFilter[m] = true end
+                end
+            end
             return think(seconds, maxDepth, yielder)
         end)
+        rootFilter = nil
         stopFn, depthFn = nil, nil
         busy = false
         if ok then return res end
@@ -1488,6 +1510,8 @@ local Brain = (function()
     return {
         abort = abort,
         legal = legal,
+        setStrict = function(on) strict = on == true end,
+        getStyle = function() return noiseSeed, noiseAmp end,
         setStyle = setStyle,
         isBusy = function() return busy end,
         rank = rank,
@@ -1497,7 +1521,9 @@ local Brain = (function()
         perft = perft,
         START_FEN = START_FEN,
     }
-end)()
+end)(...)
+]==========]
+local Brain = assert(loadstring(BRAIN_SRC, "Brain"))()
 
 --// Variant games (Chess960, three-check, atomic, giveaway, horde, duck, fog, ...): a search that runs
 -- on the game's own variant rules (ReplicatedStorage.Chess.Variants), so every move it picks is legal.
@@ -1837,7 +1863,7 @@ local S = {
     -- assist
     Arrow = false, ArrowThink = 0.6, ArrowTheirs = false, ArrowEngine = "Same as bots",
     -- engine
-    MaxDepth = 64, UseBook = true, Ponder = true, CrossCheck = false, CrossThink = 0.5, Variety = 8, Premove = true,
+    MaxDepth = 64, UseBook = true, Ponder = true, CrossCheck = false, CrossThink = 0.5, Variety = 8, Premove = true, Threads = 3, StrictTime = true,
     -- rewards
     ClaimTasks = false, AutoCrate = false, Crate = "pieces", AntiAfk = true,
     -- script
@@ -2214,6 +2240,286 @@ local function yielder()
 end
 local STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
+--// Threads: helper engines in Actors (Parallel Luau), each searching its share of the moves at the same time \--
+-- Each helper is a full copy of the engine running in its own Actor. A search splits the legal moves: this
+-- thread takes one share, each helper another, all for the same think time; the best score at the deepest
+-- depth every share finished wins. Needs the executor's run_on_actor + create_comm_channel; otherwise 1 thread.
+local Threads = { workers = {}, jobId = 0, results = {}, status = "1 (this one)", supported = nil }
+local WORKER_SRC = [[
+local WID, CID = %d, %s
+local ch = get_comm_channel(CID)
+local Brain = loadstring(%s)({ ttBits = 2 ^ 16, slice = 0.006 })
+local stopId, queue = {}, {}
+local function flush()
+    for i = 1, #queue do
+        ch:Fire(table.unpack(queue[i]))
+    end
+    table.clear(queue)
+end
+ch.Event:Connect(function(kind, a)
+    if kind == "job" and type(a) == "table" and a.w and a.w[WID] then
+        local job = a
+        task.spawn(function()
+            local par = pcall(task.desynchronize)
+            local function y()
+                if par then
+                    task.synchronize()
+                    flush()
+                    task.desynchronize()
+                else
+                    flush()
+                    task.wait()
+                end
+            end
+            local only = {}
+            for _, u in job.w[WID] do
+                only[u] = true
+            end
+            Brain.setStrict(job.strict)
+            Brain.setStyle(job.seed, job.amp)
+            local r = Brain.analyse(job.fen, job.ucis, job.seconds, job.maxDepth, y, function()
+                return stopId[job.id] == true
+            end, function(u, sc, d)
+                queue[#queue + 1] = { "depth", WID, job.id, u, sc, d }
+            end, only)
+            if par then
+                task.synchronize()
+            end
+            flush()
+            ch:Fire("done", WID, job.id, r and r.best, r and r.score, r and r.depth)
+        end)
+    elseif kind == "stop" then
+        stopId[a] = true
+    elseif kind == "ping" then
+        ch:Fire("ready", WID)
+    end
+end)
+ch:Fire("ready", WID)
+]]
+function Threads.onMessage(kind, wid, jobId, u, sc, d)
+    if kind == "ready" then
+        local w = Threads.workers[wid]
+        if w then
+            w.ready, w.missed = true, 0
+        end
+    elseif kind == "depth" then
+        local r = Threads.results[jobId]
+        if r and r[wid] and type(d) == "number" then
+            r[wid][d] = { u, sc }
+        end
+    elseif kind == "done" then
+        local r = Threads.results[jobId]
+        if r then
+            r.done[wid] = true
+        end
+    end
+end
+function Threads.live()
+    local out = {}
+    for i = 1, math.max(0, (S.Threads or 1) - 1) do
+        local w = Threads.workers[i]
+        if w and w.ready and (w.missed or 0) < 2 then
+            out[#out + 1] = w
+        end
+    end
+    return out
+end
+function Threads.refreshStatus()
+    local n = #Threads.live()
+    if (S.Threads or 1) <= 1 then
+        Threads.status = "1 (this one)"
+    elseif Threads.supported == false then
+        Threads.status = "1: your executor can't run helper threads (needs run_on_actor)"
+    elseif n == 0 then
+        Threads.status = "Starting " .. (S.Threads - 1) .. " helper threads..."
+    else
+        Threads.status = ("%d running (this one + %d helpers)"):format(n + 1, n)
+    end
+end
+function Threads.start()
+    local want = math.max(0, (S.Threads or 1) - 1)
+    if want == 0 or Threads.supported == false then
+        Threads.refreshStatus()
+        return
+    end
+    if typeof(run_on_actor) ~= "function" or typeof(create_comm_channel) ~= "function" or typeof(loadstring) ~= "function" then
+        Threads.supported = false
+        Threads.refreshStatus()
+        return
+    end
+    if not Threads.channel then
+        local ok, id, ch = pcall(create_comm_channel)
+        if not ok or ch == nil then
+            Threads.supported = false
+            Threads.refreshStatus()
+            return
+        end
+        Threads.cid, Threads.channel = id, ch
+        Threads.conn = ch.Event:Connect(Threads.onMessage)
+    end
+    local cidLit = type(Threads.cid) == "number" and tostring(Threads.cid) or ("%q"):format(tostring(Threads.cid))
+    for i = 1, want do
+        if not Threads.workers[i] then
+            local actor = Instance.new("Actor")
+            actor.Name = "Worker"
+            local okP = pcall(function()
+                actor.Parent = game:GetService("ReplicatedFirst")
+            end)
+            if not okP then
+                actor.Parent = workspace
+            end
+            local w = { id = i, actor = actor, ready = false, missed = 0 }
+            Threads.workers[i] = w
+            local src = WORKER_SRC:format(i, cidLit, ("%q"):format(BRAIN_SRC))
+            local ok, err = pcall(run_on_actor, actor, src)
+            if not ok then
+                w.err = tostring(err)
+            end
+        end
+    end
+    Threads.refreshStatus()
+    task.delay(4, function()
+        if #Threads.live() == 0 and (S.Threads or 1) > 1 and alive() then
+            Threads.supported = false
+        end
+        Threads.refreshStatus()
+    end)
+end
+function Threads.stopAll()
+    for _, w in Threads.workers do
+        pcall(function()
+            w.actor:Destroy()
+        end)
+    end
+    Threads.workers = {}
+    if Threads.conn then
+        Threads.conn:Disconnect()
+        Threads.conn = nil
+    end
+end
+Brain.setStrict(S.StrictTime ~= false)
+onCleanup(Threads.stopAll)
+task.defer(function()
+    pcall(Threads.start)
+end)
+-- one search split over this thread and the helpers; nil when there are no helpers (or nothing to split)
+function Threads.search(fen, ucis, seconds, maxDepth, stopIf)
+    local live = Threads.live()
+    if #live == 0 or not Threads.channel then
+        return nil
+    end
+    local moves = Brain.legal(fen, ucis, yielder)
+    if type(moves) ~= "table" or #moves < 3 then
+        return nil
+    end
+    local parts = math.min(#live + 1, #moves)
+    local shares = {}
+    for i = 1, parts do
+        shares[i] = {}
+    end
+    -- the previous best for this position (if any) goes to this thread; the rest round robin
+    local hint = Threads.hint and Threads.hint[fen .. "|" .. #ucis]
+    if hint and table.find(moves, hint) then
+        table.remove(moves, table.find(moves, hint))
+        table.insert(moves, 1, hint)
+    end
+    for i, u in moves do
+        table.insert(shares[((i - 1) % parts) + 1], u)
+    end
+    Threads.jobId += 1
+    local id = Threads.jobId
+    local seed, amp = 0, 0
+    if Brain.getStyle then
+        seed, amp = Brain.getStyle()
+    end
+    local job = { id = id, fen = fen, ucis = ucis, seconds = seconds, maxDepth = maxDepth, strict = S.StrictTime, seed = seed, amp = amp, w = {} }
+    local res = { done = {}, [0] = {} }
+    local used = {}
+    for k = 2, parts do
+        local w = live[k - 1]
+        job.w[w.id] = shares[k]
+        res[w.id] = {}
+        used[#used + 1] = w
+    end
+    Threads.results[id] = res
+    Threads.channel:Fire("job", job)
+    local mainOnly = {}
+    for _, u in shares[1] do
+        mainOnly[u] = true
+    end
+    local mr = Brain.analyse(fen, ucis, seconds, maxDepth, yielder, stopIf, function(u, sc, d)
+        res[0][d] = { u, sc }
+    end, mainOnly)
+    -- the helpers started a frame later: give them that frame to finish, then stop them
+    local untilT = os.clock() + 0.1
+    while os.clock() < untilT do
+        local all = true
+        for _, w in used do
+            if not res.done[w.id] then
+                all = false
+            end
+        end
+        if all then
+            break
+        end
+        task.wait()
+    end
+    Threads.channel:Fire("stop", id)
+    Threads.results[id] = nil
+    -- combine: the deepest depth every share finished, best score there (a found mate wins outright)
+    local function deepest(t)
+        local m = 0
+        for d in t do
+            if type(d) == "number" and d > m then
+                m = d
+            end
+        end
+        return m
+    end
+    local D, missing = deepest(res[0]), false
+    for _, w in used do
+        local dw = deepest(res[w.id])
+        if dw == 0 then
+            missing = true
+            w.missed = (w.missed or 0) + 1
+        else
+            w.missed = 0
+            D = math.min(D, dw)
+        end
+    end
+    if missing or D == 0 then
+        -- a helper didn't answer: don't trust a split result, search everything here
+        Threads.refreshStatus()
+        local r = Brain.analyse(fen, ucis, seconds, maxDepth, yielder, stopIf)
+        return r
+    end
+    local best
+    for key, t in res do
+        if key ~= "done" then
+            local e = t[D]
+            if e and (not best or e[2] > best[2]) then
+                best = e
+            end
+            local dd = deepest(t)
+            local deep = t[dd]
+            if deep and deep[2] > 99000 and (not best or deep[2] > best[2]) then
+                best = deep
+            end
+        end
+    end
+    if not best then
+        return mr
+    end
+    Threads.hint = { [fen .. "|" .. #ucis] = best[1] }
+    local out = { best = best[1], score = best[2], depth = D, threads = parts }
+    if math.abs(best[2]) > 99000 then
+        local plies = 100000 - math.abs(best[2])
+        local m2 = (plies + 1) // 2
+        out.mate = best[2] > 0 and m2 or -m2
+    end
+    return out
+end
+
 -- the game's opening book (the one its bots use): good opening moves straight away
 local function bookMove(fen, ucis)
     if not S.UseBook or #ucis >= 24 or (fen ~= nil and fen ~= STANDARD_FEN) then
@@ -2324,10 +2630,15 @@ local function analyse(s, seconds, opts)
         local onDepth = opts.onDepth and function(uci, score, depth)
             opts.onDepth(uci, score * stm, depth)
         end
-        local r = Brain.analyse(fen, table.clone(ucis), seconds, opts.maxDepth or S.MaxDepth, yielder, opts.stopIf, onDepth)
+        local r
+        if not opts.single and not onDepth and (S.Threads or 1) > 1 then
+            r = Threads.search(fen, table.clone(ucis), seconds, opts.maxDepth or S.MaxDepth, opts.stopIf)
+        end
+        r = r or Brain.analyse(fen, table.clone(ucis), seconds, opts.maxDepth or S.MaxDepth, yielder, opts.stopIf, onDepth)
         if type(r) == "table" and r.best then
             -- the built-in engine scores for the side to move; show it from White's side like the game
-            res = { best = r.best, score = (r.score or 0) * stm, mate = r.mate and r.mate * stm, depth = r.depth, src = "built-in" }
+            res = { best = r.best, score = (r.score or 0) * stm, mate = r.mate and r.mate * stm, depth = r.depth,
+                src = (r.threads and r.threads > 1) and ("built-in x" .. r.threads) or "built-in" }
         end
     end)
     Think.busy[key] = nil
@@ -2978,18 +3289,7 @@ task.spawn(function()
                     local engine = S.ArrowEngine == "Same as bots" and S.BotEngine or S.ArrowEngine
                     local color = mine and Color3.fromRGB(90, 170, 255) or Color3.fromRGB(255, 95, 95)
                     local ucisNow = table.move(s.ucis, 1, ply, 1, {})
-                    local res = analyse(s, S.ArrowThink, {
-                        engine = engine, ply = s.kind == "analysis" and ply or nil,
-                        -- the arrow moves to the better move as soon as each deeper search finishes
-                        onDepth = function(uci, score, depth)
-                            if lastKey == key and S.Arrow and depth >= 1 then
-                                if Arrows.dookieBest ~= uci then
-                                    showArrow("dookieBest", uci, color, mine and 0.15 or 0.25)
-                                end
-                                Stats.Eval = ("%s%s  %+.2f  (thinking, depth %d)"):format(mine and "" or "they: ", sanOf(s, ucisNow, uci), score / 100, depth)
-                            end
-                        end,
-                    })
+                    local res = analyse(s, S.ArrowThink, { engine = engine, ply = s.kind == "analysis" and ply or nil })
                     local now = findApp()
                     if res and res.best and now and now.session == s and lastKey == key and S.Arrow then
                         showArrow("dookieBest", res.best, color, mine and 0.15 or 0.25)
@@ -3333,6 +3633,23 @@ do
     toggle(E, "Ponder", "Think on their time", "Works out its answer to their likely move while they think: when they play it, the deep answer is ready at once")
     toggle(E, "Premove", "Premoves", "When the opponent has only one legal move, shows (purple arrow) and plays your answer right away")
     slider(E, "Variety", "Mix it up (a new style each game, 0 = off)", 0, 20, 1, "")
+    toggle(E, "StrictTime", "Exact think time", "Stops right at the think time and shows only the move it settled on (off: may run a bit over to finish a depth)", function(on)
+        Brain.setStrict(on)
+    end)
+    E:AddDropdown("Threads", {
+        Text = "Threads (engines thinking at once)", Values = { "1", "2", "3", "4", "6", "8" }, Default = tostring(S.Threads or 1),
+        Callback = function(v)
+            set("Threads", tonumber(v) or 1)
+            if (tonumber(v) or 1) > 1 then
+                task.spawn(Threads.start)
+            else
+                Threads.refreshStatus()
+            end
+        end,
+    })
+    status(E, function()
+        return "Threads: " .. Threads.status
+    end)
     button(E, "Start a bot game now", startBotGame)
     button(E, "Play the best move once", function()
         local s = session()
