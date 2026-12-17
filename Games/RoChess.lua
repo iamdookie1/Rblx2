@@ -286,6 +286,7 @@ local Brain = (function()
     local nodes, deadline, hardDeadline, sliceStart, stopped, canStop = 0, 0, 0, 0, false, false
     local yieldFn, SLICE = nil, 0.01
     local abortReq = false
+    local stopFn = nil
     local MIN_DEPTH = 6
     local rootBest, rootScore = 0, 0
 
@@ -886,7 +887,7 @@ local Brain = (function()
 
     local function poll()
         local now = clock()
-        if abortReq or (canStop and now >= deadline) or now >= hardDeadline then
+        if abortReq or (canStop and now >= deadline) or now >= hardDeadline or (stopFn and stopFn()) then
             stopped = true
             return
         end
@@ -1392,15 +1393,19 @@ local Brain = (function()
 
     local busy = false
 
-    local function analyse(fen, ucis, seconds, maxDepth, yielder)
+    local function analyse(fen, ucis, seconds, maxDepth, yielder, shouldStop)
         while busy do
+            if shouldStop and shouldStop() then return nil end
             if yielder then yielder() else return nil end
         end
+        if shouldStop and shouldStop() then return nil end
         busy = true
+        stopFn = shouldStop
         local ok, res = pcall(function()
             if not setPosition(fen, ucis) then return nil end
             return think(seconds, maxDepth, yielder)
         end)
+        stopFn = nil
         busy = false
         if ok then return res end
         return nil
@@ -2062,10 +2067,54 @@ local function arrowGone(name)
     local board = a and a.board
     return Arrows[name] ~= nil and type(board) == "table" and type(board.arrows) == "table" and board.arrows[name] == nil
 end
+-- duck chess: light up the square the duck should go to (the class method, like the arrows)
+local Tints = {}
+local function rawSetTint(board, name, sq, color, alpha)
+    local f
+    local mt = getmetatable(board)
+    if type(mt) == "table" then
+        local cls = type(mt.__index) == "table" and mt.__index or mt
+        f = rawget(cls, "setTint")
+    end
+    if type(f) ~= "function" then
+        f = board.setTint
+    end
+    if type(f) ~= "function" then
+        return false
+    end
+    return (pcall(f, board, name, sq, color, alpha))
+end
+local DUCK_TINT = Color3.fromRGB(80, 230, 120)
+local function showDuck(uci)
+    local a = findApp()
+    local board = a and a.board
+    if not board then
+        return
+    end
+    local at = type(uci) == "string" and uci:match(",(%a%d)$")
+    local okD, sq = false, nil
+    if at and Mods.Engine then
+        okD, sq = pcall(Mods.Engine.algToIndex64, at)
+    end
+    if okD and sq then
+        if rawSetTint(board, "dookieDuck", sq, DUCK_TINT, 0.35) then
+            Tints.dookieDuck = sq
+        end
+    elseif Tints.dookieDuck then
+        rawSetTint(board, "dookieDuck", nil)
+        Tints.dookieDuck = nil
+    end
+end
+local function duckGone()
+    local a = findApp()
+    local board = a and a.board
+    return Tints.dookieDuck ~= nil and type(board) == "table" and (type(board.tints) ~= "table" or board.tints.dookieDuck == nil)
+end
 local function clearArrows()
     for name in pairs(Arrows) do
         showArrow(name, nil)
     end
+    showDuck(nil)
 end
 onCleanup(clearArrows)
 
@@ -2107,6 +2156,10 @@ local function describe(res)
 end
 local function sanOf(s, ucis, uci)
     if s.variant then
+        local mv, duck = tostring(uci):match("^([^,]+),(%a%d)$")
+        if mv then
+            return mv .. "  (duck to " .. duck .. ")"
+        end
         return uci
     end
     local E = Mods.Engine
@@ -2213,7 +2266,7 @@ local function analyse(s, seconds, opts)
                 end
             end
         end
-        local r = Brain.analyse(fen, table.clone(ucis), seconds, opts.maxDepth or S.MaxDepth, yielder)
+        local r = Brain.analyse(fen, table.clone(ucis), seconds, opts.maxDepth or S.MaxDepth, yielder, opts.stopIf)
         if type(r) == "table" and r.best then
             -- the built-in engine scores for the side to move; show it from White's side like the game
             local stm = fenSide(fen) * ((#ucis % 2 == 0) and 1 or -1)
@@ -2352,14 +2405,26 @@ local function chooseMove(s, think, opts)
                     end
                 end
                 if #pool > 0 then
-                    local pick = math.random() * total
+                    local pick, alt = math.random() * total, pool[#pool].uci
                     for _, it in ipairs(pool) do
                         pick -= it.w
                         if pick <= 0 then
-                            return it.uci, res, true
+                            alt = it.uci
+                            break
                         end
                     end
-                    return pool[#pool].uci, res, true
+                    -- a 3-ply look can miss a mate or a lost piece a bit further on: check both moves deeper
+                    local sure = Brain.rank(fen, ucis, 5, math.clamp(think * 0.5, 0.25, 1.2), yielder, { [alt] = true, [move] = true })
+                    if type(sure) == "table" and #sure == 2 then
+                        local a, b = sure[1], sure[2]
+                        local altScore = (a.uci == alt) and a.score or b.score
+                        local bestScore = (a.uci == move) and a.score or b.score
+                        if altScore > -50000 and altScore >= bestScore - margin - 40 then
+                            return alt, res, true
+                        end
+                    end
+                    -- not sure it's safe: play the real move
+                    return move, res, false
                 end
             end
         end
@@ -2382,17 +2447,14 @@ local function ponder(s, seconds)
     Ponder.key = key
     Ponder.running = true
     task.spawn(function()
-        analyse(s, seconds)
+        -- stops itself the moment the opponent moves (or the game ends), even if it was still queued
+        pcall(analyse, s, seconds, {
+            noCache = true,
+            stopIf = function()
+                return not alive() or s.over or #s.ucis ~= ply
+            end,
+        })
         Ponder.running = false
-    end)
-    -- stop it the moment the opponent moves
-    task.spawn(function()
-        while alive() and Ponder.running and not s.over and #s.ucis == ply do
-            task.wait(0.03)
-        end
-        if Ponder.running and Brain.abort then
-            Brain.abort()
-        end
     end)
 end
 
@@ -2775,6 +2837,7 @@ task.spawn(function()
             if key ~= lastKey then
                 lastKey = key
                 showArrow("dookieBest", nil)
+                showDuck(nil)
                 local mine = s.kind == "analysis" or (type(s.isMyTurn) == "function" and s:isMyTurn())
                 if mine or S.ArrowTheirs then
                     local engine = S.ArrowEngine == "Same as bots" and S.BotEngine or S.ArrowEngine
@@ -2783,6 +2846,9 @@ task.spawn(function()
                     if res and res.best and now and now.session == s and lastKey == key and S.Arrow then
                         local color = mine and Color3.fromRGB(90, 170, 255) or Color3.fromRGB(255, 95, 95)
                         showArrow("dookieBest", res.best, color, mine and 0.15 or 0.25)
+                        if mine then
+                            showDuck(res.best)
+                        end
                         local ucis = table.move(s.ucis, 1, ply, 1, {})
                         Stats.Eval = ("%s%s  %s  (%s, depth %s)"):format(mine and "" or "they: ", sanOf(s, ucis, res.best), describe(res), res.src or "?", tostring(res.depth or "?"))
                     end
@@ -2792,11 +2858,21 @@ task.spawn(function()
                 local uci = Arrows.dookieBest
                 Arrows.dookieBest = nil
                 showArrow("dookieBest", uci, Color3.fromRGB(90, 170, 255), 0.15)
+            elseif duckGone() then
+                local sq = Tints.dookieDuck
+                Tints.dookieDuck = nil
+                local a2 = findApp()
+                if a2 and a2.board and rawSetTint(a2.board, "dookieDuck", sq, DUCK_TINT, 0.35) then
+                    Tints.dookieDuck = sq
+                end
             end
         else
             lastKey = nil
             if Arrows.dookieBest then
                 showArrow("dookieBest", nil)
+            end
+            if Tints.dookieDuck then
+                showDuck(nil)
             end
         end
         task.wait(0.1)
