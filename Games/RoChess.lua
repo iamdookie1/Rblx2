@@ -23,6 +23,8 @@
 -- since your last move. So in online games this script only thinks with its own engine, draws its
 -- arrow with BoardView's own method (not the board's reporting copy), plays through board:commit
 -- like a finger does, counts a couple of inputs per move and never calls app.debug.
+-- The game's engine check hands the game's Bot the same position flipped (board mirrored, colours
+-- swapped): a different FEN, so the client's check never matches, and the move is flipped back.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -275,14 +277,15 @@ local Brain = (function()
         HIST[c][0] = 0
     end
     local K1, K2 = {}, {}
-    local ML, MS = {}, {}
+    local ML, MS, QT, SEV = {}, {}, {}, {}
     for p = 0, MAXPLY + 2 do
-        ML[p], MS[p] = {}, {}
+        ML[p], MS[p], QT[p], SEV[p] = {}, {}, {}, 0
         K1[p], K2[p] = 0, 0
     end
 
     local nodes, deadline, hardDeadline, sliceStart, stopped, canStop = 0, 0, 0, 0, false, false
     local yieldFn, SLICE = nil, 0.01
+    local abortReq = false
     local MIN_DEPTH = 6
     local rootBest, rootScore = 0, 0
 
@@ -374,6 +377,107 @@ local Brain = (function()
             end
         end
         return false
+    end
+
+    -- static exchange: does this move win at least `threshold` once all captures on its square are played out?
+    local SEEV = { 100, 320, 330, 500, 950, 20000 }
+    local function leastAttacker(sq, by)
+        local a
+        if by == 0 then
+            a = sq - 15
+            if band(a, 0x88) == 0 and board[a] == 1 then return a, 1 end
+            a = sq - 17
+            if band(a, 0x88) == 0 and board[a] == 1 then return a, 1 end
+        else
+            a = sq + 15
+            if band(a, 0x88) == 0 and board[a] == 9 then return a, 1 end
+            a = sq + 17
+            if band(a, 0x88) == 0 and board[a] == 9 then return a, 1 end
+        end
+        local o = by * 8
+        local kn = 2 + o
+        for i = 1, 8 do
+            a = sq + OFF_N[i]
+            if band(a, 0x88) == 0 and board[a] == kn then return a, 2 end
+        end
+        local bi, rk, qn = 3 + o, 4 + o, 5 + o
+        local queen
+        for i = 1, 4 do
+            local d = OFF_B[i]
+            a = sq + d
+            while band(a, 0x88) == 0 do
+                local q = board[a]
+                if q ~= 0 then
+                    if q == bi then return a, 3 end
+                    if q == qn and not queen then queen = a end
+                    break
+                end
+                a += d
+            end
+        end
+        for i = 1, 4 do
+            local d = OFF_R[i]
+            a = sq + d
+            while band(a, 0x88) == 0 do
+                local q = board[a]
+                if q ~= 0 then
+                    if q == rk then return a, 4 end
+                    if q == qn and not queen then queen = a end
+                    break
+                end
+                a += d
+            end
+        end
+        if queen then return queen, 5 end
+        local kg = 6 + o
+        for i = 1, 8 do
+            a = sq + OFF_K[i]
+            if band(a, 0x88) == 0 and board[a] == kg then return a, 6 end
+        end
+        return nil
+    end
+    local SEE_SQ, SEE_PC = {}, {}
+    local function seeGE(m, threshold)
+        local from = m % 128
+        local to = (m // 128) % 128
+        local flag = m // 131072
+        if flag == 3 then return threshold <= 0 end
+        local victim = board[to]
+        local swap = (victim ~= 0 and SEEV[victim % 8] or (flag == 2 and 100 or 0)) - threshold
+        if swap < 0 then return false end
+        local mover = board[from]
+        swap = SEEV[mover % 8] - swap
+        if swap <= 0 then return true end
+        local n = 1
+        SEE_SQ[1], SEE_PC[1] = from, mover
+        board[from] = 0
+        if flag == 2 then
+            n = 2
+            local capSq = mover < 8 and to - 16 or to + 16
+            SEE_SQ[2], SEE_PC[2] = capSq, board[capSq]
+            board[capSq] = 0
+        end
+        local stm = mover > 8 and 1 or 0
+        local res = 1
+        while true do
+            stm = 1 - stm
+            local asq, at = leastAttacker(to, stm)
+            if not asq then break end
+            res = 1 - res
+            if at == 6 then
+                if leastAttacker(to, 1 - stm) then res = 1 - res end
+                break
+            end
+            swap = SEEV[at] - swap
+            if swap < res then break end
+            n += 1
+            SEE_SQ[n], SEE_PC[n] = asq, board[asq]
+            board[asq] = 0
+        end
+        for i = n, 1, -1 do
+            board[SEE_SQ[i]] = SEE_PC[i]
+        end
+        return res == 1
     end
 
     local function makeMove(m)
@@ -494,6 +598,8 @@ local Brain = (function()
     end
 
     local GL, GS, GN, GPly
+    local GCounter = 0
+    local COUNTER = table.create(16384, 0)
 
     local function addCap(from, to, p, victim, promo)
         GN += 1
@@ -509,6 +615,8 @@ local Brain = (function()
             GS[GN] = 900000
         elseif m == K2[GPly] then
             GS[GN] = 800000
+        elseif m == GCounter then
+            GS[GN] = 700000
         else
             GS[GN] = HIST[p][to]
         end
@@ -778,7 +886,7 @@ local Brain = (function()
 
     local function poll()
         local now = clock()
-        if (canStop and now >= deadline) or now >= hardDeadline then
+        if abortReq or (canStop and now >= deadline) or now >= hardDeadline then
             stopped = true
             return
         end
@@ -842,7 +950,7 @@ local Brain = (function()
             local victim = board[to]
             local gain = victim ~= 0 and PVAL[victim % 8] or 100
             if promo ~= 0 then gain += 800 end
-            if stand + gain + 200 > alpha then
+            if stand + gain + 200 > alpha and (promo ~= 0 or (victim ~= 0 and PVAL[victim % 8] >= PVAL[board[m % 128] % 8]) or seeGE(m, 0)) then
                 makeMove(m)
                 if attacked(kingSq[1 - side], side) then
                     unmakeMove()
@@ -864,7 +972,7 @@ local Brain = (function()
         local row = HIST[p]
         local v = row[to] + bonus
         row[to] = v
-        if v > 400000 then
+        if v > 400000 or v < -400000 then
             for c = 0, 15 do
                 local r = HIST[c]
                 for s = 0, 127 do
@@ -907,6 +1015,8 @@ local Brain = (function()
         end
         local ev = 0
         if not inCheck then ev = evaluate() end
+        SEV[ply] = inCheck and -INF or ev
+        local improving = not inCheck and ply >= 2 and ev > SEV[ply - 2]
         if not pv and not inCheck and abs(beta) < MATE_BOUND then
             if depth <= 6 and ev - 85 * depth >= beta then return ev end
             if doNull and depth >= 3 and ev >= beta and hasPieces(side) then
@@ -923,26 +1033,69 @@ local Brain = (function()
         end
         if pv and ttMove == 0 and depth >= 5 then depth -= 1 end
         local list, scores = ML[ply], MS[ply]
-        local n = gen(list, scores, false, ply)
+        local prev = sp > 0 and STM[sp] or 0
+        GCounter = prev ~= 0 and COUNTER[prev % 16384] or 0
+        -- the stored best move is tried before any move is generated: it often ends the node by itself
         if ttMove ~= 0 then
-            for i = 1, n do
-                if list[i] == ttMove then
-                    scores[i] = 100000000
-                    break
-                end
+            local tf, tt = ttMove % 128, (ttMove // 128) % 128
+            local tp, tq = board[tf], board[tt]
+            if tp == 0 or (tp > 8) ~= (side == 1) or (tq ~= 0 and (tq > 8) == (side == 1)) or tq % 8 == 6 then
+                ttMove = 0
             end
         end
+        local n, i, generated = 0, 0, false
         local futile = not pv and not inCheck and depth <= 3 and ev + 90 + 110 * depth <= alpha
         local lmpLimit = 3 + depth * depth * 2
+        local quiets = QT[ply]
+        local nq = 0
         local best, bestMove, legal = -INF, 0, 0
         local origAlpha = alpha
-        for i = 1, n do
-            local m = pick(list, scores, i, n)
+        local useTT = ttMove ~= 0
+        while true do
+            local m, msc
+            if useTT then
+                useTT = false
+                m, msc = ttMove, 100000000
+            else
+                if not generated then
+                    generated = true
+                    n = gen(list, scores, false, ply)
+                    for k = 1, n do
+                        local mk = list[k]
+                        if mk == ttMove then
+                            scores[k] = -100000000
+                        else
+                            local sc = scores[k]
+                            if sc >= 1000000 and sc < 1500000 then
+                                -- a capture of a cheaper piece that loses material goes after the quiet moves
+                                local victim = board[(mk // 128) % 128]
+                                if victim ~= 0 and PVAL[victim % 8] < PVAL[board[mk % 128] % 8] and not seeGE(mk, 0) then
+                                    scores[k] = -1000000 + PVAL[victim % 8]
+                                end
+                            end
+                        end
+                    end
+                end
+                i += 1
+                if i > n then break end
+                m = pick(list, scores, i, n)
+                msc = scores[i]
+                if m == ttMove then break end
+            end
             local from = m % 128
             local to = (m // 128) % 128
             local p = board[from]
             local flag = m // 131072
             local quiet = board[to] == 0 and (m // 16384) % 8 == 0 and flag ~= 2
+            local seeBad = false
+            if not pv and not inCheck and legal >= 1 and best > -MATE_BOUND and m ~= ttMove then
+                if quiet then
+                    if depth <= 3 then seeBad = not seeGE(m, -60 * depth * depth) end
+                elseif depth <= 5 and msc < 0 then
+                    -- only captures already found to lose material
+                    seeBad = not seeGE(m, -120 * depth)
+                end
+            end
             makeMove(m)
             if attacked(kingSq[1 - side], side) then
                 unmakeMove()
@@ -950,10 +1103,12 @@ local Brain = (function()
                 legal += 1
                 local gives = attacked(kingSq[side], 1 - side)
                 local skip = false
-                if quiet and not gives and not inCheck and legal > 1 and best > -MATE_BOUND then
-                    if futile then
+                if not gives and not inCheck and legal > 1 and best > -MATE_BOUND then
+                    if quiet and futile then
                         skip = true
-                    elseif not pv and depth <= 4 and legal > lmpLimit then
+                    elseif quiet and not pv and depth <= 4 and legal > lmpLimit then
+                        skip = true
+                    elseif seeBad then
                         skip = true
                     end
                 end
@@ -968,7 +1123,8 @@ local Brain = (function()
                         if depth >= 3 and quiet and not inCheck and not gives and m ~= K1[ply] and m ~= K2[ply] then
                             r = LMR[min(depth, 64)][min(legal, 64)]
                             if pv then r -= 1 end
-                            if HIST[p][to] > 20000 then r -= 1 end
+                            local hs = HIST[p][to]
+                            if hs > 20000 then r -= 1 elseif hs < -20000 then r += 1 end
                             if r < 0 then r = 0 end
                             if r > depth - 2 then r = depth - 2 end
                         end
@@ -982,6 +1138,10 @@ local Brain = (function()
                     end
                     unmakeMove()
                     if stopped then return 0 end
+                    if quiet then
+                        nq += 1
+                        quiets[nq] = m
+                    end
                     if sc > best then
                         best, bestMove = sc, m
                         if sc > alpha then
@@ -995,7 +1155,15 @@ local Brain = (function()
                                         K2[ply] = K1[ply]
                                         K1[ply] = m
                                     end
-                                    bumpHistory(p, to, depth * depth)
+                                    local bonus = depth * depth
+                                    bumpHistory(p, to, bonus)
+                                    -- the quiet moves tried before it didn't work: try them later next time
+                                    for j = 1, nq - 1 do
+                                        local q = quiets[j]
+                                        local qf = q % 128
+                                        bumpHistory(board[qf], (q // 128) % 128, -bonus)
+                                    end
+                                    if prev ~= 0 then COUNTER[prev % 16384] = m end
                                 end
                                 break
                             end
@@ -1162,6 +1330,7 @@ local Brain = (function()
         sliceStart = start
         yieldFn = yielder
         stopped, canStop, nodes = false, false, 0
+        abortReq = false
         maxDepth = maxDepth or 64
         for c = 0, 15 do
             local row = HIST[c]
@@ -1237,7 +1406,51 @@ local Brain = (function()
         return nil
     end
 
+    -- every legal move with a short-search score for the side to move (best first)
+    local function rank(fen, ucis, depth, seconds, yielder, only)
+        while busy do
+            if yielder then yielder() else return nil end
+        end
+        busy = true
+        local ok, res = pcall(function()
+            if not setPosition(fen, ucis) then return nil end
+            local start = clock()
+            deadline = start + (seconds or 0.5)
+            hardDeadline = deadline
+            sliceStart = start
+            yieldFn = yielder
+            stopped, canStop, nodes = false, true, 0
+            abortReq = false
+            local out = {}
+            for _, m in ipairs(legalMoves()) do
+                if only and not only[toUci(m)] then continue end
+                makeMove(m)
+                local sc = -negamax(max(0, (depth or 3) - 1), -INF, INF, 1, true)
+                unmakeMove()
+                if stopped then break end
+                out[#out + 1] = { uci = toUci(m), score = sc }
+            end
+            yieldFn = nil
+            table.sort(out, function(a, b)
+                return a.score > b.score
+            end)
+            return out
+        end)
+        busy = false
+        yieldFn = nil
+        if ok then return res end
+        return nil
+    end
+
+    -- stop the running search now (it returns what it has)
+    local function abort()
+        if busy then abortReq = true end
+    end
+
     return {
+        abort = abort,
+        isBusy = function() return busy end,
+        rank = rank,
         analyse = analyse,
         setPosition = setPosition,
         think = think,
@@ -1246,8 +1459,8 @@ local Brain = (function()
     }
 end)()
 
---// Variant games (Chess960, three-check, atomic, giveaway, horde, ...): a small search that runs on
--- the game's own variant rules (ReplicatedStorage.Chess.Variants), so every variant plays legally.
+--// Variant games (Chess960, three-check, atomic, giveaway, horde, duck, fog, ...): a search that runs
+-- on the game's own variant rules (ReplicatedStorage.Chess.Variants), so every move it picks is legal.
 local VBrain = {}
 do
     local VAL = { 100, 315, 330, 500, 920, 0 }
@@ -1257,8 +1470,11 @@ do
         local f, r = (i - 1) % 8, (i - 1) // 8
         CENTER[i] = 3.5 - math.max(math.abs(f - 3.5), math.abs(r - 3.5))
     end
-    function VBrain.analyse(V, E, variant, startFen, ucis, seconds, maxDepth)
-        local okE, e = pcall(V.newEngine, variant, startFen or V.STANDARD_FEN)
+    local MATE = 90000
+
+    -- fen/ucis: the position. Fog: the fog view (hidden squares empty). Duck: the answer is "move,duck".
+    function VBrain.analyse(V, E, variant, fen, ucis, seconds, maxDepth)
+        local okE, e = pcall(V.newEngine, variant, fen or V.STANDARD_FEN)
         if not okE or type(e) ~= "table" then
             return nil
         end
@@ -1269,12 +1485,20 @@ do
             end
             e:makeMove(m)
         end
-        local anti = type(e.def) == "table" and e.def.royal == "none"
-        local deadline = os.clock() + (seconds or 1)
+        local def = type(e.def) == "table" and e.def or {}
+        local anti = def.royal == "none"
+        local fog = def.fog == true
+        local duck = def.duck == true
+        local forced = def.forcedCapture == true
+        local start = os.clock()
+        local deadline = start + (seconds or 1)
+        local hard = start + (seconds or 1) * 1.5 + 0.2
         local slice = os.clock()
         local stopped = false
         local nodes = 0
-        local MATE = 90000
+        -- in fog the enemy king may be out of sight: only a king that was seen can be captured
+        local seenKing = { [1] = e:kingOf(1) ~= nil, [-1] = e:kingOf(-1) ~= nil }
+
         local function evalSide()
             local b = e:boardArray()
             local sc = 0
@@ -1301,6 +1525,14 @@ do
             return sc * e.side
         end
         local function terminal()
+            if fog then
+                for _, sd in ipairs({ 1, -1 }) do
+                    if seenKing[sd] and e:kingOf(sd) == nil then
+                        return sd == e.side and -MATE or MATE
+                    end
+                end
+                return nil
+            end
             local ok, st, winner = pcall(e.status, e)
             if not ok or st == nil or st == "ongoing" then
                 return nil
@@ -1310,12 +1542,15 @@ do
             end
             return winner == e.side and MATE or -MATE
         end
+        local function isCap(m)
+            local ok, cap = pcall(V.isCapture, e, m)
+            return ok and cap
+        end
         local function ordered()
             local list = e:legalMoves()
             local caps, quiet = {}, {}
             for _, m in ipairs(list) do
-                local okC, cap = pcall(V.isCapture, e, m)
-                if okC and cap then
+                if isCap(m) then
                     caps[#caps + 1] = m
                 else
                     quiet[#quiet + 1] = m
@@ -1326,39 +1561,91 @@ do
             end
             return caps
         end
-        local function search(depth, alpha, beta, ply)
+        local function tick()
             nodes += 1
             if os.clock() - slice > 0.008 then
-                if os.clock() > deadline then
+                if os.clock() > hard then
                     stopped = true
-                    return 0
+                    return
                 end
                 task.wait()
                 slice = os.clock()
             end
-            local t = terminal()
-            if t then
-                if t > 0 then
-                    return t - ply
-                elseif t < 0 then
-                    return t + ply
-                end
+        end
+        local function scoreTerminal(t, ply)
+            if t > 0 then
+                return t - ply
+            elseif t < 0 then
+                return t + ply
+            end
+            return 0
+        end
+        -- after a move: same side still to move (double move) keeps the sign
+        local function child(fn, before, depth, alpha, beta, ply, ...)
+            if e.side == before then
+                return fn(depth, alpha, beta, ply, ...)
+            end
+            return -fn(depth, -beta, -alpha, ply, ...)
+        end
+        local function qsearch(_, alpha, beta, ply, qd)
+            tick()
+            if stopped then
                 return 0
             end
+            local t = terminal()
+            if t then
+                return scoreTerminal(t, ply)
+            end
+            local stand = evalSide()
+            if forced or qd >= 4 then
+                return stand
+            end
+            if stand >= beta then
+                return stand
+            end
+            if stand > alpha then
+                alpha = stand
+            end
+            for _, m in ipairs(e:legalMoves()) do
+                if isCap(m) and E.moveFlag(m) ~= V.F_DROP then
+                    local before = e.side
+                    e:makeMove(m)
+                    local sc = child(qsearch, before, 0, alpha, beta, ply + 1, qd + 1)
+                    e:undoMove()
+                    if stopped then
+                        return 0
+                    end
+                    if sc > alpha then
+                        if sc >= beta then
+                            return sc
+                        end
+                        alpha = sc
+                    end
+                end
+            end
+            return alpha
+        end
+        local function search(depth, alpha, beta, ply)
+            tick()
+            if stopped then
+                return 0
+            end
+            local t = terminal()
+            if t then
+                return scoreTerminal(t, ply)
+            end
             if depth <= 0 then
-                return evalSide()
+                return qsearch(0, alpha, beta, ply, 0)
             end
             local best = -math.huge
-            for _, m in ipairs(ordered()) do
+            local list = ordered()
+            if #list == 0 then
+                return evalSide()
+            end
+            for _, m in ipairs(list) do
                 local before = e.side
                 e:makeMove(m)
-                local sc
-                if e.side == before then
-                    -- double-move variants: still my turn
-                    sc = search(depth - 1, alpha, beta, ply + 1)
-                else
-                    sc = -search(depth - 1, -beta, -alpha, ply + 1)
-                end
+                local sc = child(search, before, depth - 1, alpha, beta, ply + 1)
                 e:undoMove()
                 if stopped then
                     return 0
@@ -1375,6 +1662,7 @@ do
             end
             return best
         end
+
         local roots = {}
         for _, m in ipairs(ordered()) do
             if E.moveFlag(m) ~= V.F_DROP then
@@ -1384,22 +1672,20 @@ do
         if #roots == 0 then
             return nil
         end
+        local rootScore = {}
         local bestMove, bestScore, done = roots[1], 0, 0
         for depth = 1, maxDepth or 4 do
             local alpha, dBest, dScore = -math.huge, nil, nil
+            local scores = {}
             for _, m in ipairs(roots) do
                 local before = e.side
                 e:makeMove(m)
-                local sc
-                if e.side == before then
-                    sc = search(depth - 1, alpha, math.huge, 1)
-                else
-                    sc = -search(depth - 1, -math.huge, -alpha, 1)
-                end
+                local sc = child(search, before, depth - 1, alpha, math.huge, 1)
                 e:undoMove()
                 if stopped then
                     break
                 end
+                scores[m] = sc
                 if not dScore or sc > dScore then
                     dBest, dScore = m, sc
                 end
@@ -1410,7 +1696,7 @@ do
             if stopped then
                 break
             end
-            bestMove, bestScore, done = dBest, dScore, depth
+            bestMove, bestScore, done, rootScore = dBest, dScore, depth, scores
             -- try the best move first next time
             for i, m in ipairs(roots) do
                 if m == dBest then
@@ -1419,11 +1705,59 @@ do
                     break
                 end
             end
-            if math.abs(dScore) > MATE - 200 or os.clock() > deadline then
+            if math.abs(dScore) > MATE - 200 or os.clock() > start + (seconds or 1) * 0.5 then
                 break
             end
         end
-        local res = { best = e:moveToUci(bestMove), depth = done, nodes = nodes }
+
+        local bestUci = e:moveToUci(bestMove)
+        if duck and type(V.withDuck) == "function" then
+            -- the duck: for the best few moves, put it where the opponent's captures hurt us least
+            stopped = false
+            hard = math.max(hard, os.clock() + 0.3) + (seconds or 1) * 0.5
+            local cands = {}
+            for _, m in ipairs(roots) do
+                cands[#cands + 1] = m
+            end
+            table.sort(cands, function(a, b)
+                return (rootScore[a] or -math.huge) > (rootScore[b] or -math.huge)
+            end)
+            local bestPair, bestVal
+            for i = 1, math.min(4, #cands) do
+                local m = cands[i]
+                local okD, sqs = pcall(e.duckSquares, e, m)
+                if okD and type(sqs) == "table" then
+                    for _, d in ipairs(sqs) do
+                        local md = V.withDuck(m, d)
+                        local before = e.side
+                        e:makeMove(md)
+                        local val = child(qsearch, before, 0, -math.huge, math.huge, 1, 0)
+                        e:undoMove()
+                        if stopped then
+                            break
+                        end
+                        -- keep the deeper search's preference between moves
+                        val += (rootScore[m] or 0) * 0.5
+                        if not bestVal or val > bestVal then
+                            bestPair, bestVal = md, val
+                        end
+                    end
+                end
+                if stopped then
+                    break
+                end
+            end
+            if bestPair then
+                bestUci = e:moveToUci(bestPair)
+            else
+                local okD, sqs = pcall(e.duckSquares, e, bestMove)
+                if okD and type(sqs) == "table" and sqs[1] then
+                    bestUci = e:moveToUci(V.withDuck(bestMove, sqs[1]))
+                end
+            end
+        end
+
+        local res = { best = bestUci, depth = done, nodes = nodes }
         local white = bestScore * e.side
         if math.abs(bestScore) > MATE - 200 then
             local plies = MATE - math.abs(bestScore)
@@ -1453,7 +1787,7 @@ local IsTouch = UserInputService.TouchEnabled and not UserInputService.MouseEnab
 local S = {
     -- bots
     BotFarm = false, Bot = "jasper", BotColor = "Random", BotEngine = "Built-in", BotThink = 0.8,
-    BotDelay = 0.3, Requeue = true, BotRequeueDelay = 2,
+    BotDelay = 0.3, Requeue = true, BotRequeueDelay = 2, BotAccuracy = 100,
     -- online
     OnlinePlay = false, OnlineThink = 1.5, DelayMin = 0.8, DelayMax = 3, Accuracy = 92, ClockAware = true,
     OnlineQueue = false, OnlineTc = "3+2", QueueDelay = 3, SkipVariants = false,
@@ -1463,7 +1797,7 @@ local S = {
     -- assist
     Arrow = false, ArrowThink = 0.6, ArrowTheirs = false, ArrowEngine = "Same as bots",
     -- engine
-    MaxDepth = 64,
+    MaxDepth = 64, UseBook = true, Ponder = true, CrossCheck = false, CrossThink = 0.5,
     -- rewards
     ClaimTasks = false, AutoCrate = false, Crate = "pieces", AntiAfk = true,
     -- script
@@ -1670,6 +2004,18 @@ local function playUci(s, uci)
     else
         pcall(a.onBoardMove, from, to, promo ~= 0 and promo or nil)
     end
+    -- duck chess: "e2e4,d5" -> the board now waits for the duck's square, like the tap after a move
+    local duckAt = uci:match(",(%a%d)$")
+    if duckAt and Mods.Engine then
+        local okD, dsq = pcall(Mods.Engine.algToIndex64, duckAt)
+        local pick = board and rawget(board, "pickSquare")
+        if okD and dsq and type(pick) == "function" then
+            if s.kind == "online" then
+                Guard.touch()
+            end
+            pcall(pick, dsq)
+        end
+    end
     return #s.ucis > before or a.session ~= s or s.over
 end
 
@@ -1729,6 +2075,13 @@ local function fenSide(fen)
     return side == "b" and -1 or 1
 end
 local function searchArgs(s, ply)
+    if s.fog and s.engine then
+        -- fog: the moves you can't see are "?", so think from the view you have
+        local ok, fen = pcall(s.engine.getFen, s.engine)
+        if ok and type(fen) == "string" then
+            return fen, {}
+        end
+    end
     if ply == nil and type(s.searchArgs) == "function" then
         local ok, fen, ucis = pcall(s.searchArgs, s)
         if ok and type(ucis) == "table" then
@@ -1740,6 +2093,9 @@ end
 local function describe(res)
     if type(res) ~= "table" then
         return "-"
+    end
+    if res.book then
+        return "book"
     end
     if res.mate then
         return ("%sM%d"):format(res.mate > 0 and "+" or "-", math.abs(res.mate))
@@ -1768,6 +2124,38 @@ local Think = { cache = {}, order = {}, busy = {} }
 local function yielder()
     task.wait()
 end
+local STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+-- the game's opening book (the one its bots use): good opening moves straight away
+local function bookMove(fen, ucis)
+    if not S.UseBook or #ucis >= 24 or (fen ~= nil and fen ~= STANDARD_FEN) then
+        return nil
+    end
+    Mods.Book = Mods.Book or safeRequire(child(Chess, "OpeningBook"))
+    local B = Mods.Book
+    if not B or type(B.candidates) ~= "function" then
+        return nil
+    end
+    local ok, list = pcall(B.candidates, table.clone(ucis), { rating = 2400 })
+    if not ok or type(list) ~= "table" or #list == 0 then
+        return nil
+    end
+    -- the main lines, with a bit of variety
+    local top = math.min(3, #list)
+    local total = 0
+    for i = 1, top do
+        total += list[i].w
+    end
+    local pick = math.random() * total
+    for i = 1, top do
+        pick -= list[i].w
+        if pick <= 0 then
+            return list[i].uci
+        end
+    end
+    return list[1].uci
+end
+
 -- engine: "Built-in", "Vortex (server)" or "Game bot". Online games always use the built-in one.
 local function analyse(s, seconds, opts)
     opts = opts or {}
@@ -1790,14 +2178,21 @@ local function analyse(s, seconds, opts)
     local res
     local ok, err = pcall(function()
         if engine == "Variant" then
-            if s.fog or (s.vdef and s.vdef.duck) or not Mods.Variants or not Mods.Engine then
+            if not Mods.Variants or not Mods.Engine then
                 return
             end
-            res = VBrain.analyse(Mods.Variants, Mods.Engine, s.variant, fen, ucis, seconds, opts.maxDepth or 4)
+            res = VBrain.analyse(Mods.Variants, Mods.Engine, s.variant, fen, ucis, seconds, opts.maxDepth or 5)
             if res then
                 res.src = "variant"
             end
             return
+        end
+        if not opts.maxDepth and s.kind ~= "puzzle" and s.kind ~= "rush" then
+            local b = bookMove(fen, ucis)
+            if b then
+                res = { best = b, book = true, src = "book", depth = 0 }
+                return
+            end
         end
         if engine == "Vortex (server)" then
             local V = vortexBot()
@@ -1829,7 +2224,7 @@ local function analyse(s, seconds, opts)
     if not ok then
         warn("[RoChess] think: " .. tostring(err))
     end
-    if res then
+    if res and not opts.noCache then
         Think.cache[key] = res
         table.insert(Think.order, key)
         if #Think.order > 24 then
@@ -1837,6 +2232,168 @@ local function analyse(s, seconds, opts)
         end
     end
     return res
+end
+
+--// Checking with the game's engine \\--
+-- The client reports when its engine searches your live online position (by the position's FEN).
+-- The same position seen from the other side (board flipped, colours swapped) is a different FEN
+-- with the same best move (flipped back), so the game's engine can look at that one instead.
+local function mirrorFen(fen)
+    local place, side, castle, ep, half, full = fen:match("^(%S+)%s+(%S+)%s*(%S*)%s*(%S*)%s*(%S*)%s*(%S*)")
+    if not place then
+        return nil
+    end
+    local ranks = {}
+    for r in place:gmatch("[^/]+") do
+        table.insert(ranks, 1, (r:gsub("%a", function(c)
+            return c == c:upper() and c:lower() or c:upper()
+        end)))
+    end
+    local rights = ""
+    castle = castle ~= "" and castle or "-"
+    for _, c in ipairs({ "K", "Q", "k", "q" }) do
+        local from = c == c:upper() and c:lower() or c:upper()
+        if castle:find(from, 1, true) then
+            rights ..= c
+        end
+    end
+    if ep and ep:match("^%a%d$") then
+        ep = ep:sub(1, 1) .. tostring(9 - tonumber(ep:sub(2, 2)))
+    else
+        ep = "-"
+    end
+    return ("%s %s %s %s %s %s"):format(table.concat(ranks, "/"), side == "w" and "b" or "w", rights == "" and "-" or rights, ep,
+        half ~= "" and half or "0", full ~= "" and full or "1")
+end
+local function mirrorUci(u)
+    if type(u) ~= "string" or not u:match("^%a%d%a%d") then
+        return nil
+    end
+    return u:sub(1, 1) .. tostring(9 - tonumber(u:sub(2, 2))) .. u:sub(3, 3) .. tostring(9 - tonumber(u:sub(4, 4))) .. u:sub(5)
+end
+local function fenKey(fen)
+    return type(fen) == "string" and fen:match("^(%S+ %S+ %S+ %S+)") or fen
+end
+local Cross = { checked = 0, agreed = 0, theirs = 0, last = "-" }
+local function gameEngineMove(s, seconds)
+    if s.variant or s.fog then
+        return nil
+    end
+    local B = gameBot()
+    if not B or type(B.analyse) ~= "function" or not s.engine then
+        return nil
+    end
+    local okF, fen = pcall(s.engine.getFen, s.engine)
+    if not okF or type(fen) ~= "string" then
+        return nil
+    end
+    local mf = mirrorFen(fen)
+    -- never hand it the live position itself
+    if not mf or fenKey(mf) == fenKey(fen) then
+        return nil
+    end
+    local okB, r = pcall(B.analyse, mf, {}, seconds, 30)
+    if not okB or type(r) ~= "table" or not r.best then
+        return nil
+    end
+    return { best = mirrorUci(r.best), score = r.score and -r.score, mate = r.mate and -r.mate, depth = r.depth, src = "game (flipped)" }
+end
+
+-- best move for the game on the board, with the opening book, the cross-check and accuracy
+local function chooseMove(s, think, opts)
+    opts = opts or {}
+    local res = analyse(s, think, opts)
+    if not res or not res.best then
+        return nil, res
+    end
+    local move = res.best
+    -- the game's engine looks at it too; when they disagree, a short search of both moves decides
+    if opts.cross and not res.book and not s.variant and not (res.mate and res.mate > 0) then
+        local other = gameEngineMove(s, opts.crossTime or 0.5)
+        if other and other.best then
+            Cross.checked += 1
+            if other.best == move then
+                Cross.agreed += 1
+                Cross.last = "Agreed on " .. move
+            else
+                local fen, ucis = searchArgs(s)
+                local only = { [move] = true, [other.best] = true }
+                local list = Brain.rank(fen, ucis, math.clamp((res.depth or 4) - 1, 3, 8), opts.crossTime or 0.5, yielder, only)
+                if type(list) == "table" and #list == 2 and list[1].uci == other.best and list[1].score > list[2].score then
+                    Cross.theirs += 1
+                    Cross.last = ("Played the game's %s over %s (%+d)"):format(other.best, move, list[1].score - list[2].score)
+                    move = other.best
+                else
+                    Cross.last = ("Kept %s over the game's %s"):format(move, other.best)
+                end
+            end
+        end
+    end
+    -- accuracy: now and then a slightly worse move, never a blunder
+    local acc = opts.accuracy or 100
+    if acc < 100 and not res.book and not (res.mate and res.mate > 0) and math.random() * 100 >= acc then
+        if s.variant then
+            local weak = analyse(s, math.min(think, 0.4), { maxDepth = math.random(1, 2), noCache = true })
+            if weak and weak.best then
+                return weak.best, res, true
+            end
+        else
+            local fen, ucis = searchArgs(s)
+            local list = Brain.rank(fen, ucis, 3, math.clamp(think * 0.5, 0.2, 1), yielder)
+            if type(list) == "table" and #list >= 2 then
+                local top = list[1].score
+                local margin = 25 + (100 - acc) * 4
+                local pool, total = {}, 0
+                for _, it in ipairs(list) do
+                    if it.uci ~= move and it.score >= top - margin and it.score > -50000 then
+                        local w = 1 / (1 + (top - it.score) / 25)
+                        table.insert(pool, { uci = it.uci, w = w })
+                        total += w
+                    end
+                end
+                if #pool > 0 then
+                    local pick = math.random() * total
+                    for _, it in ipairs(pool) do
+                        pick -= it.w
+                        if pick <= 0 then
+                            return it.uci, res, true
+                        end
+                    end
+                    return pool[#pool].uci, res, true
+                end
+            end
+        end
+    end
+    return move, res, false
+end
+
+-- thinking on the opponent's time fills the engine's memory, so your move comes faster and deeper
+local Ponder = { key = nil, running = false }
+local function ponder(s, seconds)
+    -- the arrow's "their move" search already does this
+    if not S.Ponder or s.variant or s.over or Ponder.running or (S.Arrow and S.ArrowTheirs) then
+        return
+    end
+    local ply = #s.ucis
+    local key = tostring(s) .. ":" .. ply
+    if Ponder.key == key then
+        return
+    end
+    Ponder.key = key
+    Ponder.running = true
+    task.spawn(function()
+        analyse(s, seconds)
+        Ponder.running = false
+    end)
+    -- stop it the moment the opponent moves
+    task.spawn(function()
+        while alive() and Ponder.running and not s.over and #s.ucis == ply do
+            task.wait(0.03)
+        end
+        if Ponder.running and Brain.abort then
+            Brain.abort()
+        end
+    end)
 end
 
 local function countResult(s)
@@ -1909,20 +2466,28 @@ task.spawn(function()
                     Stats.Status = "Thinking"
                     local started = os.clock()
                     local plyAt = #s.ucis
-                    local res = analyse(s, S.BotThink, { engine = S.BotEngine })
-                    if res and res.best and a.session == s and #s.ucis == plyAt and ready(s) then
+                    local move, res, human = chooseMove(s, S.BotThink, {
+                        engine = S.BotEngine,
+                        accuracy = S.BotAccuracy,
+                        cross = S.CrossCheck and S.BotEngine == "Built-in",
+                        crossTime = S.CrossThink,
+                    })
+                    if move and a.session == s and #s.ucis == plyAt and ready(s) then
                         local wait = S.BotDelay - (os.clock() - started)
                         if wait > 0 then
                             task.wait(wait)
                         end
                         if a.session == s and #s.ucis == plyAt and ready(s) then
-                            playUci(s, res.best)
-                            Stats.Status = "Played " .. res.best
+                            playUci(s, move)
+                            Stats.Status = "Played " .. move .. (human and " (human move)" or "")
                             Stats.Eval = res.best .. "  " .. describe(res)
                         end
                     end
                 else
                     Stats.Status = "Bot's turn"
+                    if S.BotEngine == "Built-in" then
+                        ponder(s, 4)
+                    end
                 end
             elseif not a.searching and not a.joining then
                 Stats.Status = "Starting a bot game"
@@ -2008,9 +2573,12 @@ local function onlineMove(a, s)
         dmin = math.min(dmin, share * 0.4)
         dmax = math.min(dmax, math.max(dmin, share * 0.8))
     end
-    local weak = math.random() * 100 >= S.Accuracy
-    local res = analyse(s, think, { maxDepth = weak and math.random(1, 3) or nil })
-    if not res or not res.best or a.session ~= s or #s.ucis ~= plyAt or not ready(s) then
+    local move, res, human = chooseMove(s, think, {
+        accuracy = S.Accuracy,
+        cross = S.CrossCheck,
+        crossTime = math.min(S.CrossThink, think),
+    })
+    if not move or a.session ~= s or #s.ucis ~= plyAt or not ready(s) then
         return
     end
     local wait = dmin + math.random() * (dmax - dmin) - (os.clock() - started)
@@ -2018,8 +2586,9 @@ local function onlineMove(a, s)
         task.wait(wait)
     end
     if a.session == s and #s.ucis == plyAt and ready(s) then
-        playUci(s, res.best)
-        Stats.Status = ("Played %s (online%s)"):format(res.best, weak and ", human move" or "")
+        playUci(s, move)
+        Stats.Status = ("Played %s (online%s)"):format(move, human and ", human move" or "")
+        Stats.Eval = res.best .. "  " .. describe(res)
     end
 end
 task.spawn(function()
@@ -2045,14 +2614,13 @@ task.spawn(function()
                     end
                 elseif S.SkipVariants and s.variant then
                     Stats.Status = "Variant game: playing it yourself"
-                elseif s.fog or (s.vdef and s.vdef.duck) then
-                    Stats.Status = "Fog / duck games: play these yourself"
                 elseif ready(s) then
                     overAt = nil
                     Stats.Status = "Thinking (online)"
                     onlineMove(a, s)
                 else
                     Stats.Status = "Opponent's turn"
+                    ponder(s, 5)
                 end
             elseif a and S.OnlineQueue and not S.BotFarm and not a.searching and not a.joining
                 and (not s or s.kind == "idle") then
@@ -2502,19 +3070,22 @@ do
     dropdown(F, "BotColor", "Play as", { "Random", "White", "Black" })
     dropdown(F, "BotEngine", "Engine", ENGINES)
     slider(F, "BotThink", "Think time", 0.1, 10, 1, "s")
+    slider(F, "BotAccuracy", "Accuracy", 0, 100, 0, "%")
     slider(F, "BotDelay", "Move delay", 0, 5, 1, "s")
     toggle(F, "Requeue", "Start the next game by itself")
     slider(F, "BotRequeueDelay", "Wait before the next game", 0.5, 10, 1, "s")
 
     local E = Tab:AddSection({ Title = "Engines", Description = "Built-in: this script's engine, runs on your device. Vortex (server): the game's 2800 engine the Analysis page uses, very strong. Game bot: the game's own Bot module. Online games always use the built-in one", Side = "Right" })
     slider(E, "MaxDepth", "Built-in max depth", 1, 64, 0, "")
+    toggle(E, "UseBook", "Opening book", "Plays the game's own opening book moves instantly in normal chess")
+    toggle(E, "Ponder", "Think on their time", "Searches while the opponent thinks, so your move comes faster and deeper")
     button(E, "Start a bot game now", startBotGame)
     button(E, "Play the best move once", function()
         local s = session()
         if ready(s) and s.kind ~= "online" then
-            local res = analyse(s, S.BotThink, { engine = S.BotEngine })
-            if res and res.best then
-                playUci(s, res.best)
+            local move = chooseMove(s, S.BotThink, { engine = S.BotEngine, cross = S.CrossCheck and S.BotEngine == "Built-in", crossTime = S.CrossThink })
+            if move then
+                playUci(s, move)
             end
         elseif s and s.kind == "online" then
             notify("Online: turn on Auto play online instead (it plays like a finger)", 4)
@@ -2555,9 +3126,20 @@ do
     slider(O, "OnlineThink", "Think time", 0.1, 10, 1, "s")
     slider(O, "DelayMin", "Shortest move time", 0, 10, 1, "s")
     slider(O, "DelayMax", "Longest move time", 0, 15, 1, "s")
-    slider(O, "Accuracy", "Accuracy", 50, 100, 0, "%")
+    slider(O, "Accuracy", "Accuracy", 0, 100, 0, "%")
     toggle(O, "ClockAware", "Play faster when the clock is low", "Never spends more than a fair share of your time left")
     toggle(O, "SkipVariants", "Leave variant games to me")
+
+    local C = Tab:AddSection({ Title = "Check with the game's engine", Description = "Asks the game's own engine too. When the two disagree, a short search of both moves picks the better one", Side = "Left" })
+    toggle(C, "CrossCheck", "Compare with the game's engine", "Online and in the bot farm (built-in engine). The game's engine is shown the same position flipped to the other side, which it doesn't report")
+    slider(C, "CrossThink", "Its think time", 0.1, 5, 1, "s")
+    status(C, function()
+        if Cross.checked == 0 then
+            return "No moves compared yet"
+        end
+        return ("Compared %d moves: agreed on %d (%d%%), played the game's move %d times\n%s"):format(Cross.checked, Cross.agreed,
+            math.floor(Cross.agreed / Cross.checked * 100 + 0.5), Cross.theirs, Cross.last)
+    end)
 
     local Q = Tab:AddSection({ Title = "Queue", Side = "Right" })
     toggle(Q, "OnlineQueue", "Queue the next game", "Finds a new game when one ends (waits while the bot farm is on)")
@@ -2568,7 +3150,7 @@ do
     end)
 
     local G = Tab:AddSection({ Title = "Staying hidden", Description = "The client reports some things about your online moves to the server. This keeps them looking like yours", Side = "Right" })
-    G:AddLabel({ Text = "Moves go through the board like a finger, with a tap or two counted first. Only the built-in engine thinks (the game's engines report your position). The arrow is drawn without the board's reporting copy. Accuracy below 100% sometimes plays a quick, shallow move like a person would.", Color = "SubText" })
+    G:AddLabel({ Text = "Moves go through the board like a finger, with a tap or two counted first. Only the built-in engine thinks on the real position (the game's engines report it); the game's engine check uses the flipped copy. The arrow is drawn without the board's reporting copy. Below 100% accuracy it sometimes plays a slightly worse move, never a blunder.", Color = "SubText" })
     status(G, function()
         return ("Input counter: %s"):format(Guard.find() and "found" or "not found (older client, or not loaded yet)")
     end)
