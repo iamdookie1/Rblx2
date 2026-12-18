@@ -2815,18 +2815,63 @@ end
 -- best move for the game on the board, with the opening book, the cross-check and accuracy
 -- answers worked out before the opponent moved: to their only legal move (a premove), or to the move
 -- we expected while thinking on their time. Used the moment that move lands.
-local Ahead = { list = {} }
-function Ahead.put(s, ply, after, res, kind)
-    table.insert(Ahead.list, 1, { s = s, ply = ply, after = after, res = res, kind = kind })
-    Ahead.list[6] = nil
+local Ahead = { map = {} }
+local function aheadKey(s, ply, after)
+    return tostring(s) .. ":" .. ply .. ":" .. tostring(after)
+end
+function Ahead.put(s, ply, after, res, kind, spent)
+    local k = aheadKey(s, ply, after)
+    local old = Ahead.map[k]
+    if old and old.kind == "forced" and kind ~= "forced" then
+        return
+    end
+    -- a deeper answer replaces a shallower one; time spent adds up (the search memory carries over)
+    if old and kind ~= "forced" and (old.res.depth or 0) > (res.depth or 0) and not res.book then
+        old.spent += spent or 0
+        return
+    end
+    Ahead.map[k] = { s = s, ply = ply, after = after, res = res, kind = kind, spent = (old and old.spent or 0) + (spent or 0) }
 end
 function Ahead.find(s, ply, after)
-    for _, e in Ahead.list do
-        if e.s == s and e.ply == ply and (after == nil or e.after == after) and e.res and e.res.best then
-            return e
+    if after ~= nil then
+        local e = Ahead.map[aheadKey(s, ply, after)]
+        return e and e.res and e.res.best and e or nil
+    end
+    local any
+    for _, e in Ahead.map do
+        if e.s == s and e.ply == ply and e.res and e.res.best then
+            if e.kind == "forced" then
+                return e
+            end
+            any = any or e
         end
     end
-    return nil
+    return any
+end
+-- everything ready for one position: { [theirMove] = entry }, count
+function Ahead.ready(s, ply)
+    local out, n = {}, 0
+    for _, e in Ahead.map do
+        if e.s == s and e.ply == ply and e.res and e.res.best then
+            out[e.after] = e
+            n += 1
+        end
+    end
+    return out, n
+end
+function Ahead.prune(s, ply)
+    for k, e in Ahead.map do
+        if e.s ~= s or e.ply < ply then
+            Ahead.map[k] = nil
+        end
+    end
+end
+-- good enough to play at once instead of thinking again
+function Ahead.usable(e, think)
+    if not e then
+        return false
+    end
+    return e.kind == "forced" or e.res.book or (e.res.mate and e.res.mate > 0) or (e.res.depth or 0) >= 6 or (e.spent or 0) >= (think or 0) * 0.9
 end
 -- their only legal move (after `extra` is played), or nil when they have a choice
 local function forcedReply(s, extra)
@@ -2847,7 +2892,7 @@ end
 
 -- thinking on the opponent's time: first their likely move, then our answer to it, until they move.
 -- When they have only one legal move, our answer is a real premove: worked out fully and played at once.
-local Ponder = { key = nil, running = false, forced = false }
+local Ponder = { key = nil, running = false, forced = false, their = nil }
 local function ponder(s, seconds, think)
     if s.variant or s.fog or s.over or Ponder.running or not (S.Ponder or S.Premove) then
         return
@@ -2864,28 +2909,56 @@ local function ponder(s, seconds, think)
             local function stop()
                 return not alive() or s.over or #s.ucis ~= ply
             end
+            Ahead.prune(s, ply + 1)
             local forced = S.Premove and forcedReply(s) or nil
-            local guess
             if forced then
-                guess = forced
+                -- their only move: our answer gets a full search even if they move at once (a real premove)
                 Ponder.forced = true
-            elseif S.Ponder and not (S.Arrow and S.ArrowTheirs) then
-                -- a quick, shallow look is enough to guess; the time goes into our answer
-                local g = analyse(s, math.min(seconds * 0.15, 0.4), { noCache = true, stopIf = stop, maxDepth = 4 })
-                if g and g.best and not g.book then
-                    guess = g.best
-                end
-            end
-            Ponder.guess = guess
-            if guess and not stop() then
-                -- a forced reply gets a full search even if they move at once; a guess stops when they move
-                local r = analyse(s, forced and math.max(think or 1, 0.6) or seconds, {
-                    noCache = true, extra = { guess }, stopIf = (not forced) and stop or function()
-                        return not alive() or s.over
-                    end,
-                })
+                Ponder.guess = forced
+                Ponder.their = { forced }
+                local t0 = os.clock()
+                local r = analyse(s, math.max(think or 1, 0.6), { noCache = true, extra = { forced }, stopIf = function()
+                    return not alive() or s.over
+                end })
                 if r and r.best then
-                    Ahead.put(s, ply + 1, guess, r, forced and "forced" or "ponder")
+                    Ahead.put(s, ply + 1, forced, r, "forced", os.clock() - t0)
+                end
+                return
+            end
+            if not S.Ponder then
+                return
+            end
+            -- premove v2: their moves, likeliest first, then our answer to EVERY one of them,
+            -- then deeper answers to the likely ones, until they move. Whatever they play, it's ready.
+            local fen, ucis = searchArgs(s)
+            local list = Brain.rank(fen, ucis, 2, 0.3, yielder)
+            if type(list) ~= "table" or #list == 0 or stop() then
+                return
+            end
+            local their = {}
+            for i, it in list do
+                their[i] = it.uci
+            end
+            Ponder.their = their
+            Ponder.guess = their[1]
+            local base = math.max(think or 0.5, 0.1)
+            local rounds = {
+                { n = #their, t = base },
+                { n = 6, t = math.max(base * 2, 0.3) },
+                { n = 3, t = math.max(base * 4, 0.8) },
+                { n = 1, t = math.max(base * 8, 2) },
+            }
+            for _, rd in rounds do
+                for i = 1, math.min(rd.n, #their) do
+                    if stop() then
+                        return
+                    end
+                    local u = their[i]
+                    local t0 = os.clock()
+                    local r = analyse(s, rd.t, { noCache = true, extra = { u }, stopIf = stop })
+                    if r and r.best and not stop() then
+                        Ahead.put(s, ply + 1, u, r, "answer", os.clock() - t0)
+                    end
                 end
             end
         end)
@@ -2904,10 +2977,13 @@ local function chooseMove(s, think, opts)
     end
     local res
     local hit = (not s.variant) and Ahead.find(s, #s.ucis, s.ucis[#s.ucis]) or nil
-    if hit and not opts.noAhead and (hit.kind == "forced" or (hit.res.depth or 0) >= 6) then
+    if hit and not opts.noAhead and Ahead.usable(hit, think) then
         res = table.clone(hit.res)
         res.premove = hit.kind == "forced"
-        res.ponderHit = hit.kind == "ponder"
+        res.ponderHit = hit.kind ~= "forced"
+    elseif hit and not opts.noAhead then
+        -- half-done on their time: the engine remembers that work, so only the rest of the time is needed
+        res = analyse(s, math.max(think - (hit.spent or 0), think * 0.35), opts)
     else
         res = analyse(s, think, opts)
     end
@@ -3381,7 +3457,9 @@ task.spawn(function()
                     local engine = S.ArrowEngine == "Same as bots" and S.BotEngine or S.ArrowEngine
                     local color = mine and Color3.fromRGB(90, 170, 255) or Color3.fromRGB(255, 95, 95)
                     local ucisNow = table.move(s.ucis, 1, ply, 1, {})
-                    local res = analyse(s, S.ArrowThink, { engine = engine, ply = s.kind == "analysis" and ply or nil })
+                    local hit = mine and s.kind ~= "analysis" and engine == "Built-in" and Ahead.find(s, #s.ucis, s.ucis[#s.ucis]) or nil
+                    local res = (hit and Ahead.usable(hit, S.ArrowThink)) and hit.res
+                        or analyse(s, S.ArrowThink, { engine = engine, ply = s.kind == "analysis" and ply or nil })
                     local now = findApp()
                     if res and res.best and now and now.session == s and lastKey == key and S.Arrow then
                         showArrow("dookieBest", res.best, color, mine and 0.15 or 0.25)
@@ -3404,18 +3482,30 @@ task.spawn(function()
                         end
                     end
                 end
-            elseif S.Premove and not preShown and s.kind ~= "analysis" and not s.variant
-                and not (type(s.isMyTurn) == "function" and s:isMyTurn()) then
-                -- their turn and they have only one move: our answer, to premove
-                if not Ahead.find(s, #s.ucis + 1) then
-                    ponder(s, 5, S.ArrowThink)
-                end
+            elseif (S.Premove or S.Ponder) and s.kind ~= "analysis" and not s.variant and not s.fog
+                and not (type(s.isMyTurn) == "function" and s:isMyTurn()) and preShown ~= "none" then
+                -- their turn: answers to their moves get worked out; show the one for their likeliest move
+                ponder(s, 5, S.ArrowThink)
+                local ready, n = Ahead.ready(s, #s.ucis + 1)
+                local their = Ponder.their or {}
                 local e = Ahead.find(s, #s.ucis + 1)
-                if e and e.kind == "forced" then
-                    preShown = e.res.best
-                    showArrow("dookiePre", e.res.best, Color3.fromRGB(175, 95, 255), 0.3)
-                    Stats.Eval = ("Premove: %s (their only move is %s)"):format(e.res.best, e.after)
-                elseif not Ponder.running then
+                local top = (e and e.kind == "forced") and e or (their[1] and ready[their[1]])
+                if top and preShown ~= top.res.best .. n then
+                    preShown = top.res.best .. n
+                    showArrow("dookiePre", top.res.best, Color3.fromRGB(175, 95, 255), top.kind == "forced" and 0.3 or 0.45)
+                    if top.kind == "forced" then
+                        Stats.Eval = ("Premove: %s (their only move is %s)"):format(top.res.best, top.after)
+                    else
+                        local lines = { ("Answers ready: %d of %d of their moves"):format(n, math.max(#their, n)) }
+                        for i = 1, math.min(3, #their) do
+                            local r = ready[their[i]]
+                            if r then
+                                table.insert(lines, ("if %s -> %s (%s)"):format(their[i], r.res.best, r.res.book and "book" or ("depth " .. tostring(r.res.depth or "?"))))
+                            end
+                        end
+                        Stats.Eval = table.concat(lines, "\n")
+                    end
+                elseif not top and not Ponder.running and not S.Ponder then
                     preShown = "none"
                 end
             elseif arrowGone("dookieBest") then
@@ -3722,7 +3812,7 @@ do
     local E = Tab:AddSection({ Title = "Engines", Description = "Built-in: this script's engine, runs on your device. Vortex (server): the game's 2800 engine the Analysis page uses, very strong. Game bot: the game's own Bot module. Online games always use the built-in one", Side = "Right" })
     slider(E, "MaxDepth", "Built-in max depth", 1, 64, 0, "")
     toggle(E, "UseBook", "Opening book", "Plays the game's own opening book moves instantly in normal chess")
-    toggle(E, "Ponder", "Think on their time", "Works out its answer to their likely move while they think: when they play it, the deep answer is ready at once")
+    toggle(E, "Ponder", "Premove v2: answers to all their moves", "While they think: our answer to EVERY move they could play (likeliest first, then deeper). Whatever they play, the move is ready at once. Purple arrow: the answer to their likeliest move")
     toggle(E, "Premove", "Premoves", "When the opponent has only one legal move, shows (purple arrow) and plays your answer right away")
     slider(E, "Variety", "Mix it up (a new style each game, 0 = off)", 0, 20, 1, "")
     toggle(E, "StrictTime", "Exact think time", "Stops right at the think time and shows only the move it settled on (off: may run a bit over to finish a depth)", function(on)
@@ -3736,7 +3826,7 @@ do
         end,
     })
     E:AddDropdown("Threads", {
-        Text = "Threads (engines thinking at once)", Values = { "1", "2", "3", "4", "6", "8" }, Default = tostring(S.Threads or 1),
+        Text = "Threads (engines thinking at once)", Values = { "1", "2", "3", "4", "5", "6", "8", "10", "12", "16", "24", "32" }, Default = tostring(S.Threads or 1),
         Callback = function(v)
             set("Threads", tonumber(v) or 1)
             if (tonumber(v) or 1) > 1 then
