@@ -297,6 +297,7 @@ local BRAIN_SRC = [==========[return (function(cfg)
     -- searching only some root moves (a helper thread's share)
     local rootFilter = nil
     local rootBest, rootScore = 0, 0
+    local guardMove
 
     local function addPiece(sq, p)
         board[sq] = p
@@ -950,6 +951,17 @@ local BRAIN_SRC = [==========[return (function(cfg)
             if legal == 0 then return -MATE + ply end
             return alpha
         end
+        local qi = band(h1, TMASK) + 1
+        if TK1[qi] == h1 and TK2[qi] == h2 then
+            local sc = TSC[qi]
+            if sc > MATE_BOUND then
+                sc -= ply
+            elseif sc < -MATE_BOUND then
+                sc += ply
+            end
+            local fl = TFL[qi]
+            if fl == EXACT or (fl == LOWER and sc >= beta) or (fl == UPPER and sc <= alpha) then return sc end
+        end
         local stand = evaluate()
         if stand >= beta then return stand end
         if stand > alpha then alpha = stand end
@@ -1030,7 +1042,13 @@ local BRAIN_SRC = [==========[return (function(cfg)
         SEV[ply] = inCheck and -INF or ev
         local improving = not inCheck and ply >= 2 and ev > SEV[ply - 2]
         if not pv and not inCheck and abs(beta) < MATE_BOUND then
-            if depth <= 6 and ev - 85 * depth >= beta then return ev end
+            if depth <= 6 and ev - 85 * depth + (improving and 35 or 0) >= beta then return ev end
+            -- razoring: far below alpha near the leaves, only captures can save it
+            if depth <= 2 and ev + 200 + 120 * depth <= alpha then
+                local q = qsearch(alpha, alpha + 1, ply)
+                if stopped then return 0 end
+                if q <= alpha then return q end
+            end
             if doNull and depth >= 3 and ev >= beta and hasPieces(side) then
                 local R = 3 + depth // 6
                 makeNull()
@@ -1041,9 +1059,11 @@ local BRAIN_SRC = [==========[return (function(cfg)
                     if sc > MATE_BOUND then sc = beta end
                     return sc
                 end
+                -- passing gets us mated: a real threat, look one ply deeper here
+                if sc < -MATE_BOUND and depth <= 8 then depth += 1 end
             end
         end
-        if pv and ttMove == 0 and depth >= 5 then depth -= 1 end
+        if ttMove == 0 and depth >= (pv and 5 or 4) then depth -= 1 end
         local list, scores = ML[ply], MS[ply]
         local prev = sp > 0 and STM[sp] or 0
         GCounter = prev ~= 0 and COUNTER[prev % 16384] or 0
@@ -1339,10 +1359,66 @@ local BRAIN_SRC = [==========[return (function(cfg)
         return total
     end
 
+    -- does the side to move have a mate in one?
+    local function mateInOne()
+        local list, scores = {}, {}
+        local n = gen(list, scores, false, MAXPLY + 1)
+        for i = 1, n do
+            local r = list[i]
+            makeMove(r)
+            if not attacked(kingSq[1 - side], side) and attacked(kingSq[side], 1 - side) then
+                local l2, s2 = {}, {}
+                local n2 = gen(l2, s2, false, MAXPLY + 2)
+                local escape = false
+                for j = 1, n2 do
+                    makeMove(l2[j])
+                    local ok = not attacked(kingSq[1 - side], side)
+                    unmakeMove()
+                    if ok then
+                        escape = true
+                        break
+                    end
+                end
+                if not escape then
+                    unmakeMove()
+                    return true
+                end
+            end
+            unmakeMove()
+        end
+        return false
+    end
+    local function allowsMate(m)
+        makeMove(m)
+        local bad = mateInOne()
+        unmakeMove()
+        return bad
+    end
+    -- swaps a move that allows mate in one for the best safe move (by a quick capture search); returns move, newScore?
+    function guardMove(m, moves)
+        if m == 0 or not allowsMate(m) then return m, nil end
+        local saved = { stopped, canStop, hardDeadline, deadline, stopFn, yieldFn }
+        stopped, canStop, stopFn, yieldFn = false, false, nil, nil
+        hardDeadline = clock() + 2
+        local best, bestSc = nil, -INF
+        for _, alt in moves do
+            if alt ~= m and not allowsMate(alt) then
+                makeMove(alt)
+                local sc = -qsearch(-INF, INF, 1)
+                unmakeMove()
+                if sc > bestSc then best, bestSc = alt, sc end
+            end
+        end
+        stopped, canStop, hardDeadline, deadline, stopFn, yieldFn = saved[1], saved[2], saved[3], saved[4], saved[5], saved[6]
+        if not best then return m, nil end
+        return best, bestSc
+    end
+
     local function think(seconds, maxDepth, yielder)
         local start = clock()
         deadline = start + (seconds or 1)
-        hardDeadline = strict and (start + (seconds or 1) + 0.02) or (start + max((seconds or 1) * 4, 1.5))
+        -- strict: stops at the think time, but never before a safe depth (3) is done (capped a little later)
+        hardDeadline = strict and (start + (seconds or 1) + max(0.15, (seconds or 1) * 0.5)) or (start + max((seconds or 1) * 4, 1.5))
         sliceStart = start
         yieldFn = yielder
         stopped, canStop, nodes = false, false, 0
@@ -1402,12 +1478,16 @@ local BRAIN_SRC = [==========[return (function(cfg)
             if depthFn then
                 pcall(depthFn, toUci(bestMove), sc, d)
             end
-            if d >= (strict and 1 or MIN_DEPTH) then canStop = true end
+            if d >= (strict and 3 or MIN_DEPTH) then canStop = true end
             if abs(sc) > MATE_BOUND and d >= (MATE - abs(sc)) + 1 then break end
             if canStop and clock() - start > (seconds or 1) * 0.6 then break end
         end
+        -- last check: never play a move that lets them mate at once when another move doesn't
+        local guarded
+        bestMove, guarded = guardMove(bestMove, moves)
+        if guarded then bestScore = guarded end
         yieldFn = nil
-        local res = { best = toUci(bestMove), score = bestScore, depth = doneDepth, nodes = nodes }
+        local res = { best = toUci(bestMove), score = bestScore, depth = doneDepth, nodes = nodes, guarded = guarded ~= nil }
         if abs(bestScore) > MATE_BOUND then
             local plies = MATE - abs(bestScore)
             local moves2 = (plies + 1) // 2
@@ -1498,7 +1578,14 @@ local BRAIN_SRC = [==========[return (function(cfg)
         return nil
     end
     local function setStyle(seed, amp)
-        noiseSeed = band(tonumber(seed) or 0, 0x3fffffff)
+        local ns = band(tonumber(seed) or 0, 0x3fffffff)
+        if ns ~= noiseSeed and not busy then
+            -- a new style: forget scores the old one left behind, or the next game plays the same moves
+            for i = 1, TBITS do
+                TK1[i] = -1
+            end
+        end
+        noiseSeed = ns
         noiseAmp = math.floor(math.max(0, tonumber(amp) or 0))
     end
 
@@ -1511,6 +1598,12 @@ local BRAIN_SRC = [==========[return (function(cfg)
         abort = abort,
         legal = legal,
         setStrict = function(on) strict = on == true end,
+        allowsMate = function(fen, ucis, uci)
+            if busy or not setPosition(fen, ucis) then return nil end
+            local m = findMove(uci)
+            return m ~= nil and allowsMate(m)
+        end,
+        setSlice = function(sec) SLICE = math.clamp(tonumber(sec) or 0.01, 0.002, 0.25) end,
         getStyle = function() return noiseSeed, noiseAmp end,
         setStyle = setStyle,
         isBusy = function() return busy end,
@@ -1863,7 +1956,7 @@ local S = {
     -- assist
     Arrow = false, ArrowThink = 0.6, ArrowTheirs = false, ArrowEngine = "Same as bots",
     -- engine
-    MaxDepth = 64, UseBook = true, Ponder = true, CrossCheck = false, CrossThink = 0.5, Variety = 8, Premove = true, Threads = 3, StrictTime = true,
+    MaxDepth = 64, UseBook = true, Ponder = true, CrossCheck = false, CrossThink = 0.5, Variety = 8, Premove = true, Threads = 3, StrictTime = true, Speed = "Balanced",
     -- rewards
     ClaimTasks = false, AutoCrate = false, Crate = "pieces", AntiAfk = true,
     -- script
@@ -2316,6 +2409,19 @@ function Threads.onMessage(kind, wid, jobId, u, sc, d)
 end
 function Threads.live()
     local out = {}
+    -- helpers that went quiet get asked again (a "ready" brings them back)
+    if Threads.channel and os.clock() - (Threads.lastPing or 0) > 3 then
+        for i = 1, math.max(0, (S.Threads or 1) - 1) do
+            local w = Threads.workers[i]
+            if w and (not w.ready or (w.missed or 0) >= 2) then
+                Threads.lastPing = os.clock()
+                pcall(function()
+                    Threads.channel:Fire("ping")
+                end)
+                break
+            end
+        end
+    end
     for i = 1, math.max(0, (S.Threads or 1) - 1) do
         local w = Threads.workers[i]
         if w and w.ready and (w.missed or 0) < 2 then
@@ -2398,6 +2504,8 @@ function Threads.stopAll()
     end
 end
 Brain.setStrict(S.StrictTime ~= false)
+local SPEED_SLICE = { Smooth = 0.008, Balanced = 0.016, Fast = 0.03 }
+Brain.setSlice(SPEED_SLICE[S.Speed] or 0.016)
 onCleanup(Threads.stopAll)
 task.defer(function()
     pcall(Threads.start)
@@ -2413,6 +2521,9 @@ function Threads.search(fen, ucis, seconds, maxDepth, stopIf)
         return nil
     end
     local parts = math.min(#live + 1, #moves)
+    if parts < 2 then
+        return nil
+    end
     local shares = {}
     for i = 1, parts do
         shares[i] = {}
@@ -2443,30 +2554,15 @@ function Threads.search(fen, ucis, seconds, maxDepth, stopIf)
     end
     Threads.results[id] = res
     Threads.channel:Fire("job", job)
-    local mainOnly = {}
-    for _, u in shares[1] do
-        mainOnly[u] = true
-    end
-    local mr = Brain.analyse(fen, ucis, seconds, maxDepth, yielder, stopIf, function(u, sc, d)
-        res[0][d] = { u, sc }
-    end, mainOnly)
-    -- the helpers started a frame later: give them that frame to finish, then stop them
-    local untilT = os.clock() + 0.1
-    while os.clock() < untilT do
-        local all = true
-        for _, w in used do
-            if not res.done[w.id] then
-                all = false
-            end
-        end
-        if all then
-            break
-        end
-        task.wait()
-    end
+    -- this thread searches every move (so threads never make it worse); helpers search their share deeper
+    local t0 = os.clock()
+    local mr = Brain.analyse(fen, ucis, seconds, maxDepth, yielder, stopIf)
+    local fullRun = os.clock() - t0 >= math.min(seconds * 0.8, 0.5)
     Threads.channel:Fire("stop", id)
     Threads.results[id] = nil
-    -- combine: the deepest depth every share finished, best score there (a found mate wins outright)
+    if not mr or not mr.best then
+        return mr
+    end
     local function deepest(t)
         local m = 0
         for d in t do
@@ -2476,46 +2572,42 @@ function Threads.search(fen, ucis, seconds, maxDepth, stopIf)
         end
         return m
     end
-    local D, missing = deepest(res[0]), false
-    for _, w in used do
-        local dw = deepest(res[w.id])
-        if dw == 0 then
-            missing = true
-            w.missed = (w.missed or 0) + 1
+    local pick = { u = mr.best, sc = mr.score or 0, d = mr.depth or 0 }
+    local helped = 0
+    for k = 2, parts do
+        local w = live[k - 1]
+        local t = res[w.id]
+        local dd = deepest(t)
+        if dd == 0 then
+            if fullRun then
+                w.missed = (w.missed or 0) + 1
+            end
         else
             w.missed = 0
-            D = math.min(D, dw)
-        end
-    end
-    if missing or D == 0 then
-        -- a helper didn't answer: don't trust a split result, search everything here
-        Threads.refreshStatus()
-        local r = Brain.analyse(fen, ucis, seconds, maxDepth, yielder, stopIf)
-        return r
-    end
-    local best
-    for key, t in res do
-        if key ~= "done" then
-            local e = t[D]
-            if e and (not best or e[2] > best[2]) then
-                best = e
-            end
-            local dd = deepest(t)
-            local deep = t[dd]
-            if deep and deep[2] > 99000 and (not best or deep[2] > best[2]) then
-                best = deep
+            local e = t[dd]
+            local covers = table.find(shares[k], mr.best) ~= nil
+            if covers and dd > pick.d then
+                -- deeper look at the share holding our move: its pick is at least as good there
+                pick = { u = e[1], sc = e[2], d = dd }
+                helped += 1
+            elseif dd >= pick.d and e[2] > pick.sc + 15 then
+                pick = { u = e[1], sc = e[2], d = dd }
+                helped += 1
+            elseif e[2] > 99000 and e[2] > pick.sc then
+                pick = { u = e[1], sc = e[2], d = dd }
+                helped += 1
             end
         end
     end
-    if not best then
-        return mr
+    if pick.u ~= mr.best and Brain.allowsMate and Brain.allowsMate(fen, ucis, pick.u) then
+        pick = { u = mr.best, sc = mr.score or 0, d = mr.depth or 0 }
     end
-    Threads.hint = { [fen .. "|" .. #ucis] = best[1] }
-    local out = { best = best[1], score = best[2], depth = D, threads = parts }
-    if math.abs(best[2]) > 99000 then
-        local plies = 100000 - math.abs(best[2])
+    Threads.hint = { [fen .. "|" .. #ucis] = pick.u }
+    local out = { best = pick.u, score = pick.sc, depth = math.max(pick.d, mr.depth or 0), threads = parts, helped = helped }
+    if math.abs(pick.sc) > 99000 then
+        local plies = 100000 - math.abs(pick.sc)
         local m2 = (plies + 1) // 2
-        out.mate = best[2] > 0 and m2 or -m2
+        out.mate = pick.sc > 0 and m2 or -m2
     end
     return out
 end
@@ -3636,6 +3728,13 @@ do
     toggle(E, "StrictTime", "Exact think time", "Stops right at the think time and shows only the move it settled on (off: may run a bit over to finish a depth)", function(on)
         Brain.setStrict(on)
     end)
+    E:AddDropdown("Speed", {
+        Text = "Think speed (Fast = deeper, tiny stutter while thinking)", Values = { "Smooth", "Balanced", "Fast" }, Default = S.Speed or "Balanced",
+        Callback = function(v)
+            set("Speed", v)
+            Brain.setSlice(SPEED_SLICE[v] or 0.016)
+        end,
+    })
     E:AddDropdown("Threads", {
         Text = "Threads (engines thinking at once)", Values = { "1", "2", "3", "4", "6", "8" }, Default = tostring(S.Threads or 1),
         Callback = function(v)
