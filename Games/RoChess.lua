@@ -1524,11 +1524,13 @@ local BRAIN_SRC = [==========[return (function(cfg)
     end
 
     -- every legal move with a short-search score for the side to move (best first)
-    local function rank(fen, ucis, depth, seconds, yielder, only)
+    local function rank(fen, ucis, depth, seconds, yielder, only, shouldStop)
         while busy do
+            if shouldStop and shouldStop() then return nil end
             if yielder then yielder() else return nil end
         end
         busy = true
+        stopFn = shouldStop
         local ok, res = pcall(function()
             if not setPosition(fen, ucis) then return nil end
             local start = clock()
@@ -1548,6 +1550,7 @@ local BRAIN_SRC = [==========[return (function(cfg)
                 out[#out + 1] = { uci = toUci(m), score = sc }
             end
             yieldFn = nil
+            if stopFn and stopFn() then return nil end
             table.sort(out, function(a, b)
                 return a.score > b.score
             end)
@@ -1555,6 +1558,7 @@ local BRAIN_SRC = [==========[return (function(cfg)
         end)
         busy = false
         yieldFn = nil
+        stopFn = nil
         if ok then return res end
         return nil
     end
@@ -2341,7 +2345,7 @@ local Threads = { workers = {}, jobId = 0, results = {}, status = "1 (this one)"
 local WORKER_SRC = [[
 local WID, CID = %d, %s
 local ch = get_comm_channel(CID)
-local Brain = loadstring(%s)({ ttBits = 2 ^ 16, slice = 0.006 })
+local Brain = loadstring(%s)({ ttBits = %d, slice = 0.006 })
 local stopId, queue = {}, {}
 local function flush()
     for i = 1, #queue do
@@ -2364,12 +2368,32 @@ ch.Event:Connect(function(kind, a)
                     task.wait()
                 end
             end
+            Brain.setStrict(job.strict)
+            Brain.setStyle(job.seed, job.amp)
+            if job.kind == "answers" then
+                -- one whole opponent move each: our answer to it (no work shared, none repeated)
+                for _, u in job.w[WID] do
+                    if stopId[job.id] then
+                        break
+                    end
+                    local line = table.clone(job.ucis)
+                    table.insert(line, u)
+                    local t0 = os.clock()
+                    local r = Brain.analyse(job.fen, line, job.seconds, job.maxDepth, y, function()
+                        return stopId[job.id] == true
+                    end)
+                    queue[#queue + 1] = { "answer", WID, job.id, u, r and r.best, r and r.score, r and r.depth, r and r.mate, os.clock() - t0 }
+                end
+                if par then
+                    task.synchronize()
+                end
+                flush()
+                return
+            end
             local only = {}
             for _, u in job.w[WID] do
                 only[u] = true
             end
-            Brain.setStrict(job.strict)
-            Brain.setStyle(job.seed, job.amp)
             local r = Brain.analyse(job.fen, job.ucis, job.seconds, job.maxDepth, y, function()
                 return stopId[job.id] == true
             end, function(u, sc, d)
@@ -2389,7 +2413,14 @@ ch.Event:Connect(function(kind, a)
 end)
 ch:Fire("ready", WID)
 ]]
-function Threads.onMessage(kind, wid, jobId, u, sc, d)
+function Threads.onMessage(kind, wid, jobId, u, sc, d, ...)
+    if kind == "answer" then
+        local r = Threads.results[jobId]
+        if r and r.answer then
+            r.answer(u, sc, d, ...)
+        end
+        return
+    end
     if kind == "ready" then
         local w = Threads.workers[wid]
         if w then
@@ -2464,8 +2495,14 @@ function Threads.start()
         Threads.conn = ch.Event:Connect(Threads.onMessage)
     end
     local cidLit = type(Threads.cid) == "number" and tostring(Threads.cid) or ("%q"):format(tostring(Threads.cid))
+    local brainLit = ("%q"):format(BRAIN_SRC)
+    local tt = math.floor(want <= 3 and 2 ^ 15 or want <= 7 and 2 ^ 14 or 2 ^ 13)
     for i = 1, want do
         if not Threads.workers[i] then
+            -- one at a time: starting many engines at once is a CPU spike
+            if i > 1 then
+                task.wait(0.15)
+            end
             local actor = Instance.new("Actor")
             actor.Name = "Worker"
             local okP = pcall(function()
@@ -2476,7 +2513,8 @@ function Threads.start()
             end
             local w = { id = i, actor = actor, ready = false, missed = 0 }
             Threads.workers[i] = w
-            local src = WORKER_SRC:format(i, cidLit, ("%q"):format(BRAIN_SRC))
+            -- memory per helper shrinks as more are made (phones have little to spare)
+            local src = WORKER_SRC:format(i, cidLit, brainLit, tt)
             local ok, err = pcall(run_on_actor, actor, src)
             if not ok then
                 w.err = tostring(err)
@@ -2520,7 +2558,9 @@ function Threads.search(fen, ucis, seconds, maxDepth, stopIf)
     if type(moves) ~= "table" or #moves < 3 then
         return nil
     end
-    local parts = math.min(#live + 1, #moves)
+    -- splitting one search over more than 3 helpers mostly repeats work: cap it (all helpers still
+    -- answer their moves in parallel on their time, where nothing is repeated)
+    local parts = math.min(#live + 1, #moves, 4)
     if parts < 2 then
         return nil
     end
@@ -2529,7 +2569,7 @@ function Threads.search(fen, ucis, seconds, maxDepth, stopIf)
         shares[i] = {}
     end
     -- the previous best for this position (if any) goes to this thread; the rest round robin
-    local hint = Threads.hint and Threads.hint[fen .. "|" .. #ucis]
+    local hint = Threads.hint and Threads.hint[tostring(fen) .. "|" .. #ucis]
     if hint and table.find(moves, hint) then
         table.remove(moves, table.find(moves, hint))
         table.insert(moves, 1, hint)
@@ -2602,7 +2642,7 @@ function Threads.search(fen, ucis, seconds, maxDepth, stopIf)
     if pick.u ~= mr.best and Brain.allowsMate and Brain.allowsMate(fen, ucis, pick.u) then
         pick = { u = mr.best, sc = mr.score or 0, d = mr.depth or 0 }
     end
-    Threads.hint = { [fen .. "|" .. #ucis] = pick.u }
+    Threads.hint = { [tostring(fen) .. "|" .. #ucis] = pick.u }
     local out = { best = pick.u, score = pick.sc, depth = math.max(pick.d, mr.depth or 0), threads = parts, helped = helped }
     if math.abs(pick.sc) > 99000 then
         local plies = 100000 - math.abs(pick.sc)
@@ -2816,52 +2856,57 @@ end
 -- answers worked out before the opponent moved: to their only legal move (a premove), or to the move
 -- we expected while thinking on their time. Used the moment that move lands.
 local Ahead = { map = {} }
-local function aheadKey(s, ply, after)
-    return tostring(s) .. ":" .. ply .. ":" .. tostring(after)
+-- keyed by the exact moves so far + their move: an answer can never be used in another position
+local function lineKey(s, base)
+    return tostring(s) .. "|" .. table.concat(base, " ")
 end
-function Ahead.put(s, ply, after, res, kind, spent)
-    local k = aheadKey(s, ply, after)
+function Ahead.put(s, base, after, res, kind, spent, locked)
+    local bk = lineKey(s, base)
+    local k = bk .. ">" .. tostring(after)
     local old = Ahead.map[k]
-    if old and old.kind == "forced" and kind ~= "forced" then
-        return
-    end
-    -- a deeper answer replaces a shallower one; time spent adds up (the search memory carries over)
-    if old and kind ~= "forced" and (old.res.depth or 0) > (res.depth or 0) and not res.book then
+    if old and (old.locked or (old.kind == "forced" and kind ~= "forced")) then
+        -- a shown premove is final: more thinking never changes it
         old.spent += spent or 0
-        return
+        return old
     end
-    Ahead.map[k] = { s = s, ply = ply, after = after, res = res, kind = kind, spent = (old and old.spent or 0) + (spent or 0) }
+    if old and (old.res.depth or 0) > (res.depth or 0) and not res.book then
+        old.spent += spent or 0
+        return old
+    end
+    local e = { s = s, base = bk, n = #base, after = after, res = res, kind = kind, spent = (old and old.spent or 0) + (spent or 0), locked = locked }
+    Ahead.map[k] = e
+    return e
 end
-function Ahead.find(s, ply, after)
-    if after ~= nil then
-        local e = Ahead.map[aheadKey(s, ply, after)]
-        return e and e.res and e.res.best and e or nil
-    end
-    local any
-    for _, e in Ahead.map do
-        if e.s == s and e.ply == ply and e.res and e.res.best then
-            if e.kind == "forced" then
-                return e
-            end
-            any = any or e
-        end
-    end
-    return any
+function Ahead.get(s, base, after)
+    local e = Ahead.map[lineKey(s, base) .. ">" .. tostring(after)]
+    return e and e.res and e.res.best and e or nil
 end
--- everything ready for one position: { [theirMove] = entry }, count
-function Ahead.ready(s, ply)
-    local out, n = {}, 0
+-- the answer for the move that just landed (s.ucis ends with their move)
+function Ahead.landed(s)
+    local n = #s.ucis
+    if n == 0 then
+        return nil
+    end
+    return Ahead.get(s, table.move(s.ucis, 1, n - 1, 1, {}), s.ucis[n])
+end
+-- everything ready for one position: { [theirMove] = entry }, count, forced entry
+function Ahead.ready(s, base)
+    local bk = lineKey(s, base)
+    local out, n, forced = {}, 0, nil
     for _, e in Ahead.map do
-        if e.s == s and e.ply == ply and e.res and e.res.best then
+        if e.base == bk and e.res and e.res.best then
             out[e.after] = e
             n += 1
+            if e.kind == "forced" then
+                forced = e
+            end
         end
     end
-    return out, n
+    return out, n, forced
 end
-function Ahead.prune(s, ply)
+function Ahead.prune(s, n)
     for k, e in Ahead.map do
-        if e.s ~= s or e.ply < ply then
+        if e.s ~= s or e.n < n then
             Ahead.map[k] = nil
         end
     end
@@ -2871,7 +2916,7 @@ function Ahead.usable(e, think)
     if not e then
         return false
     end
-    return e.kind == "forced" or e.res.book or (e.res.mate and e.res.mate > 0) or (e.res.depth or 0) >= 6 or (e.spent or 0) >= (think or 0) * 0.9
+    return e.locked or e.kind == "forced" or e.res.book or (e.res.mate and e.res.mate > 0) or (e.res.depth or 0) >= 6 or (e.spent or 0) >= (think or 0) * 0.9
 end
 -- their only legal move (after `extra` is played), or nil when they have a choice
 local function forcedReply(s, extra)
@@ -2893,6 +2938,89 @@ end
 -- thinking on the opponent's time: first their likely move, then our answer to it, until they move.
 -- When they have only one legal move, our answer is a real premove: worked out fully and played at once.
 local Ponder = { key = nil, running = false, forced = false, their = nil }
+-- our answers to a list of their moves. With helper threads each one takes whole moves of its own,
+-- so nothing is searched twice (the cheapest way to use more threads)
+local function answerMoves(s, fen, ucis, base, list, t, stop)
+    local todo = {}
+    for i, u in list do
+        if i % 6 == 0 then
+            -- book lookups spread over frames (no hitch)
+            task.wait()
+            if stop() then
+                return
+            end
+        end
+        local e = Ahead.get(s, base, u)
+        if not (e and (e.locked or e.kind == "forced" or e.res.book or (e.spent or 0) >= t * 0.9)) then
+            local line = table.clone(ucis)
+            table.insert(line, u)
+            local b = S.UseBook and bookMove(fen, line)
+            if b then
+                Ahead.put(s, base, u, { best = b, book = true, src = "book", depth = 0 }, "answer", 0)
+            else
+                table.insert(todo, u)
+            end
+        end
+    end
+    if #todo == 0 or stop() then
+        return
+    end
+    local live = #todo >= 2 and Threads.live() or {}
+    local H = math.min(#live, #todo - 1)
+    local mine, id, pending = todo, nil, 0
+    if H > 0 and Threads.channel then
+        Threads.jobId += 1
+        id = Threads.jobId
+        local seed, amp = 0, 0
+        if Brain.getStyle then
+            seed, amp = Brain.getStyle()
+        end
+        local job = { kind = "answers", id = id, fen = fen, ucis = ucis, seconds = t, maxDepth = S.MaxDepth, strict = S.StrictTime, seed = seed, amp = amp, w = {} }
+        mine = {}
+        for i, u in todo do
+            local k = (i - 1) % (H + 1)
+            if k == 0 then
+                table.insert(mine, u)
+            else
+                local wid = live[k].id
+                job.w[wid] = job.w[wid] or {}
+                table.insert(job.w[wid], u)
+                pending += 1
+            end
+        end
+        Threads.results[id] = {
+            answer = function(u, best, score, depth, mate, spent)
+                pending -= 1
+                if best and not stop() then
+                    local line = table.clone(ucis)
+                    table.insert(line, u)
+                    local stm = fenSide(fen) * ((#line % 2 == 0) and 1 or -1)
+                    Ahead.put(s, base, u, { best = best, score = (score or 0) * stm, mate = mate and mate * stm, depth = depth, src = "built-in (helper)" }, "answer", spent or t)
+                end
+            end,
+        }
+        Threads.channel:Fire("job", job)
+    end
+    for _, u in mine do
+        if stop() then
+            break
+        end
+        local t0 = os.clock()
+        local r = analyse(s, t, { noCache = true, extra = { u }, stopIf = stop, single = true })
+        if r and r.best and not stop() then
+            Ahead.put(s, base, u, r, "answer", os.clock() - t0)
+        end
+    end
+    if id then
+        -- the helpers finish their share while this one rests (no busy waiting)
+        local untilT = os.clock() + t * (math.ceil(#todo / (H + 1)) + 2) + 1
+        while pending > 0 and not stop() and os.clock() < untilT do
+            task.wait(0.05)
+        end
+        Threads.channel:Fire("stop", id)
+        Threads.results[id] = nil
+    end
+end
 local function ponder(s, seconds, think)
     if s.variant or s.fog or s.over or Ponder.running or not (S.Ponder or S.Premove) then
         return
@@ -2909,29 +3037,33 @@ local function ponder(s, seconds, think)
             local function stop()
                 return not alive() or s.over or #s.ucis ~= ply
             end
-            Ahead.prune(s, ply + 1)
+            local base = table.clone(s.ucis)
+            Ahead.prune(s, ply)
             local forced = S.Premove and forcedReply(s) or nil
             if forced then
                 -- their only move: our answer gets a full search even if they move at once (a real premove)
                 Ponder.forced = true
                 Ponder.guess = forced
                 Ponder.their = { forced }
-                local t0 = os.clock()
-                local r = analyse(s, math.max(think or 1, 0.6), { noCache = true, extra = { forced }, stopIf = function()
-                    return not alive() or s.over
-                end })
-                if r and r.best then
-                    Ahead.put(s, ply + 1, forced, r, "forced", os.clock() - t0)
+                if not Ahead.get(s, base, forced) then
+                    local t0 = os.clock()
+                    local r = analyse(s, math.max(think or 1, 0.6), { noCache = true, extra = { forced }, stopIf = function()
+                        return not alive() or s.over
+                    end })
+                    if r and r.best then
+                        Ahead.put(s, base, forced, r, "forced", os.clock() - t0)
+                    end
                 end
                 return
             end
             if not S.Ponder then
                 return
             end
-            -- premove v2: their moves, likeliest first, then our answer to EVERY one of them,
-            -- then deeper answers to the likely ones, until they move. Whatever they play, it's ready.
+            -- premove v2: their moves likeliest first. The likeliest gets a deep answer first (it's the one
+            -- shown, and a shown answer never changes); then every other move; then the likely ones deeper.
+            -- It stops there and rests: no endless thinking draining the battery.
             local fen, ucis = searchArgs(s)
-            local list = Brain.rank(fen, ucis, 2, 0.3, yielder)
+            local list = Brain.rank(fen, ucis, 2, 0.3, yielder, nil, stop)
             if type(list) ~= "table" or #list == 0 or stop() then
                 return
             end
@@ -2941,26 +3073,10 @@ local function ponder(s, seconds, think)
             end
             Ponder.their = their
             Ponder.guess = their[1]
-            local base = math.max(think or 0.5, 0.1)
-            local rounds = {
-                { n = #their, t = base },
-                { n = 6, t = math.max(base * 2, 0.3) },
-                { n = 3, t = math.max(base * 4, 0.8) },
-                { n = 1, t = math.max(base * 8, 2) },
-            }
-            for _, rd in rounds do
-                for i = 1, math.min(rd.n, #their) do
-                    if stop() then
-                        return
-                    end
-                    local u = their[i]
-                    local t0 = os.clock()
-                    local r = analyse(s, rd.t, { noCache = true, extra = { u }, stopIf = stop })
-                    if r and r.best and not stop() then
-                        Ahead.put(s, ply + 1, u, r, "answer", os.clock() - t0)
-                    end
-                end
-            end
+            local t = math.max(think or 0.5, 0.1)
+            answerMoves(s, fen, ucis, base, { their[1] }, math.max(t * 3, 0.4), stop)
+            answerMoves(s, fen, ucis, base, their, t, stop)
+            answerMoves(s, fen, ucis, base, table.move(their, 2, math.min(8, #their), 1, {}), math.max(t * 3, 0.4), stop)
         end)
         Ponder.forced = false
         Ponder.guess = nil
@@ -2976,7 +3092,14 @@ local function chooseMove(s, think, opts)
         task.wait(0.02)
     end
     local res
-    local hit = (not s.variant) and Ahead.find(s, #s.ucis, s.ucis[#s.ucis]) or nil
+    local hit = (not s.variant) and Ahead.landed(s) or nil
+    local final = hit and not opts.noAhead and (hit.locked or hit.kind == "forced")
+    if final then
+        -- a premove that was shown: play exactly that, like a real premove
+        local r = table.clone(hit.res)
+        r.premove = true
+        return r.best, r
+    end
     if hit and not opts.noAhead and Ahead.usable(hit, think) then
         res = table.clone(hit.res)
         res.premove = hit.kind == "forced"
@@ -3457,8 +3580,8 @@ task.spawn(function()
                     local engine = S.ArrowEngine == "Same as bots" and S.BotEngine or S.ArrowEngine
                     local color = mine and Color3.fromRGB(90, 170, 255) or Color3.fromRGB(255, 95, 95)
                     local ucisNow = table.move(s.ucis, 1, ply, 1, {})
-                    local hit = mine and s.kind ~= "analysis" and engine == "Built-in" and Ahead.find(s, #s.ucis, s.ucis[#s.ucis]) or nil
-                    local res = (hit and Ahead.usable(hit, S.ArrowThink)) and hit.res
+                    local hit = mine and s.kind ~= "analysis" and engine == "Built-in" and Ahead.landed(s) or nil
+                    local res = (hit and (hit.locked or Ahead.usable(hit, S.ArrowThink))) and hit.res
                         or analyse(s, S.ArrowThink, { engine = engine, ply = s.kind == "analysis" and ply or nil })
                     local now = findApp()
                     if res and res.best and now and now.session == s and lastKey == key and S.Arrow then
@@ -3472,7 +3595,15 @@ task.spawn(function()
                         if mine and S.Premove and s.kind ~= "analysis" and not s.variant and not s.fog then
                             local forced = forcedReply(s, { res.best })
                             if forced and lastKey == key then
-                                local r2 = analyse(s, S.ArrowThink, { engine = engine, extra = { res.best, forced } })
+                                -- shown now = final: it gets a proper search and is stored, so that exact move gets played
+                                local base = table.clone(s.ucis)
+                                table.insert(base, res.best)
+                                local old = Ahead.get(s, base, forced)
+                                local t0 = os.clock()
+                                local r2 = old and old.res or analyse(s, math.max(S.ArrowThink * 3, 0.5), { engine = engine, extra = { res.best, forced }, noCache = true })
+                                if r2 and r2.best and not old then
+                                    Ahead.put(s, base, forced, r2, "forced", os.clock() - t0, true)
+                                end
                                 if r2 and r2.best and lastKey == key and S.Arrow then
                                     preShown = r2.best
                                     showArrow("dookiePre", r2.best, Color3.fromRGB(175, 95, 255), 0.3)
@@ -3486,10 +3617,12 @@ task.spawn(function()
                 and not (type(s.isMyTurn) == "function" and s:isMyTurn()) and preShown ~= "none" then
                 -- their turn: answers to their moves get worked out; show the one for their likeliest move
                 ponder(s, 5, S.ArrowThink)
-                local ready, n = Ahead.ready(s, #s.ucis + 1)
+                local ready, n, forcedE = Ahead.ready(s, s.ucis)
                 local their = Ponder.their or {}
-                local e = Ahead.find(s, #s.ucis + 1)
-                local top = (e and e.kind == "forced") and e or (their[1] and ready[their[1]])
+                local top = forcedE or (their[1] and ready[their[1]])
+                if top then
+                    top.locked = true
+                end
                 if top and preShown ~= top.res.best .. n then
                     preShown = top.res.best .. n
                     showArrow("dookiePre", top.res.best, Color3.fromRGB(175, 95, 255), top.kind == "forced" and 0.3 or 0.45)
@@ -3500,6 +3633,8 @@ task.spawn(function()
                         for i = 1, math.min(3, #their) do
                             local r = ready[their[i]]
                             if r then
+                                -- listed = promised: this is what gets played if they play it
+                                r.locked = true
                                 table.insert(lines, ("if %s -> %s (%s)"):format(their[i], r.res.best, r.res.book and "book" or ("depth " .. tostring(r.res.depth or "?"))))
                             end
                         end
